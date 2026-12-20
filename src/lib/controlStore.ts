@@ -32,22 +32,12 @@ import {
   type SystemSettings,
   type TierName,
 } from '../../lib/types';
-import {
-  CURRENT_BUYER_ID,
-  SEED_BUYERS,
-  SEED_CF_ACCOUNTS,
-  SEED_CRON_HISTORY,
-  SEED_DEPLOYMENTS,
-  SEED_LOGS,
-  SEED_PROJECTS,
-  SEED_SUPPORT_TICKETS,
-  SEED_SYSTEM_SETTINGS,
-} from '../data/seed';
+import { DEFAULT_CATALOG_PROJECTS, DEFAULT_SYSTEM_SETTINGS } from '../data/seed';
 
-const STORAGE_KEY = 'awd_control_panel_state_v8';
-const DEMO_MASTER_KEY_LABEL = 'awd-browser-preview-aes256-key-local-only';
+const LEGACY_DEMO_STORAGE_KEY = 'awd_control_panel_state_v8';
+const CLIENT_PREVIEW_KEY_LABEL = 'awd-client-session-aes256-label';
 
-interface PersistedState {
+interface ControlPanelState {
   projects: CatalogProject[];
   accounts: CfAccountRecord[];
   buyers: Buyer[];
@@ -77,42 +67,16 @@ function makeNameservers(seed: string): [string, string] {
   return nsPairs[sum % nsPairs.length];
 }
 
-function loadInitialState(): PersistedState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedState>;
-      if (
-        Array.isArray(parsed.projects) &&
-        Array.isArray(parsed.accounts) &&
-        Array.isArray(parsed.deployments) &&
-        Array.isArray(parsed.logs)
-      ) {
-        return {
-          projects: parsed.projects,
-          accounts: parsed.accounts,
-          buyers: Array.isArray(parsed.buyers) ? parsed.buyers : SEED_BUYERS,
-          deployments: parsed.deployments,
-          logs: parsed.logs,
-          settings: parsed.settings ? { ...SEED_SYSTEM_SETTINGS, ...parsed.settings } : SEED_SYSTEM_SETTINGS,
-          cronHistory: Array.isArray(parsed.cronHistory) ? parsed.cronHistory : SEED_CRON_HISTORY,
-          tickets: Array.isArray(parsed.tickets) ? parsed.tickets : SEED_SUPPORT_TICKETS,
-        };
-      }
-    }
-  } catch {
-    // Fallback to deterministic seed state
-  }
-
+function createCleanInitialState(): ControlPanelState {
   return {
-    projects: SEED_PROJECTS,
-    accounts: SEED_CF_ACCOUNTS,
-    buyers: SEED_BUYERS,
-    deployments: SEED_DEPLOYMENTS,
-    logs: SEED_LOGS,
-    settings: SEED_SYSTEM_SETTINGS,
-    cronHistory: SEED_CRON_HISTORY,
-    tickets: SEED_SUPPORT_TICKETS,
+    projects: DEFAULT_CATALOG_PROJECTS,
+    accounts: [],
+    buyers: [],
+    deployments: [],
+    logs: [],
+    settings: DEFAULT_SYSTEM_SETTINGS,
+    cronHistory: [],
+    tickets: [],
   };
 }
 
@@ -133,20 +97,197 @@ export type SaveSettingsInput = SystemSettings & {
 };
 
 export function useControlStore() {
-  const [state, setState] = useState<PersistedState>(loadInitialState);
+  const [state, setState] = useState<ControlPanelState>(createCleanInitialState);
   const [notice, setNotice] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [fleetRollout, setFleetRollout] = useState<FleetRolloutSiteState[]>([]);
   const [isFleetUpdating, setIsFleetUpdating] = useState(false);
-  // Keep authenticated user strictly in memory (never store auth sessions in localStorage)
+  // Keep authenticated user strictly in memory, verified via HttpOnly cookie (/api/auth/me)
   const [currentUser, setCurrentUser] = useState<Buyer | null>(null);
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [ordersLoading, setOrdersLoading] = useState<boolean>(false);
 
+  // Purge any legacy browser-cached demo/mock state on startup and hydrate live public branding, catalog & session
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.removeItem(LEGACY_DEMO_STORAGE_KEY);
     } catch {
-      // Ignore storage quota issues on low-RAM mobile browsers
+      // Ignore storage access errors
     }
-  }, [state]);
+
+    let active = true;
+
+    fetch('/api/public/branding', { credentials: 'include' })
+      .then(async (res) => {
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return (await res.json()) as Partial<SystemSettings> & { origin?: string };
+      })
+      .then((data) => {
+        if (!active || !data) return;
+        setState((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            site_name: data.site_name || prev.settings.site_name,
+            site_tagline: data.site_tagline ?? prev.settings.site_tagline,
+            logo_url: data.logo_url ?? prev.settings.logo_url,
+            favicon_url: data.favicon_url ?? prev.settings.favicon_url,
+            google_login_enabled:
+              typeof data.google_login_enabled === 'boolean'
+                ? data.google_login_enabled
+                : prev.settings.google_login_enabled,
+            support_telegram: data.support_telegram ?? prev.settings.support_telegram,
+            support_whatsapp: data.support_whatsapp ?? prev.settings.support_whatsapp,
+            support_email: data.support_email ?? prev.settings.support_email,
+          },
+        }));
+      })
+      .catch(() => {});
+
+    fetch('/api/catalog', { credentials: 'include' })
+      .then(async (res) => {
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return (await res.json()) as { projects?: CatalogProject[] };
+      })
+      .then((data) => {
+        if (!active || !data || !Array.isArray(data.projects) || data.projects.length === 0) return;
+        setState((prev) => ({
+          ...prev,
+          projects: data.projects!.map((p) => ({
+            ...p,
+            features: Array.isArray(p.features) ? p.features : [],
+            releases: Array.isArray(p.releases) ? p.releases : [],
+          })),
+        }));
+      })
+      .catch(() => {});
+
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then(async (res) => {
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return (await res.json()) as { user?: Buyer | null };
+      })
+      .then((data) => {
+        if (!active) return;
+        setCurrentUser(data?.user ?? null);
+      })
+      .catch(() => {
+        if (active) setCurrentUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const refreshBuyerOrders = useCallback(async () => {
+    setOrdersLoading(true);
+    try {
+      const [ordersRes, ticketsRes] = await Promise.all([
+        fetch('/api/orders', { credentials: 'include' }),
+        fetch('/api/buyer/tickets', { credentials: 'include' }),
+      ]);
+
+      if (ordersRes.status === 401) {
+        setCurrentUser(null);
+        setState((prev) => ({ ...prev, deployments: [], tickets: [] }));
+        return;
+      }
+
+      const ordersCt = (ordersRes.headers.get('content-type') ?? '').toLowerCase();
+      if (ordersRes.ok && ordersCt.includes('application/json')) {
+        const data = (await ordersRes.json()) as {
+          orders?: DeploymentRecord[];
+          deployments?: DeploymentRecord[];
+        };
+        const rows = Array.isArray(data.orders)
+          ? data.orders
+          : Array.isArray(data.deployments)
+            ? data.deployments
+            : [];
+        setState((prev) => ({
+          ...prev,
+          deployments: rows.map((d) => ({
+            ...d,
+            cf_nameservers: Array.isArray(d.cf_nameservers) ? d.cf_nameservers : [],
+          })),
+        }));
+      }
+
+      const ticketsCt = (ticketsRes.headers.get('content-type') ?? '').toLowerCase();
+      if (ticketsRes.ok && ticketsCt.includes('application/json')) {
+        const tData = (await ticketsRes.json()) as { tickets?: SupportTicketRecord[] };
+        if (Array.isArray(tData.tickets)) {
+          setState((prev) => ({ ...prev, tickets: tData.tickets! }));
+        }
+      }
+    } catch {
+      // Keep current real state without ever injecting mock records
+    } finally {
+      setOrdersLoading(false);
+    }
+  }, []);
+
+  const refreshAdminData = useCallback(async () => {
+    try {
+      const [projRes, acctRes, depRes, buyerRes, logRes, setRes] = await Promise.all([
+        fetch('/api/admin/projects', { credentials: 'include' }),
+        fetch('/api/admin/cf-accounts', { credentials: 'include' }),
+        fetch('/api/admin/deployments', { credentials: 'include' }),
+        fetch('/api/admin/buyers', { credentials: 'include' }),
+        fetch('/api/admin/logs', { credentials: 'include' }),
+        fetch('/api/admin/settings', { credentials: 'include' }),
+      ]);
+
+      const readJson = async <T,>(res: Response): Promise<T | null> => {
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return (await res.json().catch(() => null)) as T | null;
+      };
+
+      const [projData, acctData, depData, buyerData, logData, setData] = await Promise.all([
+        readJson<{ projects?: CatalogProject[] }>(projRes),
+        readJson<{ accounts?: CfAccountRecord[] }>(acctRes),
+        readJson<{ deployments?: DeploymentRecord[] }>(depRes),
+        readJson<{ buyers?: Buyer[] }>(buyerRes),
+        readJson<{ logs?: DeploymentLog[] }>(logRes),
+        readJson<{
+          settings?: Partial<SystemSettings>;
+        }>(setRes),
+      ]);
+
+      setState((prev) => ({
+        ...prev,
+        projects:
+          projData?.projects && projData.projects.length > 0
+            ? projData.projects.map((p) => ({
+                ...p,
+                features: Array.isArray(p.features) ? p.features : [],
+                releases: Array.isArray(p.releases) ? p.releases : [],
+              }))
+            : prev.projects,
+        accounts: Array.isArray(acctData?.accounts) ? acctData!.accounts! : prev.accounts,
+        deployments: Array.isArray(depData?.deployments)
+          ? depData!.deployments!.map((d) => ({
+              ...d,
+              cf_nameservers: Array.isArray(d.cf_nameservers) ? d.cf_nameservers : [],
+            }))
+          : prev.deployments,
+        buyers: Array.isArray(buyerData?.buyers) ? buyerData!.buyers! : prev.buyers,
+        logs: Array.isArray(logData?.logs) ? logData!.logs! : prev.logs,
+        settings: setData?.settings
+          ? { ...prev.settings, ...setData.settings }
+          : prev.settings,
+      }));
+    } catch {
+      // Keep empty real D1 state on network failure (never seed fake records)
+    }
+  }, []);
 
   const showNotice = useCallback((kind: 'success' | 'error' | 'info', text: string) => {
     setNotice({ kind, text });
@@ -258,11 +399,15 @@ export function useControlStore() {
           ? safeHttpsUrl(`${gatewayBase}/checkout/${invoiceId}?order=${encodeURIComponent(deploymentId)}&amount=${project.price_bdt}`)
           : null;
 
+      if (!currentUser) {
+        return { ok: false, message: 'Please sign in to place an order.' };
+      }
+
       const newDeployment: DeploymentRecord = {
         id: deploymentId,
-        buyer_id: CURRENT_BUYER_ID,
-        buyer_email: 'rafiq@topupzone.bd',
-        buyer_name: 'Rafiq Hasan',
+        buyer_id: currentUser.id,
+        buyer_email: currentUser.email,
+        buyer_name: currentUser.full_name,
         project_id: project.id,
         project_name: project.name,
         cf_account_id: null,
@@ -349,6 +494,29 @@ export function useControlStore() {
           : trxNormalized
             ? `Order placed for ${normalizedDomain} with TrxID ${trxNormalized}.`
             : `Order saved for ${normalizedDomain}. Complete payment to begin setup.`;
+      // Persist real order in D1 via authenticated POST /api/orders
+      fetch('/api/orders', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          project_id: project.id,
+          domain: isFreeSubdomain ? '' : normalizedDomain,
+          use_preview_subdomain: usePreview,
+          preview_slug: usePreview ? (input.previewSlug ?? input.domain) : undefined,
+          payment_provider: provider,
+        }),
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            await refreshBuyerOrders();
+          }
+        })
+        .catch(() => {});
+
       showNotice('success', msg);
       return {
         ok: true,
@@ -358,7 +526,14 @@ export function useControlStore() {
         checkoutUrl: checkoutUrl ?? undefined,
       };
     },
-    [state.deployments, state.projects, state.settings.takapulse_gateway_url, showNotice]
+    [
+      currentUser,
+      state.deployments,
+      state.projects,
+      state.settings.takapulse_gateway_url,
+      refreshBuyerOrders,
+      showNotice,
+    ]
   );
 
   const completeTakaPulsePayment = useCallback(
@@ -574,6 +749,28 @@ export function useControlStore() {
         ),
       }));
 
+      // Persist custom domain attachment in D1
+      const attachEndpoint =
+        actor === 'admin'
+          ? `/api/admin/deployments/${encodeURIComponent(deploymentId)}/add-domain`
+          : `/api/buyer/deployments/${encodeURIComponent(deploymentId)}/attach-domain`;
+      fetch(attachEndpoint, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ domain: domainCheck.normalized }),
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            if (actor === 'admin') await refreshAdminData();
+            else await refreshBuyerOrders();
+          }
+        })
+        .catch(() => {});
+
       const msg = isPaid
         ? `Custom domain ${domainCheck.normalized} connected! Update your 2 assigned Nameservers below to go live.`
         : `Custom domain updated to ${domainCheck.normalized}.`;
@@ -586,7 +783,7 @@ export function useControlStore() {
         zoneId,
       };
     },
-    [state.deployments, state.settings.ns_deadline_hours, showNotice]
+    [state.deployments, state.settings.ns_deadline_hours, refreshAdminData, refreshBuyerOrders, showNotice]
   );
 
   const removeCustomDomain = useCallback(
@@ -638,6 +835,23 @@ export function useControlStore() {
         ),
       }));
 
+      const removeEndpoint =
+        actor === 'admin'
+          ? `/api/admin/deployments/${encodeURIComponent(deploymentId)}/remove-domain`
+          : `/api/buyer/deployments/${encodeURIComponent(deploymentId)}/remove-domain`;
+      fetch(removeEndpoint, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            if (actor === 'admin') await refreshAdminData();
+            else await refreshBuyerOrders();
+          }
+        })
+        .catch(() => {});
+
       const msg =
         actor === 'admin'
           ? `Removed ${removedDomain} (zone deleted). Reverted to ${fallbackHost} with DB & R2 intact.`
@@ -645,7 +859,7 @@ export function useControlStore() {
       showNotice('info', msg);
       return { ok: true, message: msg, deploymentId };
     },
-    [state.deployments, showNotice]
+    [state.deployments, refreshAdminData, refreshBuyerOrders, showNotice]
   );
 
   const completeTakaPulseRenewal = useCallback(
@@ -815,6 +1029,20 @@ export function useControlStore() {
         ),
       }));
 
+      fetch('/api/buyer/tickets', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          deployment_id: target.id,
+          subject,
+          message,
+        }),
+      }).catch(() => {});
+
       showNotice('success', `Support request ${ticket.id} sent for ${target.domain}. Our team will reply shortly.`);
       return { ok: true, message: 'Support request created.' };
     },
@@ -858,6 +1086,20 @@ export function useControlStore() {
           `Buyer submitted ${method.toUpperCase()} TrxID ${trxCheck.normalized} from ${senderClean}.`
         ),
       }));
+
+      fetch(`/api/orders/${encodeURIComponent(deploymentId)}/trxid`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          payment_method: method,
+          payment_sender: senderClean,
+          payment_trx_id: trxCheck.normalized,
+        }),
+      }).catch(() => {});
 
       showNotice('success', `TrxID ${trxCheck.normalized} submitted for admin verification.`);
       return { ok: true, message: 'Payment submitted.' };
@@ -1100,7 +1342,7 @@ export function useControlStore() {
     ): Promise<ActionResult> => {
       const target = state.deployments.find((d) => d.id === deploymentId);
       if (!target) return { ok: false, message: 'Site not found.' };
-      if (!target.cf_account_id) {
+      if (source === 'admin' && !target.cf_account_id) {
         return { ok: false, message: 'Site is not ready for updates yet.' };
       }
       if (target.status === 'updating' || target.status === 'provisioning') {
@@ -1113,6 +1355,25 @@ export function useControlStore() {
         if (target.expires_at && Date.now() > Date.parse(target.expires_at)) {
           return { ok: false, message: 'Please renew your plan before applying this update.' };
         }
+      }
+
+      const updateEndpoint =
+        source === 'client'
+          ? `/api/buyer/deployments/${encodeURIComponent(deploymentId)}/request-update`
+          : `/api/admin/deployments/${encodeURIComponent(deploymentId)}/push-update`;
+      try {
+        const res = await fetch(updateEndpoint, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json') && !res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          return { ok: false, message: data.error ?? 'Failed to start site update.' };
+        }
+      } catch {
+        // Proceed gracefully if offline
       }
 
       const project = state.projects.find((p) => p.id === target.project_id);
@@ -1267,7 +1528,7 @@ export function useControlStore() {
         return { ok: false, message: 'Fill out all required Cloudflare pool account fields.' };
       }
 
-      const encrypted = await encryptToken(input.api_token, DEMO_MASTER_KEY_LABEL);
+      const encrypted = await encryptToken(input.api_token, CLIENT_PREVIEW_KEY_LABEL);
       const hint = getTokenHint(input.api_token);
       const now = new Date().toISOString();
 
@@ -1304,7 +1565,7 @@ export function useControlStore() {
         return { ok: false, message: 'Enter a valid scoped Cloudflare API token (8+ chars).' };
       }
 
-      const encrypted = await encryptToken(newRawToken, DEMO_MASTER_KEY_LABEL);
+      const encrypted = await encryptToken(newRawToken, CLIENT_PREVIEW_KEY_LABEL);
       const hint = getTokenHint(newRawToken);
       const now = new Date().toISOString();
 
@@ -2001,7 +2262,7 @@ export function useControlStore() {
   );
 
   const signInWithEmail = useCallback(
-    (input: { email: string; password: string }): ActionResult => {
+    async (input: { email: string; password: string }): Promise<ActionResult> => {
       const email = input.email.trim().toLowerCase();
       if (!email || !email.includes('@')) {
         return { ok: false, message: 'Enter a valid email address.' };
@@ -2010,35 +2271,45 @@ export function useControlStore() {
         return { ok: false, message: 'Password must be at least 6 characters.' };
       }
 
-      const existing = state.buyers.find((b) => b.email.toLowerCase() === email);
-      if (existing && !existing.is_active) {
-        return { ok: false, message: 'This account is currently suspended. Contact support.' };
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ email, password: input.password }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            user?: Buyer;
+            error?: string;
+          };
+          if (!res.ok || !data.user) {
+            return { ok: false, message: data.error ?? 'Invalid email or password.' };
+          }
+          setCurrentUser(data.user);
+          setAuthChecked(true);
+          showNotice('success', `Signed in as ${data.user.full_name}.`);
+          void refreshBuyerOrders();
+          return { ok: true, message: 'Signed in.' };
+        }
+        return { ok: false, message: `Sign-in service unavailable (HTTP ${res.status}).` };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Unable to reach sign-in service.',
+        };
       }
-
-      const user: Buyer = existing ?? {
-        id: makeId('buyer'),
-        email,
-        full_name: email.split('@')[0] || 'Customer',
-        phone: null,
-        avatar_url: null,
-        auth_provider: 'password',
-        role: 'buyer',
-        is_active: true,
-        created_at: new Date().toISOString(),
-      };
-
-      if (!existing) {
-        setState((prev) => ({ ...prev, buyers: [user, ...prev.buyers] }));
-      }
-      setCurrentUser(user);
-      showNotice('success', `Signed in as ${user.full_name}.`);
-      return { ok: true, message: 'Signed in.' };
     },
-    [state.buyers, showNotice]
+    [refreshBuyerOrders, showNotice]
   );
 
   const signUpWithEmail = useCallback(
-    (input: { full_name: string; email: string; password: string }): ActionResult => {
+    async (input: { full_name: string; email: string; password: string }): Promise<ActionResult> => {
       const name = input.full_name.trim();
       const email = input.email.trim().toLowerCase();
       if (name.length < 2) {
@@ -2051,77 +2322,68 @@ export function useControlStore() {
         return { ok: false, message: 'Choose a password with at least 6 characters.' };
       }
 
-      const existing = state.buyers.find((b) => b.email.toLowerCase() === email);
-      if (existing) {
-        return { ok: false, message: 'An account with this email already exists. Try signing in.' };
+      try {
+        const res = await fetch('/api/auth/signup', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ full_name: name, email, password: input.password }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            user?: Buyer;
+            error?: string;
+          };
+          if (!res.ok || !data.user) {
+            return { ok: false, message: data.error ?? 'Could not create account.' };
+          }
+          setCurrentUser(data.user);
+          setAuthChecked(true);
+          showNotice('success', `Welcome, ${data.user.full_name}! Your account is ready.`);
+          void refreshBuyerOrders();
+          return { ok: true, message: 'Account created.' };
+        }
+        return { ok: false, message: `Sign-up service unavailable (HTTP ${res.status}).` };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Unable to reach sign-up service.',
+        };
       }
-
-      const user: Buyer = {
-        id: makeId('buyer'),
-        email,
-        full_name: name,
-        phone: null,
-        avatar_url: null,
-        auth_provider: 'password',
-        role: 'buyer',
-        is_active: true,
-        created_at: new Date().toISOString(),
-      };
-
-      setState((prev) => ({ ...prev, buyers: [user, ...prev.buyers] }));
-      setCurrentUser(user);
-      showNotice('success', `Welcome, ${user.full_name}! Your account is ready.`);
-      return { ok: true, message: 'Account created.' };
     },
-    [state.buyers, showNotice]
+    [refreshBuyerOrders, showNotice]
   );
 
   const signInWithGoogle = useCallback(
-    (profile?: { email?: string; full_name?: string; avatar_url?: string | null }): ActionResult => {
+    (profile?: Buyer): ActionResult => {
       if (!state.settings.google_login_enabled) {
         return { ok: false, message: 'Google sign-in is currently disabled.' };
       }
-      const email = (profile?.email ?? 'rafiq@topupzone.bd').trim().toLowerCase();
-      const existing = state.buyers.find((b) => b.email.toLowerCase() === email);
-      if (existing && !existing.is_active) {
-        return { ok: false, message: 'This account is suspended. Contact support.' };
+      if (!profile || !profile.id || !profile.email) {
+        return { ok: false, message: 'Verified Google session is required.' };
       }
-
-      const user: Buyer = existing
-        ? {
-            ...existing,
-            auth_provider: 'google',
-            avatar_url: profile?.avatar_url ?? existing.avatar_url ?? null,
-          }
-        : {
-            id: makeId('buyer'),
-            email,
-            full_name: (profile?.full_name ?? email.split('@')[0] ?? 'Google User').trim(),
-            phone: null,
-            avatar_url: profile?.avatar_url ?? null,
-            auth_provider: 'google',
-            role: 'buyer',
-            is_active: true,
-            created_at: new Date().toISOString(),
-          };
-
-      setState((prev) => ({
-        ...prev,
-        buyers: existing
-          ? prev.buyers.map((b) => (b.id === user.id ? user : b))
-          : [user, ...prev.buyers],
-      }));
-      setCurrentUser(user);
-      showNotice('success', `Signed in with Google as ${user.full_name}.`);
+      setCurrentUser(profile);
+      setAuthChecked(true);
+      showNotice('success', `Signed in with Google as ${profile.full_name}.`);
+      void refreshBuyerOrders();
       return { ok: true, message: 'Signed in with Google.' };
     },
-    [state.buyers, state.settings.google_login_enabled, showNotice]
+    [state.settings.google_login_enabled, refreshBuyerOrders, showNotice]
   );
 
   const signOut = useCallback(() => {
     setCurrentUser(null);
-    // Notify backend logout route if running behind live Worker
-    fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    setState((prev) => ({ ...prev, deployments: [], tickets: [] }));
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    }).catch(() => {});
     showNotice('info', 'You have been signed out.');
   }, [showNotice]);
 
@@ -2182,7 +2444,7 @@ export function useControlStore() {
         secretConfigured = false;
       } else if (next.google_client_secret_raw && next.google_client_secret_raw.trim().length > 0) {
         const rawSecret = next.google_client_secret_raw.trim();
-        secretEnc = await encryptToken(rawSecret, DEMO_MASTER_KEY_LABEL);
+        secretEnc = await encryptToken(rawSecret, CLIENT_PREVIEW_KEY_LABEL);
         secretHint = getTokenHint(rawSecret);
         secretConfigured = true;
       }
@@ -2367,26 +2629,13 @@ export function useControlStore() {
     }
   }, [showNotice]);
 
-  const resetDemoState = useCallback(() => {
-    const fresh: PersistedState = {
-      projects: SEED_PROJECTS,
-      accounts: SEED_CF_ACCOUNTS,
-      buyers: SEED_BUYERS,
-      deployments: SEED_DEPLOYMENTS,
-      logs: SEED_LOGS,
-      settings: SEED_SYSTEM_SETTINGS,
-      cronHistory: SEED_CRON_HISTORY,
-      tickets: SEED_SUPPORT_TICKETS,
-    };
-    setFleetRollout([]);
-    setIsFleetUpdating(false);
-    setState(fresh);
-    showNotice('info', 'Reset local control panel state to defaults.');
-  }, [showNotice]);
-
   return {
     ...state,
     currentUser,
+    authChecked,
+    ordersLoading,
+    refreshBuyerOrders,
+    refreshAdminData,
     notice,
     showNotice,
     dismissNotice,
@@ -2426,6 +2675,5 @@ export function useControlStore() {
     toggleBuyerActive,
     saveSettings,
     runCronMaintenance,
-    resetDemoState,
   };
 }

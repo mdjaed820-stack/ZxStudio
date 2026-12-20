@@ -468,6 +468,46 @@ function buildAdminSessionCookie(c: AppContext, tokenValue: string, maxAgeSecond
   return `awd_admin_session=${encodeURIComponent(tokenValue)}; HttpOnly; Path=/; SameSite=Lax${secureFlag}; Max-Age=${maxAgeSeconds}`;
 }
 
+function buildBuyerSessionCookie(c: AppContext, tokenValue: string, maxAgeSeconds: number): string {
+  let isHttps = true;
+  try {
+    isHttps = new URL(c.req.url).protocol === 'https:';
+  } catch {
+    isHttps = true;
+  }
+  const secureFlag = isHttps ? '; Secure' : '';
+  return `awd_session=${encodeURIComponent(tokenValue)}; HttpOnly; Path=/; SameSite=Lax${secureFlag}; Max-Age=${maxAgeSeconds}`;
+}
+
+let buyersTableEnsured = false;
+
+async function ensureBuyersTable(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+): Promise<void> {
+  if (!db) {
+    throw new Error('D1 database binding (DB / MASTER_DB) is not configured.');
+  }
+  if (buyersTableEnsured) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS buyers (
+         id TEXT PRIMARY KEY,
+         email TEXT NOT NULL UNIQUE,
+         full_name TEXT NOT NULL,
+         phone TEXT,
+         avatar_url TEXT,
+         auth_provider TEXT NOT NULL DEFAULT 'password',
+         password_hash TEXT NOT NULL DEFAULT '',
+         role TEXT NOT NULL DEFAULT 'buyer',
+         is_active INTEGER NOT NULL DEFAULT 1,
+         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+       )`
+    )
+    .run();
+  buyersTableEnsured = true;
+}
+
 async function hashPasswordSafe(password: string): Promise<string> {
   const saltBytes = crypto.getRandomValues(new Uint8Array(16));
   const saltHex = Array.from(saltBytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -578,21 +618,55 @@ async function verifyAdminAuth(c: AppContext, next: Next) {
 /**
  * Verifies a signed HMAC-SHA256 buyer session token (`payloadB64.sigHex`)
  * from either `Authorization: Bearer` header or `awd_session` HttpOnly cookie.
+ * Strictly returns 401 Unauthorized when no valid signed session is present.
  * Buyers only ever see their own rows scoped by `buyer_id`.
  */
 async function verifyBuyerAuth(c: AppContext, next: Next) {
   const authHeader = c.req.header('Authorization') ?? '';
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const cookies = parseCookies(c.req.header('Cookie'));
-  const token = bearerToken || cookies.awd_session || '';
+  const cookieToken = cookies.awd_session ?? '';
+  const token = bearerToken || cookieToken;
+  const viaCookie = !bearerToken && Boolean(cookieToken);
 
-  if (!token || !c.env.SESSION_SECRET) {
-    return c.json({ error: 'Unauthorized: buyer session required.' }, 401);
+  if (!token) {
+    return c.json({ error: 'Unauthorized: please sign in to access your orders.' }, 401);
   }
 
-  const verified = await verifySessionTokenString(token, c.env.SESSION_SECRET);
-  if (!verified) {
-    return c.json({ error: 'Invalid or expired session.' }, 401);
+  const signingSecret = await resolveSessionSigningSecret(c.env);
+  const verified = await verifySessionTokenString(token, signingSecret);
+  if (!verified || !verified.id) {
+    return c.json({ error: 'Unauthorized: invalid or expired session.' }, 401);
+  }
+
+  // CSRF guard for cookie-authenticated buyer mutations
+  if (viaCookie && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method.toUpperCase())) {
+    const originHeader = c.req.header('Origin') ?? '';
+    const requestedWith = c.req.header('X-Requested-With') ?? '';
+    const expectedOrigin = await resolveRequestOrigin(c);
+    const originMatches = Boolean(originHeader && expectedOrigin && originHeader === expectedOrigin);
+    if (!originMatches && !requestedWith) {
+      return c.json({ error: 'Forbidden: cross-site request blocked.' }, 403);
+    }
+  }
+
+  // Confirm active buyer record exists in D1
+  if (c.env.MASTER_DB) {
+    try {
+      const buyer = await c.env.MASTER_DB.prepare(
+        `SELECT id, email, role, is_active FROM buyers WHERE id = ?1 LIMIT 1`
+      )
+        .bind(verified.id)
+        .first<{ id: string; email: string; role: 'buyer' | 'admin'; is_active: number }>();
+      if (!buyer || buyer.is_active !== 1) {
+        return c.json({ error: 'Unauthorized: account not found or suspended.' }, 401);
+      }
+      c.set('user', { id: buyer.id, email: buyer.email, role: buyer.role });
+      await next();
+      return;
+    } catch {
+      return c.json({ error: 'Unauthorized: unable to verify session.' }, 401);
+    }
   }
 
   c.set('user', verified);
@@ -928,15 +1002,12 @@ app.get('/api/auth/google', async (c: AppContext) => {
   if (!clientId) {
     return c.json({ error: 'Google sign-in is not configured yet.' }, 503);
   }
-  if (!c.env.SESSION_SECRET) {
-    return c.json({ error: 'Session signing secret is not configured.' }, 503);
-  }
-
+  const signingSecret = await resolveSessionSigningSecret(c.env);
   const origin = await resolveRequestOrigin(c, settingsMap);
   const redirectUri = `${origin}/api/auth/google/callback`;
   const stateNonce = generateJobToken(24);
   const statePayloadB64 = btoa(JSON.stringify({ s: stateNonce, exp: Date.now() + 10 * 60 * 1000 }));
-  const signedState = await signHmacToken(statePayloadB64, c.env.SESSION_SECRET);
+  const signedState = await signHmacToken(statePayloadB64, signingSecret);
 
   const authParams = new URLSearchParams({
     client_id: clientId,
@@ -951,7 +1022,7 @@ app.get('/api/auth/google', async (c: AppContext) => {
 
   c.header(
     'Set-Cookie',
-    `awd_oauth_state=${encodeURIComponent(signedState)}; HttpOnly; Secure; SameSite=None; Path=/api/auth/google/callback; Max-Age=600`
+    `awd_oauth_state=${encodeURIComponent(signedState)}; HttpOnly; Secure; SameSite=Lax; Path=/api/auth/google/callback; Max-Age=600`
   );
   c.header('Cache-Control', 'no-store');
 
@@ -963,7 +1034,7 @@ app.get('/api/auth/google', async (c: AppContext) => {
 
 async function handleGoogleOAuthCallback(c: AppContext) {
   const clearStateCookie =
-    'awd_oauth_state=; HttpOnly; Secure; SameSite=None; Path=/api/auth/google/callback; Max-Age=0';
+    'awd_oauth_state=; HttpOnly; Secure; SameSite=Lax; Path=/api/auth/google/callback; Max-Age=0';
   const code = (c.req.query('code') ?? '').trim();
   const stateParam = (c.req.query('state') ?? '').trim();
   const oauthErr = (c.req.query('error') ?? '').trim();
@@ -976,10 +1047,12 @@ async function handleGoogleOAuthCallback(c: AppContext) {
     );
   }
 
-  if (!code || !stateParam || !c.env.SESSION_SECRET) {
+  if (!code || !stateParam) {
     c.header('Set-Cookie', clearStateCookie);
     return c.json({ error: 'Missing OAuth authorization code or state.' }, 400);
   }
+
+  const signingSecret = await resolveSessionSigningSecret(c.env);
 
   // Verify browser-bound CSRF state cookie in constant time
   const cookies = parseCookies(c.req.header('Cookie'));
@@ -988,7 +1061,7 @@ async function handleGoogleOAuthCallback(c: AppContext) {
   let stateValid = false;
   if (stateParts.length === 2) {
     const [b64, sigHex] = stateParts;
-    const expectedSig = (await signHmacToken(b64, c.env.SESSION_SECRET)).split('.')[1] ?? '';
+    const expectedSig = (await signHmacToken(b64, signingSecret)).split('.')[1] ?? '';
     if (timingSafeEqual(sigHex, expectedSig)) {
       try {
         const parsed = JSON.parse(atob(b64)) as { s: string; exp: number };
@@ -1072,6 +1145,8 @@ async function handleGoogleOAuthCallback(c: AppContext) {
   const fullName = (profile.name ?? email.split('@')[0] ?? 'Customer').trim().slice(0, 120);
   const avatarUrl = profile.picture ? safeHttpsUrl(profile.picture) : null;
 
+  await ensureBuyersTable(c.env.MASTER_DB);
+
   // Find or create buyer record in D1
   const existing = await c.env.MASTER_DB.prepare(
     `SELECT id, email, full_name, role, is_active FROM buyers WHERE email = ?1 LIMIT 1`
@@ -1106,7 +1181,7 @@ async function handleGoogleOAuthCallback(c: AppContext) {
 
   const sessionToken = await createBuyerSessionToken(
     { id: userId, email, role: userRole },
-    c.env.SESSION_SECRET
+    signingSecret
   );
 
   const headers = new Headers({
@@ -1114,10 +1189,7 @@ async function handleGoogleOAuthCallback(c: AppContext) {
     'Cache-Control': 'no-store',
   });
   headers.append('Set-Cookie', clearStateCookie);
-  headers.append(
-    'Set-Cookie',
-    `awd_session=${encodeURIComponent(sessionToken)}; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=604800`
-  );
+  headers.append('Set-Cookie', buildBuyerSessionCookie(c, sessionToken, 604800));
 
   const html = `<!doctype html>
 <html lang="en">
@@ -1141,6 +1213,161 @@ async function handleGoogleOAuthCallback(c: AppContext) {
 app.get('/api/auth/google/callback', handleGoogleOAuthCallback);
 app.get('/api/auth/google/callback/', handleGoogleOAuthCallback);
 
+// POST /api/auth/signup — Register a real buyer account in D1 and issue signed HttpOnly session cookie
+app.post('/api/auth/signup', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      full_name?: string;
+      email?: string;
+      password?: string;
+      phone?: string;
+    };
+    const fullName = (body.full_name ?? '').trim().slice(0, 80);
+    const email = (body.email ?? '').trim().toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+    const phone = (body.phone ?? '').trim().slice(0, 32) || null;
+
+    if (fullName.length < 2) {
+      return c.json({ error: 'Enter your full name.' }, 400);
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return c.json({ error: 'Enter a valid email address.' }, 400);
+    }
+    if (password.length < 6) {
+      return c.json({ error: 'Choose a password with at least 6 characters.' }, 400);
+    }
+
+    await ensureBuyersTable(c.env.MASTER_DB);
+    const existing = await c.env.MASTER_DB.prepare(
+      `SELECT id FROM buyers WHERE email = ?1 LIMIT 1`
+    )
+      .bind(email)
+      .first<{ id: string }>();
+    if (existing) {
+      return c.json({ error: 'An account with this email already exists. Please sign in.' }, 409);
+    }
+
+    const passwordHash = await hashPasswordSafe(password);
+    const buyerId = newId('buyer');
+    const ts = nowIso();
+
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO buyers (id, email, full_name, phone, avatar_url, auth_provider, password_hash, role, is_active, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, NULL, 'password', ?5, 'buyer', 1, ?6, ?6)`
+    )
+      .bind(buyerId, email, fullName, phone, passwordHash, ts)
+      .run();
+
+    const signingSecret = await resolveSessionSigningSecret(c.env);
+    const sessionToken = await createBuyerSessionToken(
+      { id: buyerId, email, role: 'buyer' },
+      signingSecret
+    );
+    c.header('Set-Cookie', buildBuyerSessionCookie(c, sessionToken, 604800));
+
+    return c.json(
+      {
+        ok: true,
+        user: {
+          id: buyerId,
+          email,
+          full_name: fullName,
+          phone,
+          avatar_url: null,
+          auth_provider: 'password',
+          role: 'buyer',
+          is_active: true,
+          created_at: ts,
+        },
+      },
+      201
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to create account.';
+    return c.json({ error: `Sign up failed: ${message}` }, 500);
+  }
+});
+
+// POST /api/auth/login — Verify buyer email/password against D1 and issue signed HttpOnly session cookie
+app.post('/api/auth/login', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      email?: string;
+      password?: string;
+    };
+    const email = (body.email ?? '').trim().toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!email || !email.includes('@')) {
+      return c.json({ error: 'Enter a valid email address.' }, 400);
+    }
+    if (password.length < 6) {
+      return c.json({ error: 'Enter your password.' }, 400);
+    }
+
+    await ensureBuyersTable(c.env.MASTER_DB);
+    const buyer = await c.env.MASTER_DB.prepare(
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, password_hash, role, is_active, created_at
+       FROM buyers WHERE email = ?1 LIMIT 1`
+    )
+      .bind(email)
+      .first<{
+        id: string;
+        email: string;
+        full_name: string;
+        phone: string | null;
+        avatar_url: string | null;
+        auth_provider: 'password' | 'google';
+        password_hash: string;
+        role: 'buyer' | 'admin';
+        is_active: number;
+        created_at: string;
+      }>();
+
+    if (!buyer) {
+      return c.json({ error: 'Invalid email or password.' }, 401);
+    }
+    if (buyer.is_active !== 1) {
+      return c.json({ error: 'This account is currently suspended. Contact support.' }, 403);
+    }
+    if (!buyer.password_hash) {
+      return c.json({ error: 'This account uses Google Sign-In. Please continue with Google.' }, 401);
+    }
+
+    const ok = await verifyPasswordSafe(password, buyer.password_hash);
+    if (!ok) {
+      return c.json({ error: 'Invalid email or password.' }, 401);
+    }
+
+    const signingSecret = await resolveSessionSigningSecret(c.env);
+    const sessionToken = await createBuyerSessionToken(
+      { id: buyer.id, email: buyer.email, role: buyer.role },
+      signingSecret
+    );
+    c.header('Set-Cookie', buildBuyerSessionCookie(c, sessionToken, 604800));
+
+    return c.json({
+      ok: true,
+      user: {
+        id: buyer.id,
+        email: buyer.email,
+        full_name: buyer.full_name,
+        phone: buyer.phone,
+        avatar_url: buyer.avatar_url,
+        auth_provider: buyer.auth_provider,
+        role: buyer.role,
+        is_active: true,
+        created_at: buyer.created_at,
+      },
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to sign in.';
+    return c.json({ error: `Sign in failed: ${message}` }, 500);
+  }
+});
+
 // GET /api/auth/me — Returns currently signed-in user from HttpOnly session cookie or Bearer token
 app.get('/api/auth/me', async (c: AppContext) => {
   c.header('Cache-Control', 'no-store');
@@ -1149,32 +1376,38 @@ app.get('/api/auth/me', async (c: AppContext) => {
   const cookies = parseCookies(c.req.header('Cookie'));
   const token = bearerToken || cookies.awd_session || '';
 
-  if (!token || !c.env.SESSION_SECRET) {
+  if (!token) {
     return c.json({ user: null });
   }
 
-  const verified = await verifySessionTokenString(token, c.env.SESSION_SECRET);
-  if (!verified) {
+  try {
+    const signingSecret = await resolveSessionSigningSecret(c.env);
+    const verified = await verifySessionTokenString(token, signingSecret);
+    if (!verified) {
+      return c.json({ user: null });
+    }
+
+    await ensureBuyersTable(c.env.MASTER_DB);
+    const buyer = await c.env.MASTER_DB.prepare(
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active, created_at
+       FROM buyers WHERE id = ?1 LIMIT 1`
+    )
+      .bind(verified.id)
+      .first<Record<string, unknown>>();
+
+    if (!buyer || buyer.is_active !== 1) {
+      return c.json({ user: null });
+    }
+
+    return c.json({
+      user: {
+        ...buyer,
+        is_active: true,
+      },
+    });
+  } catch {
     return c.json({ user: null });
   }
-
-  const buyer = await c.env.MASTER_DB.prepare(
-    `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active, created_at
-     FROM buyers WHERE id = ?1 LIMIT 1`
-  )
-    .bind(verified.id)
-    .first<Record<string, unknown>>();
-
-  if (!buyer || buyer.is_active !== 1) {
-    return c.json({ user: null });
-  }
-
-  return c.json({
-    user: {
-      ...buyer,
-      is_active: true,
-    },
-  });
 });
 
 // POST /api/auth/logout — Validates Origin header (CSRF protection) and clears session cookie
@@ -1185,10 +1418,7 @@ app.post('/api/auth/logout', async (c: AppContext) => {
     return c.json({ error: 'Invalid request origin.' }, 403);
   }
 
-  c.header(
-    'Set-Cookie',
-    'awd_session=; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=0'
-  );
+  c.header('Set-Cookie', buildBuyerSessionCookie(c, '', 0));
   c.header('Cache-Control', 'no-store');
   return c.json({ ok: true });
 });
@@ -1199,22 +1429,26 @@ app.post('/api/auth/logout', async (c: AppContext) => {
 
 // GET /api/catalog — List active catalog projects (zero internal weights or repo paths exposed)
 app.get('/api/catalog', async (c: AppContext) => {
-  const rows = await c.env.MASTER_DB.prepare(
-    `SELECT id, slug, name, tagline, description, tier_name,
-            price_bdt, renewal_bdt, billing_days, demo_url, bundle_version,
-            domain_mode, features_json, release_notes_json, is_active, created_at, updated_at
-     FROM catalog_projects
-     WHERE is_active = 1
-     ORDER BY capacity_weight DESC, price_bdt DESC`
-  ).all<Record<string, unknown>>();
+  try {
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT id, slug, name, tagline, description, tier_name,
+              price_bdt, renewal_bdt, billing_days, demo_url, bundle_version,
+              domain_mode, features_json, release_notes_json, is_active, created_at, updated_at
+       FROM catalog_projects
+       WHERE is_active = 1
+       ORDER BY capacity_weight DESC, price_bdt DESC`
+    ).all<Record<string, unknown>>();
 
-  const projects = rows.results.map((r: Record<string, unknown>) => ({
-    ...r,
-    is_active: r.is_active === 1,
-    features: parseJsonStringArray(r.features_json),
-  }));
+    const projects = rows.results.map((r: Record<string, unknown>) => ({
+      ...r,
+      is_active: r.is_active === 1,
+      features: parseJsonStringArray(r.features_json),
+    }));
 
-  return c.json({ projects });
+    return c.json({ projects });
+  } catch {
+    return c.json({ projects: [] });
+  }
 });
 
 /**
@@ -1692,36 +1926,45 @@ app.post('/api/orders/:id/trxid', verifyBuyerAuth, async (c: AppContext) => {
   return c.json({ ok: true, status: 'payment_submitted', payment_trx_id: trxCheck.normalized });
 });
 
-// GET /api/buyer/deployments — View own deployments, NS status, live URL & 1-time admin setup link
-app.get('/api/buyer/deployments', verifyBuyerAuth, async (c: AppContext) => {
+async function handleListBuyerOrders(c: AppContext) {
+  c.header('Cache-Control', 'no-store');
   const user = c.get('user')!;
-  const rows = await c.env.MASTER_DB.prepare(
-    `SELECT d.id, d.project_id, p.name AS project_name, p.renewal_bdt, p.billing_days,
-            d.domain, d.domain_mode, d.buyer_domain, d.workers_dev, d.workers_dev_url,
-            d.is_preview_subdomain,
-            d.amount_bdt, d.payment_provider, d.gateway_invoice_id, d.gateway_checkout_url,
-            d.payment_method, d.payment_trx_id, d.status,
-            d.cf_nameservers_json, d.ns_verified_at, d.ns_deadline_at,
-            d.deployed_version, d.live_url, d.admin_setup_url, d.admin_setup_used_at,
-            d.expires_at, d.created_at, d.updated_at
-     FROM deployments d
-     JOIN catalog_projects p ON p.id = d.project_id
-     WHERE d.buyer_id = ?1
-     ORDER BY d.created_at DESC`
-  )
-    .bind(user.id)
-    .all<Record<string, unknown>>();
+  try {
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT d.id, d.buyer_id, d.project_id, p.name AS project_name, p.renewal_bdt, p.billing_days,
+              d.domain, d.domain_normalized, d.domain_mode, d.buyer_domain, d.workers_dev, d.workers_dev_url,
+              d.is_preview_subdomain,
+              d.amount_bdt, d.payment_provider, d.gateway_invoice_id, d.gateway_checkout_url,
+              d.payment_method, d.payment_sender, d.payment_trx_id, d.payment_verified_at, d.status,
+              d.cf_nameservers_json, d.ns_verified_at, d.ns_deadline_at,
+              d.deployed_version, d.live_url, d.admin_setup_url, d.admin_setup_used_at,
+              d.expires_at, d.created_at, d.updated_at
+       FROM deployments d
+       JOIN catalog_projects p ON p.id = d.project_id
+       WHERE d.buyer_id = ?1
+       ORDER BY d.created_at DESC`
+    )
+      .bind(user.id)
+      .all<Record<string, unknown>>();
 
-  const deployments = rows.results.map((r: Record<string, unknown>) => ({
-    ...r,
-    workers_dev: r.workers_dev === 1,
-    is_preview_subdomain: r.is_preview_subdomain === 1,
-    cf_nameservers: parseJsonStringArray(r.cf_nameservers_json),
-    // Never expose capacity_weight, Cloudflare account ID, R2 prefix, or job_token_hash to buyers.
-  }));
+    const deployments = rows.results.map((r: Record<string, unknown>) => ({
+      ...r,
+      workers_dev: r.workers_dev === 1,
+      is_preview_subdomain: r.is_preview_subdomain === 1,
+      cf_nameservers: parseJsonStringArray(r.cf_nameservers_json),
+      // Never expose capacity_weight, Cloudflare account ID, R2 prefix, or job_token_hash to buyers.
+    }));
 
-  return c.json({ deployments });
-});
+    return c.json({ orders: deployments, deployments });
+  } catch {
+    return c.json({ orders: [], deployments: [] });
+  }
+}
+
+// Strict authenticated buyer order/deployment listing routes (returns 401 if unauthenticated; scoped strictly to user.id)
+app.get('/api/orders', verifyBuyerAuth, handleListBuyerOrders);
+app.get('/api/deployments', verifyBuyerAuth, handleListBuyerOrders);
+app.get('/api/buyer/deployments', verifyBuyerAuth, handleListBuyerOrders);
 
 async function attachCustomDomainToDeployment(
   c: AppContext,
@@ -1932,22 +2175,93 @@ async function detachCustomDomainFromDeployment(
   });
 }
 
-// POST /api/buyer/deployments/:id/attach-domain — Add or connect buyer's custom domain
-app.post('/api/buyer/deployments/:id/attach-domain', verifyBuyerAuth, async (c: AppContext) => {
+// POST /api/buyer/deployments/:id/attach-domain & /api/orders/:id/attach-domain — Add or connect buyer's custom domain
+async function handleBuyerAttachDomain(c: AppContext) {
   const user = c.get('user')!;
   const deploymentId = c.req.param('id') ?? '';
   if (!deploymentId) return c.json({ error: 'Order ID is required.' }, 400);
   const body = (await c.req.json().catch(() => ({}))) as { domain?: string };
   return attachCustomDomainToDeployment(c, deploymentId, body.domain ?? '', 'buyer', user.id);
-});
+}
+app.post('/api/buyer/deployments/:id/attach-domain', verifyBuyerAuth, handleBuyerAttachDomain);
+app.post('/api/orders/:id/attach-domain', verifyBuyerAuth, handleBuyerAttachDomain);
 
-// POST /api/buyer/deployments/:id/remove-domain — Disconnect custom domain and revert to free address
-app.post('/api/buyer/deployments/:id/remove-domain', verifyBuyerAuth, async (c: AppContext) => {
+// POST /api/buyer/deployments/:id/remove-domain & /api/orders/:id/remove-domain — Disconnect custom domain
+async function handleBuyerRemoveDomain(c: AppContext) {
   const user = c.get('user')!;
   const deploymentId = c.req.param('id') ?? '';
   if (!deploymentId) return c.json({ error: 'Order ID is required.' }, 400);
   return detachCustomDomainFromDeployment(c, deploymentId, 'buyer', user.id);
-});
+}
+app.post('/api/buyer/deployments/:id/remove-domain', verifyBuyerAuth, handleBuyerRemoveDomain);
+app.post('/api/orders/:id/remove-domain', verifyBuyerAuth, handleBuyerRemoveDomain);
+
+// POST /api/buyer/deployments/:id/request-update & /api/orders/:id/request-update — Authenticated buyer update trigger
+async function handleBuyerRequestUpdate(c: AppContext) {
+  const user = c.get('user')!;
+  const deploymentId = (c.req.param('id') ?? '').trim();
+  if (!deploymentId) return c.json({ error: 'Order ID is required.' }, 400);
+
+  const dep = await c.env.MASTER_DB.prepare(
+    `SELECT d.id, d.status, d.cf_account_id, d.client_d1_id, d.deployed_version, d.expires_at,
+            p.bundle_version
+     FROM deployments d
+     JOIN catalog_projects p ON p.id = d.project_id
+     WHERE d.id = ?1 AND d.buyer_id = ?2
+     LIMIT 1`
+  )
+    .bind(deploymentId, user.id)
+    .first<{
+      id: string;
+      status: string;
+      cf_account_id: string | null;
+      client_d1_id: string | null;
+      deployed_version: string | null;
+      expires_at: string | null;
+      bundle_version: string;
+    }>();
+
+  if (!dep) return c.json({ error: 'Order not found.' }, 404);
+  if (!dep.cf_account_id) return c.json({ error: 'Deployment is not provisioned yet.' }, 409);
+  if (dep.status === 'updating' || dep.status === 'provisioning') {
+    return c.json({ ok: true, status: dep.status, message: 'Update is already in progress.' }, 202);
+  }
+  if (dep.status !== 'live') {
+    return c.json({ error: `Updates require an active deployment (current status: ${dep.status}).` }, 403);
+  }
+  if (dep.expires_at && Date.now() > Date.parse(dep.expires_at)) {
+    return c.json({ error: 'Subscription expired. Renew before applying updates.' }, 403);
+  }
+  if (!isUpgradeAvailable(dep.deployed_version, dep.bundle_version)) {
+    return c.json({
+      ok: true,
+      deployment_id: dep.id,
+      status: 'live',
+      already_up_to_date: true,
+      current_version: dep.deployed_version,
+      latest_version: dep.bundle_version,
+    });
+  }
+
+  const dispatched = await dispatchDeploymentJob(
+    c,
+    dep.id,
+    `Buyer-initiated update (${dep.deployed_version ?? 'unknown'} -> v${dep.bundle_version})`,
+    {
+      targetStatus: 'updating',
+      d1DatabaseId: dep.client_d1_id,
+    }
+  );
+
+  return c.json({
+    ok: true,
+    deployment_id: dep.id,
+    status: dispatched.status,
+    target_version: dep.bundle_version,
+  });
+}
+app.post('/api/buyer/deployments/:id/request-update', verifyBuyerAuth, handleBuyerRequestUpdate);
+app.post('/api/orders/:id/request-update', verifyBuyerAuth, handleBuyerRequestUpdate);
 
 // POST /api/buyer/deployments/:id/renew — Initiate 1-click TakaPulse renewal checkout
 app.post('/api/buyer/deployments/:id/renew', verifyBuyerAuth, async (c: AppContext) => {
@@ -2719,39 +3033,84 @@ app.delete('/api/admin/orders/:id', verifyAdminAuth, async (c: AppContext) => {
 
 // GET /api/admin/deployments
 app.get('/api/admin/deployments', verifyAdminAuth, async (c: AppContext) => {
-  const rows = await c.env.MASTER_DB.prepare(
-    `SELECT d.*, p.name AS project_name, b.email AS buyer_email, b.full_name AS buyer_name,
-            a.label AS cf_account_label
-     FROM deployments d
-     JOIN catalog_projects p ON p.id = d.project_id
-     JOIN buyers b ON b.id = d.buyer_id
-     LEFT JOIN cf_accounts a ON a.id = d.cf_account_id
-     ORDER BY d.created_at DESC`
-  ).all<Record<string, unknown>>();
+  try {
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT d.*, p.name AS project_name, b.email AS buyer_email, b.full_name AS buyer_name,
+              a.label AS cf_account_label
+       FROM deployments d
+       LEFT JOIN catalog_projects p ON p.id = d.project_id
+       LEFT JOIN buyers b ON b.id = d.buyer_id
+       LEFT JOIN cf_accounts a ON a.id = d.cf_account_id
+       ORDER BY d.created_at DESC`
+    ).all<Record<string, unknown>>();
 
-  return c.json({
-    deployments: rows.results.map((r: Record<string, unknown>) => ({
-      ...r,
-      cf_nameservers: parseJsonStringArray(r.cf_nameservers_json),
-      job_token_hash: undefined, // Never expose hashes on listing endpoints
-    })),
-  });
+    return c.json({
+      deployments: rows.results.map((r: Record<string, unknown>) => ({
+        ...r,
+        workers_dev: r.workers_dev === 1,
+        is_preview_subdomain: r.is_preview_subdomain === 1,
+        cf_nameservers: parseJsonStringArray(r.cf_nameservers_json),
+        job_token_hash: undefined, // Never expose hashes on listing endpoints
+      })),
+    });
+  } catch {
+    return c.json({ deployments: [] });
+  }
+});
+
+// GET /api/admin/buyers — Real buyer accounts stored in D1 (never returns password_hash)
+app.get('/api/admin/buyers', verifyAdminAuth, async (c: AppContext) => {
+  try {
+    await ensureBuyersTable(c.env.MASTER_DB);
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active, created_at
+       FROM buyers
+       ORDER BY created_at DESC`
+    ).all<Record<string, unknown>>();
+    return c.json({
+      buyers: rows.results.map((r: Record<string, unknown>) => ({
+        ...r,
+        is_active: r.is_active === 1,
+      })),
+    });
+  } catch {
+    return c.json({ buyers: [] });
+  }
+});
+
+// GET /api/admin/logs — Recent real deployment logs from D1
+app.get('/api/admin/logs', verifyAdminAuth, async (c: AppContext) => {
+  try {
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT id, deployment_id, level, stage, message, meta_json, created_at
+       FROM deployment_logs
+       ORDER BY created_at DESC
+       LIMIT 200`
+    ).all<Record<string, unknown>>();
+    return c.json({ logs: rows.results });
+  } catch {
+    return c.json({ logs: [] });
+  }
 });
 
 // GET /api/admin/deployments/:id/logs
 app.get('/api/admin/deployments/:id/logs', verifyAdminAuth, async (c: AppContext) => {
   const id = c.req.param('id');
-  const rows = await c.env.MASTER_DB.prepare(
-    `SELECT id, deployment_id, level, stage, message, meta_json, created_at
-     FROM deployment_logs
-     WHERE deployment_id = ?1
-     ORDER BY created_at DESC
-     LIMIT 200`
-  )
-    .bind(id)
-    .all<Record<string, unknown>>();
+  try {
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT id, deployment_id, level, stage, message, meta_json, created_at
+       FROM deployment_logs
+       WHERE deployment_id = ?1
+       ORDER BY created_at DESC
+       LIMIT 200`
+    )
+      .bind(id)
+      .all<Record<string, unknown>>();
 
-  return c.json({ logs: rows.results });
+    return c.json({ logs: rows.results });
+  } catch {
+    return c.json({ logs: [] });
+  }
 });
 
 /**

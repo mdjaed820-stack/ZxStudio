@@ -8,20 +8,16 @@ import {
   User,
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
-import { isSafeBrandAssetUrl, type SystemSettings } from '../../lib/types';
+import { isSafeBrandAssetUrl, type Buyer, type SystemSettings } from '../../lib/types';
 import type { ActionResult } from '../lib/controlStore';
 import { ScrollReveal } from './ScrollReveal';
 
 interface LoginViewProps {
   initialMode?: 'login' | 'signup';
   settings: SystemSettings;
-  onEmailSignIn: (input: { email: string; password: string }) => ActionResult;
-  onEmailSignUp: (input: { full_name: string; email: string; password: string }) => ActionResult;
-  onGoogleLogin: (profile?: {
-    email?: string;
-    full_name?: string;
-    avatar_url?: string | null;
-  }) => ActionResult;
+  onEmailSignIn: (input: { email: string; password: string }) => Promise<ActionResult>;
+  onEmailSignUp: (input: { full_name: string; email: string; password: string }) => Promise<ActionResult>;
+  onGoogleLogin: (profile?: Buyer) => ActionResult;
   onAuthSuccess: () => void;
   onSwitchMode?: (mode: 'login' | 'signup') => void;
 }
@@ -40,6 +36,7 @@ export function LoginView({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
 
   useEffect(() => {
@@ -58,19 +55,25 @@ export function LoginView({
     onSwitchMode?.(next);
   };
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
-    const res =
-      mode === 'signup'
-        ? onEmailSignUp({ full_name: fullName, email, password })
-        : onEmailSignIn({ email, password });
+    setSubmitting(true);
+    try {
+      const res =
+        mode === 'signup'
+          ? await onEmailSignUp({ full_name: fullName, email, password })
+          : await onEmailSignIn({ email, password });
 
-    if (!res.ok) {
-      setError(res.message);
-      return;
+      if (!res.ok) {
+        setError(res.message);
+        return;
+      }
+      onAuthSuccess();
+    } finally {
+      setSubmitting(false);
     }
-    onAuthSuccess();
   };
 
   const handleContinueWithGoogle = async () => {
@@ -79,88 +82,79 @@ export function LoginView({
     setGoogleLoading(true);
 
     try {
-      // Attempt live OAuth 2.0 backend route first when hosted on production Worker
       const resp = await fetch('/api/auth/google?mode=json', {
         method: 'GET',
         credentials: 'include',
         headers: { Accept: 'application/json' },
       });
 
-      const contentType = resp.headers.get('content-type') ?? '';
-      if (resp.ok && contentType.includes('application/json')) {
-        const data = (await resp.json()) as { url?: string };
-        if (data.url && data.url.startsWith('https://accounts.google.com/')) {
-          const popup = window.open(
-            data.url,
-            'google_oauth_login',
-            'width=520,height=640,noopener=no'
-          );
-          if (!popup) {
-            window.location.href = data.url;
-            return;
-          }
-
-          await new Promise<void>((resolve, reject) => {
-            const onMessage = (event: MessageEvent) => {
-              if (event.origin !== window.location.origin) return;
-              if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-                cleanup();
-                resolve();
-              } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-                cleanup();
-                reject(new Error('Google sign-in was cancelled.'));
-              }
-            };
-            const pollClosed = window.setInterval(() => {
-              if (popup.closed) {
-                cleanup();
-                reject(new Error('Google sign-in window closed before completing.'));
-              }
-            }, 500);
-            const cleanup = () => {
-              window.removeEventListener('message', onMessage);
-              window.clearInterval(pollClosed);
-            };
-            window.addEventListener('message', onMessage);
-          });
-
-          const meRes = await fetch('/api/auth/me', { credentials: 'include' });
-          if (meRes.ok) {
-            const meData = (await meRes.json()) as {
-              user?: { email?: string; full_name?: string; avatar_url?: string | null } | null;
-            };
-            if (meData.user) {
-              const res = onGoogleLogin(meData.user);
-              if (res.ok) {
-                onAuthSuccess();
-                return;
-              }
-            }
-          }
-          setError('Unable to verify your Google session. Please try again.');
-          return;
-        }
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('Google sign-in')) {
-        setError(err.message);
-        setGoogleLoading(false);
+      const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        setError('Google sign-in is not available right now. Please sign in with email and password.');
         return;
       }
-      // Fall through to interactive local preview sign-in when backend route is not attached
-    }
 
-    const previewRes = onGoogleLogin({
-      email: email.trim().includes('@') ? email.trim() : 'rafiq@topupzone.bd',
-      full_name: fullName.trim() || 'Rafiq Hasan',
-      avatar_url: null,
-    });
-    setGoogleLoading(false);
-    if (!previewRes.ok) {
-      setError(previewRes.message);
-      return;
+      const data = (await resp.json().catch(() => ({}))) as { url?: string; error?: string };
+      if (!resp.ok || !data.url || !data.url.startsWith('https://accounts.google.com/')) {
+        setError(data.error ?? 'Google sign-in is not configured yet. Please use email and password.');
+        return;
+      }
+
+      const popup = window.open(
+        data.url,
+        'google_oauth_login',
+        'width=520,height=640,noopener=no'
+      );
+      if (!popup) {
+        window.location.href = data.url;
+        return;
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const onMessage = (event: MessageEvent) => {
+          if (event.origin !== window.location.origin) return;
+          if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+            cleanup();
+            resolve();
+          } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+            cleanup();
+            reject(new Error('Google sign-in was cancelled.'));
+          }
+        };
+        const pollClosed = window.setInterval(() => {
+          if (popup.closed) {
+            cleanup();
+            reject(new Error('Google sign-in window closed before completing.'));
+          }
+        }, 500);
+        const cleanup = () => {
+          window.removeEventListener('message', onMessage);
+          window.clearInterval(pollClosed);
+        };
+        window.addEventListener('message', onMessage);
+      });
+
+      const meRes = await fetch('/api/auth/me', { credentials: 'include' });
+      if (meRes.ok) {
+        const meData = (await meRes.json()) as { user?: Buyer | null };
+        if (meData.user) {
+          const res = onGoogleLogin(meData.user);
+          if (res.ok) {
+            onAuthSuccess();
+            return;
+          }
+        }
+      }
+      setError('Unable to verify your Google session. Please try again.');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Google sign-in failed. Please try email and password.'
+      );
+    } finally {
+      setGoogleLoading(false);
     }
-    onAuthSuccess();
   };
 
   return (
@@ -343,10 +337,20 @@ export function LoginView({
 
             <button
               type="submit"
-              className="awd-btn-primary w-full h-11 px-4 rounded-xl text-sm font-medium text-white inline-flex items-center justify-center gap-2"
+              disabled={submitting}
+              className="awd-btn-primary w-full h-11 px-4 rounded-xl text-sm font-medium text-white inline-flex items-center justify-center gap-2 disabled:opacity-60"
             >
-              {mode === 'login' ? 'Sign In' : 'Create Account'}
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  {mode === 'login' ? 'Signing in…' : 'Creating account…'}
+                </>
+              ) : (
+                <>
+                  {mode === 'login' ? 'Sign In' : 'Create Account'}
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </>
+              )}
             </button>
           </form>
 

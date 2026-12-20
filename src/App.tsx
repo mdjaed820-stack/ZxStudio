@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { ShieldAlert } from 'lucide-react';
+import { Lock, ShieldAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { isSafeBrandAssetUrl, type CatalogProject, type DeploymentRecord } from '../lib/types';
 import { AdminLoginView } from './components/AdminLoginView';
@@ -95,6 +95,21 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Hydrate real D1 buyer orders whenever a buyer signs in
+  const currentUserId = store.currentUser?.id ?? null;
+  useEffect(() => {
+    if (currentUserId) {
+      void store.refreshBuyerOrders();
+    }
+  }, [currentUserId, store.refreshBuyerOrders]);
+
+  // Hydrate real D1 admin records whenever an admin session is active
+  useEffect(() => {
+    if (isAdminSession) {
+      void store.refreshAdminData();
+    }
+  }, [isAdminSession, store.refreshAdminData]);
 
   // Dynamically sync document <title> with white-label Site Name & Tagline
   const siteName = store.settings.site_name || 'Auto Web Delivery';
@@ -194,24 +209,73 @@ export default function App() {
         />
       )}
 
-      {(route === '/orders' || route === '/dashboard') && (
-        <DashboardView
-          projects={store.projects}
-          deployments={store.deployments}
-          tickets={store.tickets}
-          settings={store.settings}
-          onSubmitTrxId={store.submitTrxId}
-          onCompleteTakaPulse={store.completeTakaPulsePayment}
-          onAttachCustomDomain={(id, d) => store.attachCustomDomain(id, d, 'buyer')}
-          onRemoveCustomDomain={(id) => store.removeCustomDomain(id, 'buyer')}
-          onCompleteRenewal={store.completeTakaPulseRenewal}
-          onCheckDomainHealth={store.checkDomainHealth}
-          onRequestSiteUpdate={(id) => store.pushUpdateToDeployment(id, 'client')}
-          onCreateSupportTicket={store.createSupportTicket}
-          onNotifyCopy={(label) => store.showNotice('success', `Copied ${label} to clipboard.`)}
-          onGoCatalog={() => navigate('/')}
-        />
-      )}
+      {(route === '/orders' || route === '/dashboard') &&
+        (!store.authChecked ? (
+          <div className="max-w-md mx-auto my-14 awd-surface rounded-2xl p-8 text-center text-xs text-slate-400">
+            Checking your session…
+          </div>
+        ) : store.currentUser ? (
+          <DashboardView
+            currentUser={store.currentUser}
+            loading={store.ordersLoading}
+            projects={store.projects}
+            deployments={store.deployments}
+            tickets={store.tickets}
+            settings={store.settings}
+            onSubmitTrxId={store.submitTrxId}
+            onCompleteTakaPulse={store.completeTakaPulsePayment}
+            onAttachCustomDomain={(id, d) => store.attachCustomDomain(id, d, 'buyer')}
+            onRemoveCustomDomain={(id) => store.removeCustomDomain(id, 'buyer')}
+            onCompleteRenewal={store.completeTakaPulseRenewal}
+            onCheckDomainHealth={store.checkDomainHealth}
+            onRequestSiteUpdate={(id) => store.pushUpdateToDeployment(id, 'client')}
+            onCreateSupportTicket={store.createSupportTicket}
+            onNotifyCopy={(label) => store.showNotice('success', `Copied ${label} to clipboard.`)}
+            onGoCatalog={() => navigate('/')}
+          />
+        ) : (
+          <section
+            aria-labelledby="orders-signin-title"
+            className="max-w-md mx-auto my-10 sm:my-14 awd-surface rounded-2xl p-6 sm:p-8 text-center space-y-5"
+          >
+            <div className="mx-auto h-12 w-12 rounded-2xl bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center text-indigo-300">
+              <Lock className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div className="space-y-1.5">
+              <h1 id="orders-signin-title" className="text-xl font-bold text-white">
+                Please sign in to view your orders
+              </h1>
+              <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                Sign in with your account or Google to access your ordered websites, domain settings, and renewals.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => navigate('/login')}
+                className="awd-btn-primary w-full sm:w-auto h-10 px-5 rounded-xl text-xs font-semibold text-white"
+              >
+                Sign In / Google Login
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/signup')}
+                className="w-full sm:w-auto h-10 px-4 rounded-xl border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-slate-200 transition-colors"
+              >
+                Create Account
+              </button>
+            </div>
+            <div className="pt-2 border-t border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => navigate('/')}
+                className="text-xs text-slate-400 hover:text-indigo-300 transition-colors"
+              >
+                Browse Catalog
+              </button>
+            </div>
+          </section>
+        ))}
 
       {route === '/releases' && (
         <ReleasesView
@@ -315,7 +379,6 @@ export default function App() {
             onToggleBuyerActive={store.toggleBuyerActive}
             onSaveSettings={store.saveSettings}
             onRunCron={store.runCronMaintenance}
-            onResetState={store.resetDemoState}
             onExitAdmin={handleAdminLogout}
           />
         ) : adminSessionChecked ? (
@@ -335,10 +398,15 @@ export default function App() {
 
       {orderModalOpen && (
         <OrderModal
+          currentUser={store.currentUser}
           project={orderModalProject}
           projects={store.projects}
           settings={store.settings}
           onClose={() => setOrderModalOpen(false)}
+          onRequireSignIn={() => {
+            setOrderModalOpen(false);
+            navigate('/login');
+          }}
           onSubmitOrder={store.createOrder}
           onCompleteTakaPulse={store.completeTakaPulsePayment}
           onNotifyCopy={(label) => store.showNotice('success', `Copied ${label} to clipboard.`)}

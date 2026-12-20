@@ -25,6 +25,7 @@ import {
   isUpgradeAvailable,
   normalizeDomain,
   safeHttpsUrl,
+  type Buyer,
   type CatalogProject,
   type DeploymentRecord,
   type DomainHealthResult,
@@ -33,7 +34,6 @@ import {
   type SystemSettings,
 } from '../../lib/types';
 import type { ActionResult } from '../lib/controlStore';
-import { CURRENT_BUYER_ID } from '../data/seed';
 import {
   AnimatedCounter,
   EmptyStateIllustration,
@@ -44,6 +44,8 @@ import { ScrollReveal } from './ScrollReveal';
 import { DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
 
 interface DashboardViewProps {
+  currentUser: Buyer;
+  loading?: boolean;
   projects: CatalogProject[];
   deployments: DeploymentRecord[];
   tickets: SupportTicketRecord[];
@@ -98,6 +100,8 @@ function getProgressIndex(status: DeploymentRecord['status']): number {
 }
 
 export function DashboardView({
+  currentUser,
+  loading = false,
   projects,
   deployments,
   tickets,
@@ -143,7 +147,7 @@ export function DashboardView({
   const [ticketError, setTicketError] = useState<string | null>(null);
 
   const projectMap = new Map(projects.map((p) => [p.id, p]));
-  const buyerOrders = deployments.filter((d) => d.buyer_id === CURRENT_BUYER_ID);
+  const buyerOrders = deployments.filter((d) => d.buyer_id === currentUser.id);
 
   const liveCount = buyerOrders.filter((d) => d.status === 'live').length;
   const attentionCount = buyerOrders.filter((d) => {
@@ -383,11 +387,15 @@ export function DashboardView({
         </div>
       )}
 
-      {buyerOrders.length === 0 ? (
+      {loading && buyerOrders.length === 0 ? (
+        <div className="awd-surface rounded-2xl p-10 text-center text-sm text-slate-400">
+          Loading your orders…
+        </div>
+      ) : buyerOrders.length === 0 ? (
         <EmptyStateIllustration
-          title="No sites ordered yet"
+          title="No orders yet"
           description="Order a web package from the catalog with your custom domain or a free preview subdomain to launch immediately."
-          actionLabel="Go to Catalog"
+          actionLabel="Browse Catalog"
           onAction={onGoCatalog}
         />
       ) : filteredOrders.length === 0 ? (

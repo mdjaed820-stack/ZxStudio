@@ -9,6 +9,7 @@ import {
   normalizePreviewSlug,
   PREVIEW_SUBDOMAIN_ROOT,
   safeHttpsUrl,
+  type Buyer,
   type CatalogProject,
   type PaymentMethod,
   type PaymentProvider,
@@ -18,10 +19,12 @@ import type { ActionResult } from '../lib/controlStore';
 import { formatBdt } from './StatusText';
 
 interface OrderModalProps {
+  currentUser: Buyer | null;
   project: CatalogProject | null;
   projects: CatalogProject[];
   settings: SystemSettings;
   onClose: () => void;
+  onRequireSignIn?: () => void;
   onSubmitOrder: (input: {
     projectId: string;
     domain: string;
@@ -41,10 +44,12 @@ type PaymentMode = 'takapulse' | 'manual' | 'later';
 type DomainMode = 'custom' | 'preview';
 
 export function OrderModal({
+  currentUser,
   project,
   projects,
   settings,
   onClose,
+  onRequireSignIn,
   onSubmitOrder,
   onCompleteTakaPulse,
   onNotifyCopy,
@@ -95,6 +100,12 @@ export function OrderModal({
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    if (!currentUser) {
+      setError('Please sign in to place an order.');
+      onRequireSignIn?.();
+      return;
+    }
 
     if (!currentProject) {
       setError('Select a web package.');
@@ -606,7 +617,7 @@ export function OrderModal({
                         type="text"
                         value={trxId}
                         onChange={(e) => setTrxId(e.target.value.toUpperCase())}
-                        placeholder="BKS92KL84M"
+                        placeholder="Enter Transaction ID"
                         className="w-full h-10 px-3 rounded-lg bg-[#080A10] border border-white/[0.12] text-sm font-mono uppercase text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>

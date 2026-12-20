@@ -17,7 +17,6 @@ import {
   Package,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Settings,
   ShoppingBag,
@@ -131,7 +130,6 @@ interface AdminViewProps {
   onToggleBuyerActive: (buyerId: string) => void;
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
   onRunCron: () => void;
-  onResetState: () => void;
   onExitAdmin?: () => void;
 }
 
@@ -229,7 +227,6 @@ export function AdminView({
   onToggleBuyerActive,
   onSaveSettings,
   onRunCron,
-  onResetState,
   onExitAdmin,
 }: AdminViewProps) {
   const [activeModule, setActiveModule] = useState<AdminModule>(initialModule);
@@ -553,14 +550,6 @@ export function AdminView({
           </nav>
 
           <div className="pt-3 border-t border-white/[0.08] space-y-1">
-            <button
-              type="button"
-              onClick={onResetState}
-              className="w-full h-9 px-3 rounded-lg text-xs font-medium text-slate-400 hover:text-slate-200 hover:bg-white/[0.05] flex items-center gap-2 transition-colors whitespace-nowrap"
-            >
-              <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              Reset Demo State
-            </button>
             {onExitAdmin && (
               <button
                 type="button"
