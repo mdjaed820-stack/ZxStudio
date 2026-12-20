@@ -5668,114 +5668,75 @@ app.post('/api/admin/deployments/:id/resume', verifyAdminAuth, async (c: AppCont
  * the minimal credentials required for this single deployment.
  */
 app.post('/api/internal/deploy-context', async (c: AppContext) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
-    deployment_id?: string;
-    job_token?: string;
+  const toHostname = (raw: string | null | undefined): string => {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = trimmed.includes('://') ? new URL(trimmed) : new URL(`https://${trimmed}`);
+      return parsed.hostname.toLowerCase();
+    } catch {
+      return getPublicSiteHost(trimmed).split('/')[0].split('?')[0].split('#')[0].toLowerCase();
+    }
   };
 
-  if (!body.deployment_id || !body.job_token) {
-    return c.json({ error: 'deployment_id and job_token are required.' }, 400);
-  }
-
-  const providedHash = await sha256Hex(body.job_token);
-
-  // Support isolated Dedicated Demo deployment jobs (`demo_*`) without mixing into buyer deployments
-  if (body.deployment_id.startsWith('demo_')) {
-    await ensureDemoDeploymentsTable(c.env.MASTER_DB);
-    const demoJob = await c.env.MASTER_DB.prepare(
-      `SELECT dd.id, dd.project_id, dd.client_worker_name, dd.client_d1_id, dd.client_d1_name,
-              dd.workers_dev_url, dd.r2_prefix, dd.job_token_hash, dd.job_token_expires, dd.job_token_used_at,
-              p.slug AS project_slug, p.bundle_version,
-              a.cf_account_id, a.api_token_enc
-       FROM demo_deployments dd
-       JOIN catalog_projects p ON p.id = dd.project_id
-       JOIN cf_accounts a ON a.id = dd.cf_account_id
-       WHERE dd.id = ?1 LIMIT 1`
-    )
-      .bind(body.deployment_id)
-      .first<{
-        id: string;
-        project_id: string;
-        client_worker_name: string;
-        client_d1_id: string | null;
-        client_d1_name: string;
-        workers_dev_url: string;
-        r2_prefix: string;
-        job_token_hash: string | null;
-        job_token_expires: string | null;
-        job_token_used_at: string | null;
-        project_slug: string;
-        bundle_version: string;
-        cf_account_id: string;
-        api_token_enc: string;
-      }>();
-
-    if (!demoJob || !demoJob.job_token_hash || demoJob.job_token_used_at) {
-      return c.json({ error: 'Invalid or already consumed demo job token.' }, 401);
-    }
-    if (!demoJob.job_token_expires || Date.now() > Date.parse(demoJob.job_token_expires)) {
-      return c.json({ error: 'Demo job token has expired.' }, 401);
-    }
-    if (!timingSafeEqual(providedHash, demoJob.job_token_hash)) {
-      return c.json({ error: 'Demo job token verification failed.' }, 403);
+  try {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
     }
 
-    const consumeDemo = await c.env.MASTER_DB.prepare(
-      `UPDATE demo_deployments
-       SET job_token_used_at = ?1, updated_at = ?1
-       WHERE id = ?2 AND job_token_hash = ?3 AND job_token_used_at IS NULL`
-    )
-      .bind(nowIso(), demoJob.id, providedHash)
-      .run();
+    const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as {
+      deployment_id?: unknown;
+      job_token?: unknown;
+    };
 
-    if (!consumeDemo.meta?.changes) {
-      return c.json({ error: 'Demo job token already consumed.' }, 409);
+    const deploymentId = typeof body.deployment_id === 'string' ? body.deployment_id.trim() : '';
+    const jobToken = typeof body.job_token === 'string' ? body.job_token.trim() : '';
+
+    if (!deploymentId || !jobToken) {
+      return c.json({ error: 'deployment_id and job_token are required.' }, 400);
     }
 
-    const encSecret = await resolveEncryptionSecret(c.env);
-    const cfApiToken = await decryptToken(demoJob.api_token_enc, encSecret);
-    return c.json({
-      deployment_id: demoJob.id,
-      domain: getPublicSiteHost(demoJob.workers_dev_url),
-      domain_mode: 'free_subdomain',
-      buyer_domain: null,
-      workers_dev: true,
-      workers_dev_url: demoJob.workers_dev_url,
-      project_slug: demoJob.project_slug,
-      bundle_version: demoJob.bundle_version,
-      cloudflare_account_id: demoJob.cf_account_id,
-      cloudflare_api_token: cfApiToken,
-      cloudflare_zone_id: null,
-      client_d1_id: demoJob.client_d1_id,
-      d1_database_id: demoJob.client_d1_id,
-      client_d1_name: demoJob.client_d1_name,
-      client_worker_name: demoJob.client_worker_name,
-      master_r2_prefix: demoJob.r2_prefix,
-      is_demo: true,
-    });
-  }
+    if (!c.env.MASTER_DB) {
+      return c.json({ error: 'D1 database binding (DB / MASTER_DB) is not configured.' }, 500);
+    }
 
-  const dep = await c.env.MASTER_DB.prepare(
-    `SELECT d.id, d.domain_normalized, d.domain_mode, d.buyer_domain, d.workers_dev, d.workers_dev_url,
-            d.r2_prefix, d.cf_zone_id, d.client_d1_id,
-            d.client_d1_name, d.client_worker_name, d.job_token_hash,
-            d.job_token_expires, d.job_token_used_at,
-            p.slug AS project_slug, p.bundle_version,
-            a.cf_account_id, a.api_token_enc
-     FROM deployments d
-     JOIN catalog_projects p ON p.id = d.project_id
-     JOIN cf_accounts a ON a.id = d.cf_account_id
-     WHERE d.id = ?1 LIMIT 1`
-  )
-    .bind(body.deployment_id)
-    .first<{
+    await ensureSchema(c.env.MASTER_DB);
+
+    const providedHash = await sha256Hex(jobToken);
+
+    type DemoJobRow = {
       id: string;
-      domain_normalized: string;
+      project_id: string | null;
+      client_worker_name: string | null;
+      client_d1_id: string | null;
+      client_d1_name: string | null;
+      workers_dev_url: string | null;
+      r2_prefix: string | null;
+      job_token_hash: string | null;
+      job_token_expires: string | null;
+      job_token_used_at: string | null;
+      legacy_worker_name?: string | null;
+      legacy_demo_url?: string | null;
+      project_slug: string | null;
+      bundle_version: string | null;
+      cf_account_row_id: string | null;
+      cf_account_id: string | null;
+      api_token_enc: string | null;
+      account_subdomain: string | null;
+      account_label: string | null;
+    };
+
+    type RegularJobRow = {
+      id: string;
+      domain_normalized: string | null;
       domain_mode: DomainMode | null;
       buyer_domain: string | null;
-      workers_dev: number;
+      workers_dev: number | null;
       workers_dev_url: string | null;
-      r2_prefix: string;
+      r2_prefix: string | null;
       cf_zone_id: string | null;
       client_d1_id: string | null;
       client_d1_name: string | null;
@@ -5783,61 +5744,278 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       job_token_hash: string | null;
       job_token_expires: string | null;
       job_token_used_at: string | null;
-      project_slug: string;
-      bundle_version: string;
-      cf_account_id: string;
-      api_token_enc: string;
-    }>();
+      project_id: string | null;
+      project_slug: string | null;
+      bundle_version: string | null;
+      cf_account_row_id: string | null;
+      cf_account_id: string | null;
+      api_token_enc: string | null;
+    };
 
-  if (!dep || !dep.job_token_hash || dep.job_token_used_at) {
-    return c.json({ error: 'Invalid or already consumed job token.' }, 401);
+    const findDemoJob = async (): Promise<DemoJobRow | null> => {
+      const demoCols = await getTableColumns(c.env.MASTER_DB, 'demo_deployments');
+      const legacyWorkerSelect = demoCols.has('worker_name')
+        ? 'dd.worker_name AS legacy_worker_name,'
+        : 'NULL AS legacy_worker_name,';
+      const legacyDemoUrlSelect = demoCols.has('demo_url')
+        ? 'dd.demo_url AS legacy_demo_url,'
+        : 'NULL AS legacy_demo_url,';
+
+      return c.env.MASTER_DB.prepare(
+        `SELECT dd.id, dd.project_id, dd.client_worker_name, dd.client_d1_id, dd.client_d1_name,
+                dd.workers_dev_url, dd.r2_prefix, dd.job_token_hash, dd.job_token_expires, dd.job_token_used_at,
+                ${legacyWorkerSelect}
+                ${legacyDemoUrlSelect}
+                p.slug AS project_slug, p.bundle_version,
+                a.id AS cf_account_row_id, a.cf_account_id, a.api_token_enc,
+                a.account_subdomain, a.label AS account_label
+         FROM demo_deployments dd
+         LEFT JOIN catalog_projects p ON p.id = dd.project_id
+         LEFT JOIN cf_accounts a ON a.id = dd.cf_account_id
+         WHERE dd.id = ?1 LIMIT 1`
+      )
+        .bind(deploymentId)
+        .first<DemoJobRow>();
+    };
+
+    const findRegularJob = async (): Promise<RegularJobRow | null> => {
+      return c.env.MASTER_DB.prepare(
+        `SELECT d.id, d.domain_normalized, d.domain_mode, d.buyer_domain, d.workers_dev, d.workers_dev_url,
+                d.r2_prefix, d.cf_zone_id, d.client_d1_id,
+                d.client_d1_name, d.client_worker_name, d.job_token_hash,
+                d.job_token_expires, d.job_token_used_at,
+                p.id AS project_id, p.slug AS project_slug, p.bundle_version,
+                a.id AS cf_account_row_id, a.cf_account_id, a.api_token_enc
+         FROM deployments d
+         LEFT JOIN catalog_projects p ON p.id = d.project_id
+         LEFT JOIN cf_accounts a ON a.id = d.cf_account_id
+         WHERE d.id = ?1 LIMIT 1`
+      )
+        .bind(deploymentId)
+        .first<RegularJobRow>();
+    };
+
+    let isDemo = deploymentId.startsWith('demo_');
+    let demoJob: DemoJobRow | null = null;
+    let regularJob: RegularJobRow | null = null;
+
+    if (isDemo) {
+      demoJob = await findDemoJob();
+      if (!demoJob) {
+        regularJob = await findRegularJob();
+        if (regularJob) {
+          isDemo = false;
+        }
+      }
+    } else {
+      regularJob = await findRegularJob();
+      if (!regularJob) {
+        demoJob = await findDemoJob();
+        if (demoJob) {
+          isDemo = true;
+        }
+      }
+    }
+
+    const record = isDemo ? demoJob : regularJob;
+    if (!record) {
+      return c.json(
+        {
+          error: isDemo
+            ? `Demo deployment "${deploymentId}" not found.`
+            : `Deployment "${deploymentId}" not found.`,
+        },
+        404
+      );
+    }
+
+    if (!record.job_token_hash) {
+      return c.json({ error: 'No active job_token is configured for this deployment.' }, 401);
+    }
+    if (record.job_token_used_at) {
+      return c.json({ error: 'Job token has already been consumed.' }, 401);
+    }
+    const expiresMs = record.job_token_expires ? Date.parse(record.job_token_expires) : NaN;
+    if (Number.isNaN(expiresMs) || Date.now() > expiresMs) {
+      return c.json({ error: 'Job token has expired.' }, 401);
+    }
+    if (!timingSafeEqual(providedHash, record.job_token_hash)) {
+      return c.json({ error: 'Job token verification failed.' }, 401);
+    }
+
+    if (!record.project_slug) {
+      return c.json({ error: 'Associated catalog package record not found.' }, 404);
+    }
+    if (!record.cf_account_row_id) {
+      return c.json({ error: 'Associated Cloudflare account record not found.' }, 404);
+    }
+    const cfAccountId = (record.cf_account_id ?? '').trim();
+    if (!cfAccountId) {
+      return c.json({ error: 'Cloudflare account ID (cf_account_id) is missing.' }, 500);
+    }
+    if (!record.api_token_enc || !record.api_token_enc.trim()) {
+      return c.json({ error: 'Encrypted Cloudflare API token is missing on the linked account.' }, 500);
+    }
+
+    // Decrypt BEFORE consuming the 1-time token so transient key/config failures don't burn the job token
+    let cfApiToken: string;
+    try {
+      const encSecret = await resolveEncryptionSecret(c.env);
+      cfApiToken = (await decryptToken(record.api_token_enc, encSecret)).trim();
+    } catch (err) {
+      return c.json(
+        {
+          error: `Failed to decrypt Cloudflare API token: ${
+            err instanceof Error ? err.message : 'decryption error'
+          }. Re-save the account token in CF Pool Manager.`,
+        },
+        500
+      );
+    }
+
+    if (!cfApiToken) {
+      return c.json({ error: 'Decrypted Cloudflare API token (cf_api_token) is empty.' }, 500);
+    }
+
+    let workerName = '';
+    let customDomain = '';
+    let d1DatabaseName = '';
+    let d1DatabaseId: string | null = null;
+    let r2Prefix = '';
+    let domainMode: DomainMode = 'custom_domain';
+    let buyerDomain: string | null = null;
+    let workersDev = false;
+    let workersDevUrl: string | null = null;
+    let cloudflareZoneId: string | null = null;
+
+    if (isDemo && demoJob) {
+      const safeSlug =
+        (demoJob.project_slug ?? 'app')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9-]/g, '-')
+          .replace(/-+/g, '-')
+          .replace(/^-|-$/g, '') || 'app';
+      workerName =
+        (demoJob.client_worker_name ?? '').trim() ||
+        (demoJob.legacy_worker_name ?? '').trim() ||
+        `demo-${safeSlug}`;
+      d1DatabaseName =
+        (demoJob.client_d1_name ?? '').trim() ||
+        `awd_demo_${safeSlug.replace(/-/g, '_')}`;
+      d1DatabaseId = demoJob.client_d1_id ? demoJob.client_d1_id.trim() || null : null;
+      r2Prefix = (demoJob.r2_prefix ?? '').trim() || makeR2Prefix(demoJob.id);
+
+      const rawDemoUrl =
+        (demoJob.workers_dev_url ?? '').trim() ||
+        (demoJob.legacy_demo_url ?? '').trim() ||
+        buildWorkersDevUrl(workerName, demoJob.account_subdomain || demoJob.account_label || 'edge-pool');
+      workersDevUrl = rawDemoUrl.includes('://') ? rawDemoUrl : `https://${toHostname(rawDemoUrl)}`;
+      customDomain = toHostname(workersDevUrl);
+      domainMode = 'free_subdomain';
+      buyerDomain = null;
+      workersDev = true;
+      cloudflareZoneId = null;
+    } else if (regularJob) {
+      const safeDepSlug = regularJob.id.replace(/[^a-z0-9]/gi, '').toLowerCase();
+      workerName = (regularJob.client_worker_name ?? '').trim() || `site-${safeDepSlug}`;
+      d1DatabaseName = (regularJob.client_d1_name ?? '').trim() || `awd_${safeDepSlug}`;
+      d1DatabaseId = regularJob.client_d1_id ? regularJob.client_d1_id.trim() || null : null;
+      r2Prefix = (regularJob.r2_prefix ?? '').trim() || makeR2Prefix(regularJob.id);
+
+      domainMode = regularJob.domain_mode ?? 'custom_domain';
+      buyerDomain = regularJob.buyer_domain ? regularJob.buyer_domain.trim() || null : null;
+      workersDev = regularJob.workers_dev === 1;
+      workersDevUrl = regularJob.workers_dev_url ? regularJob.workers_dev_url.trim() || null : null;
+      cloudflareZoneId = regularJob.cf_zone_id ? regularJob.cf_zone_id.trim() || null : null;
+
+      const workersDevHost = toHostname(workersDevUrl);
+      const buyerDomainHost = toHostname(buyerDomain);
+      const normalizedHost = toHostname(regularJob.domain_normalized);
+
+      customDomain =
+        domainMode === 'free_subdomain'
+          ? workersDevHost || normalizedHost
+          : buyerDomainHost || normalizedHost || workersDevHost;
+    }
+
+    const missingFields: string[] = [];
+    if (!cfApiToken) missingFields.push('cf_api_token');
+    if (!cfAccountId) missingFields.push('cf_account_id');
+    if (!workerName) missingFields.push('worker_name');
+    if (!customDomain) missingFields.push('custom_domain');
+    if (!d1DatabaseName) missingFields.push('d1_database_name');
+    if (!r2Prefix) missingFields.push('r2_prefix');
+
+    if (missingFields.length > 0) {
+      return c.json(
+        { error: `Deployment context is missing required field(s): ${missingFields.join(', ')}.` },
+        500
+      );
+    }
+
+    // Atomic one-time consumption prevents replay races
+    const consumeSql = isDemo
+      ? `UPDATE demo_deployments
+         SET job_token_used_at = ?1, updated_at = ?1
+         WHERE id = ?2 AND job_token_hash = ?3 AND job_token_used_at IS NULL`
+      : `UPDATE deployments
+         SET job_token_used_at = ?1, updated_at = ?1
+         WHERE id = ?2 AND job_token_hash = ?3 AND job_token_used_at IS NULL`;
+
+    const consume = await c.env.MASTER_DB.prepare(consumeSql)
+      .bind(nowIso(), record.id, providedHash)
+      .run();
+
+    if (!consume.meta?.changes) {
+      return c.json({ error: 'Job token has already been consumed.' }, 401);
+    }
+
+    if (!isDemo) {
+      try {
+        await writeLog(
+          c,
+          record.id,
+          'info',
+          'deploy',
+          'GitHub Actions consumed 1-time job_token and fetched scoped deploy context.'
+        );
+      } catch {
+        // Non-fatal logging error
+      }
+    }
+
+    return c.json({
+      deployment_id: record.id,
+      is_demo: isDemo,
+      // Canonical required fields
+      cf_api_token: cfApiToken,
+      cf_account_id: cfAccountId,
+      worker_name: workerName,
+      custom_domain: customDomain,
+      d1_database_name: d1DatabaseName,
+      d1_database_id: d1DatabaseId,
+      r2_prefix: r2Prefix,
+      // Backward-compatible aliases used by provision.yml
+      cloudflare_api_token: cfApiToken,
+      cloudflare_account_id: cfAccountId,
+      cloudflare_zone_id: cloudflareZoneId,
+      client_worker_name: workerName,
+      client_d1_name: d1DatabaseName,
+      client_d1_id: d1DatabaseId,
+      master_r2_prefix: r2Prefix,
+      domain: customDomain,
+      domain_mode: domainMode,
+      buyer_domain: buyerDomain,
+      workers_dev: workersDev,
+      workers_dev_url: workersDevUrl,
+      project_slug: record.project_slug,
+      bundle_version: record.bundle_version ?? '1.0.0',
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    return c.json({ error: `Failed to resolve deploy context: ${message}` }, 500);
   }
-
-  if (!dep.job_token_expires || Date.now() > Date.parse(dep.job_token_expires)) {
-    return c.json({ error: 'Job token has expired.' }, 401);
-  }
-
-  if (!timingSafeEqual(providedHash, dep.job_token_hash)) {
-    return c.json({ error: 'Job token verification failed.' }, 403);
-  }
-
-  // Atomic one-time consumption prevents replay races
-  const consume = await c.env.MASTER_DB.prepare(
-    `UPDATE deployments
-     SET job_token_used_at = ?1, updated_at = ?1
-     WHERE id = ?2 AND job_token_hash = ?3 AND job_token_used_at IS NULL`
-  )
-    .bind(nowIso(), dep.id, providedHash)
-    .run();
-
-  if (!consume.meta?.changes) {
-    return c.json({ error: 'Job token already consumed.' }, 409);
-  }
-
-  const encSecret = await resolveEncryptionSecret(c.env);
-  const cfApiToken = await decryptToken(dep.api_token_enc, encSecret);
-  const safeSlug = dep.id.replace(/[^a-z0-9]/gi, '').toLowerCase();
-
-  await writeLog(c, dep.id, 'info', 'deploy', 'GitHub Actions consumed 1-time job_token and fetched scoped deploy context.');
-
-  return c.json({
-    deployment_id: dep.id,
-    domain: dep.domain_normalized,
-    domain_mode: dep.domain_mode ?? 'custom_domain',
-    buyer_domain: dep.buyer_domain,
-    workers_dev: dep.workers_dev === 1,
-    workers_dev_url: dep.workers_dev_url,
-    project_slug: dep.project_slug,
-    bundle_version: dep.bundle_version,
-    cloudflare_account_id: dep.cf_account_id,
-    cloudflare_api_token: cfApiToken,
-    cloudflare_zone_id: dep.cf_zone_id,
-    client_d1_id: dep.client_d1_id,
-    d1_database_id: dep.client_d1_id,
-    client_d1_name: dep.client_d1_name ?? `awd_${safeSlug}`,
-    client_worker_name: dep.client_worker_name ?? `site-${safeSlug}`,
-    master_r2_prefix: dep.r2_prefix,
-  });
 });
 
 /**
