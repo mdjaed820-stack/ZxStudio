@@ -16,8 +16,8 @@ not_found_handling = "single-page-application"
 # D1 database (apply schema with `wrangler d1 migrations apply zxstudio-db --remote`)
 [[d1_databases]]
 binding = "DB"
-database_name = "zxstudio-db"
-database_id = "YOUR_D1_DATABASE_ID"
+database_name = "zx-studio"
+database_id = "03f618ba-098e-4dac-af1a-b4e5a7a1a2fb"
 migrations_dir = "migrations"
 
 # R2 bucket for uploaded branding assets & centralized site media prefixes
