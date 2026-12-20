@@ -159,9 +159,63 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return out;
 }
 
-let settingsTableEnsured = false;
+let schemaEnsured = false;
+let schemaEnsurePromise: Promise<void> | null = null;
 
-async function ensureSettingsTable(
+const ALLOWED_SCHEMA_TABLES = new Set([
+  'settings',
+  'catalog_projects',
+  'releases',
+  'cf_accounts',
+  'buyers',
+  'deployments',
+  'deployment_logs',
+  'support_tickets',
+  'demo_deployments',
+]);
+
+async function getTableColumns(
+  db: HonoAppEnv['Bindings']['MASTER_DB'],
+  tableName: string
+): Promise<Set<string>> {
+  if (!ALLOWED_SCHEMA_TABLES.has(tableName)) {
+    return new Set();
+  }
+  try {
+    const info = await db.prepare(`PRAGMA table_info(${tableName})`).all<{ name: string }>();
+    return new Set((info.results ?? []).map((row) => row.name));
+  } catch {
+    return new Set();
+  }
+}
+
+async function safeAlterAddColumn(
+  db: HonoAppEnv['Bindings']['MASTER_DB'],
+  sql: string
+): Promise<void> {
+  try {
+    await db.prepare(sql).run();
+  } catch {
+    // Column already exists or table constraint prevents redundant add; preserve existing data
+  }
+}
+
+async function safeCreateIndex(
+  db: HonoAppEnv['Bindings']['MASTER_DB'],
+  sql: string
+): Promise<void> {
+  try {
+    await db.prepare(sql).run();
+  } catch {
+    // Index already exists or legacy table missing referenced column
+  }
+}
+
+/**
+ * Safely and idempotently ensures every D1 table, column, and index required by the
+ * Master Control Panel exists without ever running DROP TABLE, DELETE, or seed INSERTs.
+ */
+async function ensureSchema(
   db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
 ): Promise<void> {
   if (!db) {
@@ -169,18 +223,350 @@ async function ensureSettingsTable(
       'D1 database binding (DB / MASTER_DB) is not configured in Cloudflare Workers.'
     );
   }
-  if (settingsTableEnsured) return;
-  await db
-    .prepare(
-      `CREATE TABLE IF NOT EXISTS settings (
-         key TEXT PRIMARY KEY,
-         value TEXT NOT NULL DEFAULT '',
-         is_encrypted INTEGER NOT NULL DEFAULT 0,
-         updated_at TEXT NOT NULL
-       )`
-    )
-    .run();
-  settingsTableEnsured = true;
+  if (schemaEnsured) return;
+  if (schemaEnsurePromise) return schemaEnsurePromise;
+
+  schemaEnsurePromise = (async () => {
+    // 1. Create all core tables (exact schema, CREATE TABLE IF NOT EXISTS only)
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS settings (
+           key TEXT PRIMARY KEY,
+           value TEXT,
+           is_encrypted INTEGER NOT NULL DEFAULT 0 CHECK (is_encrypted IN (0, 1)),
+           updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS catalog_projects (
+           id                 TEXT PRIMARY KEY,
+           slug               TEXT NOT NULL UNIQUE,
+           name               TEXT NOT NULL,
+           tagline            TEXT NOT NULL DEFAULT '',
+           description        TEXT NOT NULL DEFAULT '',
+           tier_name          TEXT NOT NULL DEFAULT 'shared_medium' CHECK (tier_name IN ('dedicated', 'shared_medium', 'shared_light')),
+           capacity_weight    INTEGER NOT NULL DEFAULT 50 CHECK (capacity_weight IN (20, 50, 100)),
+           price_bdt          INTEGER NOT NULL DEFAULT 0 CHECK (price_bdt >= 0),
+           renewal_bdt        INTEGER NOT NULL DEFAULT 0 CHECK (renewal_bdt >= 0),
+           billing_days       INTEGER NOT NULL DEFAULT 30 CHECK (billing_days > 0),
+           demo_url           TEXT,
+           thumbnail_url      TEXT,
+           github_repo        TEXT NOT NULL DEFAULT '',
+           github_workflow    TEXT NOT NULL DEFAULT 'provision.yml',
+           github_ref         TEXT NOT NULL DEFAULT 'main',
+           bundle_version     TEXT NOT NULL DEFAULT '1.0.0',
+           domain_mode        TEXT NOT NULL DEFAULT 'custom_domain' CHECK (domain_mode IN ('custom_domain', 'free_subdomain')),
+           features_json      TEXT NOT NULL DEFAULT '[]',
+           release_notes_json TEXT NOT NULL DEFAULT '[]',
+           is_active          INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+           created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS releases (
+           id                    TEXT PRIMARY KEY,
+           project_id            TEXT NOT NULL,
+           version               TEXT NOT NULL,
+           title                 TEXT NOT NULL DEFAULT '',
+           release_notes         TEXT NOT NULL DEFAULT '',
+           highlights_json       TEXT NOT NULL DEFAULT '[]',
+           d1_migration_required INTEGER NOT NULL DEFAULT 0 CHECK (d1_migration_required IN (0, 1)),
+           breaking              INTEGER NOT NULL DEFAULT 0 CHECK (breaking IN (0, 1)),
+           released_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           FOREIGN KEY (project_id) REFERENCES catalog_projects(id) ON DELETE CASCADE
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS cf_accounts (
+           id                TEXT PRIMARY KEY,
+           label             TEXT NOT NULL,
+           cf_email          TEXT NOT NULL,
+           cf_account_id     TEXT NOT NULL UNIQUE,
+           account_subdomain TEXT,
+           api_token_enc     TEXT NOT NULL,
+           token_hint        TEXT NOT NULL,
+           max_capacity      INTEGER NOT NULL DEFAULT 100 CHECK (max_capacity > 0),
+           used_capacity     INTEGER NOT NULL DEFAULT 0 CHECK (used_capacity >= 0 AND used_capacity <= max_capacity),
+           status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled', 'flagged', 'full')),
+           purpose           TEXT NOT NULL DEFAULT 'production' CHECK (purpose IN ('production', 'demo')),
+           notes             TEXT,
+           last_checked_at   TEXT,
+           created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS buyers (
+           id            TEXT PRIMARY KEY,
+           email         TEXT NOT NULL UNIQUE,
+           full_name     TEXT NOT NULL,
+           phone         TEXT,
+           avatar_url    TEXT,
+           auth_provider TEXT NOT NULL DEFAULT 'password' CHECK (auth_provider IN ('password', 'google')),
+           password_hash TEXT NOT NULL DEFAULT '',
+           role          TEXT NOT NULL DEFAULT 'buyer' CHECK (role IN ('buyer', 'admin')),
+           is_active     INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+           created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS deployments (
+           id                   TEXT PRIMARY KEY,
+           buyer_id             TEXT NOT NULL,
+           project_id           TEXT NOT NULL,
+           cf_account_id        TEXT,
+           domain               TEXT NOT NULL,
+           domain_normalized    TEXT NOT NULL UNIQUE,
+           domain_mode          TEXT NOT NULL DEFAULT 'custom_domain' CHECK (domain_mode IN ('custom_domain', 'free_subdomain')),
+           buyer_domain         TEXT,
+           workers_dev          INTEGER NOT NULL DEFAULT 0 CHECK (workers_dev IN (0, 1)),
+           workers_dev_url      TEXT,
+           is_preview_subdomain INTEGER NOT NULL DEFAULT 0 CHECK (is_preview_subdomain IN (0, 1)),
+           capacity_weight      INTEGER NOT NULL CHECK (capacity_weight IN (20, 50, 100)),
+           r2_prefix            TEXT NOT NULL,
+           amount_bdt           INTEGER NOT NULL CHECK (amount_bdt >= 0),
+           payment_provider     TEXT DEFAULT 'takapulse' CHECK (payment_provider IN ('takapulse', 'manual')),
+           gateway_invoice_id   TEXT UNIQUE,
+           gateway_checkout_url TEXT,
+           payment_method       TEXT CHECK (payment_method IN ('bkash', 'nagad', 'rocket', 'usdt_bep20')),
+           payment_sender       TEXT,
+           payment_trx_id       TEXT UNIQUE,
+           payment_verified_at  TEXT,
+           payment_verified_by  TEXT,
+           status               TEXT NOT NULL DEFAULT 'awaiting_payment' CHECK (
+             status IN (
+               'awaiting_payment',
+               'payment_submitted',
+               'awaiting_ns',
+               'provisioning',
+               'updating',
+               'live',
+               'suspended',
+               'suspended_expired',
+               'failed',
+               'cancelled_ns_expired'
+             )
+           ),
+           cf_zone_id           TEXT,
+           cf_nameservers_json  TEXT,
+           ns_verified_at       TEXT,
+           ns_deadline_at       TEXT,
+           client_d1_id         TEXT,
+           client_d1_name       TEXT,
+           client_worker_name   TEXT,
+           deployed_version     TEXT,
+           live_url             TEXT,
+           admin_setup_url      TEXT,
+           admin_setup_used_at  TEXT,
+           job_token_hash       TEXT,
+           job_token_expires    TEXT,
+           job_token_used_at    TEXT,
+           update_token_hash    TEXT,
+           update_available     INTEGER NOT NULL DEFAULT 0 CHECK (update_available IN (0, 1)),
+           github_run_url       TEXT,
+           last_error           TEXT,
+           expires_at           TEXT,
+           created_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           FOREIGN KEY (buyer_id) REFERENCES buyers(id) ON DELETE RESTRICT,
+           FOREIGN KEY (project_id) REFERENCES catalog_projects(id) ON DELETE RESTRICT,
+           FOREIGN KEY (cf_account_id) REFERENCES cf_accounts(id) ON DELETE RESTRICT
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS deployment_logs (
+           id            TEXT PRIMARY KEY,
+           deployment_id TEXT NOT NULL,
+           level         TEXT NOT NULL DEFAULT 'info' CHECK (level IN ('info', 'warn', 'error', 'success')),
+           stage         TEXT NOT NULL,
+           message       TEXT NOT NULL,
+           meta_json     TEXT,
+           created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           FOREIGN KEY (deployment_id) REFERENCES deployments(id) ON DELETE CASCADE
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS support_tickets (
+           id            TEXT PRIMARY KEY,
+           deployment_id TEXT NOT NULL,
+           buyer_id      TEXT NOT NULL,
+           subject       TEXT NOT NULL,
+           message       TEXT NOT NULL,
+           status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+           created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           FOREIGN KEY (deployment_id) REFERENCES deployments(id) ON DELETE CASCADE,
+           FOREIGN KEY (buyer_id) REFERENCES buyers(id) ON DELETE CASCADE
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS demo_deployments (
+           id                 TEXT PRIMARY KEY,
+           project_id         TEXT NOT NULL,
+           cf_account_id      TEXT NOT NULL,
+           client_worker_name TEXT NOT NULL DEFAULT '',
+           client_d1_id       TEXT,
+           client_d1_name     TEXT NOT NULL DEFAULT '',
+           workers_dev_url    TEXT NOT NULL DEFAULT '',
+           r2_prefix          TEXT NOT NULL DEFAULT '',
+           status             TEXT NOT NULL DEFAULT 'provisioning',
+           job_token_hash     TEXT,
+           job_token_expires  TEXT,
+           job_token_used_at  TEXT,
+           github_run_url     TEXT,
+           last_error         TEXT,
+           created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           FOREIGN KEY (project_id) REFERENCES catalog_projects(id) ON DELETE CASCADE,
+           FOREIGN KEY (cf_account_id) REFERENCES cf_accounts(id) ON DELETE CASCADE
+         )`
+      )
+      .run();
+
+    // 2. Safely add any missing columns to pre-existing tables (never drops or overwrites data)
+    const alterStatements = [
+      // cf_accounts
+      `ALTER TABLE cf_accounts ADD COLUMN purpose TEXT NOT NULL DEFAULT 'production'`,
+      `ALTER TABLE cf_accounts ADD COLUMN account_subdomain TEXT`,
+      `ALTER TABLE cf_accounts ADD COLUMN notes TEXT`,
+      `ALTER TABLE cf_accounts ADD COLUMN last_checked_at TEXT`,
+      `ALTER TABLE cf_accounts ADD COLUMN updated_at TEXT`,
+      // catalog_projects
+      `ALTER TABLE catalog_projects ADD COLUMN thumbnail_url TEXT`,
+      `ALTER TABLE catalog_projects ADD COLUMN demo_url TEXT`,
+      `ALTER TABLE catalog_projects ADD COLUMN billing_days INTEGER NOT NULL DEFAULT 30`,
+      `ALTER TABLE catalog_projects ADD COLUMN github_workflow TEXT NOT NULL DEFAULT 'provision.yml'`,
+      `ALTER TABLE catalog_projects ADD COLUMN github_ref TEXT NOT NULL DEFAULT 'main'`,
+      `ALTER TABLE catalog_projects ADD COLUMN bundle_version TEXT NOT NULL DEFAULT '1.0.0'`,
+      `ALTER TABLE catalog_projects ADD COLUMN domain_mode TEXT NOT NULL DEFAULT 'custom_domain'`,
+      `ALTER TABLE catalog_projects ADD COLUMN features_json TEXT NOT NULL DEFAULT '[]'`,
+      `ALTER TABLE catalog_projects ADD COLUMN release_notes_json TEXT NOT NULL DEFAULT '[]'`,
+      `ALTER TABLE catalog_projects ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE catalog_projects ADD COLUMN updated_at TEXT`,
+      // releases
+      `ALTER TABLE releases ADD COLUMN title TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE releases ADD COLUMN release_notes TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE releases ADD COLUMN highlights_json TEXT NOT NULL DEFAULT '[]'`,
+      `ALTER TABLE releases ADD COLUMN d1_migration_required INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE releases ADD COLUMN breaking INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE releases ADD COLUMN updated_at TEXT`,
+      // buyers
+      `ALTER TABLE buyers ADD COLUMN phone TEXT`,
+      `ALTER TABLE buyers ADD COLUMN avatar_url TEXT`,
+      `ALTER TABLE buyers ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'password'`,
+      `ALTER TABLE buyers ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE buyers ADD COLUMN role TEXT NOT NULL DEFAULT 'buyer'`,
+      `ALTER TABLE buyers ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE buyers ADD COLUMN updated_at TEXT`,
+      // deployments
+      `ALTER TABLE deployments ADD COLUMN domain_mode TEXT NOT NULL DEFAULT 'custom_domain'`,
+      `ALTER TABLE deployments ADD COLUMN buyer_domain TEXT`,
+      `ALTER TABLE deployments ADD COLUMN workers_dev INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE deployments ADD COLUMN workers_dev_url TEXT`,
+      `ALTER TABLE deployments ADD COLUMN is_preview_subdomain INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE deployments ADD COLUMN payment_provider TEXT DEFAULT 'takapulse'`,
+      `ALTER TABLE deployments ADD COLUMN gateway_invoice_id TEXT`,
+      `ALTER TABLE deployments ADD COLUMN gateway_checkout_url TEXT`,
+      `ALTER TABLE deployments ADD COLUMN payment_method TEXT`,
+      `ALTER TABLE deployments ADD COLUMN payment_sender TEXT`,
+      `ALTER TABLE deployments ADD COLUMN payment_trx_id TEXT`,
+      `ALTER TABLE deployments ADD COLUMN payment_verified_at TEXT`,
+      `ALTER TABLE deployments ADD COLUMN payment_verified_by TEXT`,
+      `ALTER TABLE deployments ADD COLUMN cf_zone_id TEXT`,
+      `ALTER TABLE deployments ADD COLUMN cf_nameservers_json TEXT`,
+      `ALTER TABLE deployments ADD COLUMN ns_verified_at TEXT`,
+      `ALTER TABLE deployments ADD COLUMN ns_deadline_at TEXT`,
+      `ALTER TABLE deployments ADD COLUMN client_d1_id TEXT`,
+      `ALTER TABLE deployments ADD COLUMN client_d1_name TEXT`,
+      `ALTER TABLE deployments ADD COLUMN client_worker_name TEXT`,
+      `ALTER TABLE deployments ADD COLUMN deployed_version TEXT`,
+      `ALTER TABLE deployments ADD COLUMN live_url TEXT`,
+      `ALTER TABLE deployments ADD COLUMN admin_setup_url TEXT`,
+      `ALTER TABLE deployments ADD COLUMN admin_setup_used_at TEXT`,
+      `ALTER TABLE deployments ADD COLUMN job_token_hash TEXT`,
+      `ALTER TABLE deployments ADD COLUMN job_token_expires TEXT`,
+      `ALTER TABLE deployments ADD COLUMN job_token_used_at TEXT`,
+      `ALTER TABLE deployments ADD COLUMN update_token_hash TEXT`,
+      `ALTER TABLE deployments ADD COLUMN update_available INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE deployments ADD COLUMN github_run_url TEXT`,
+      `ALTER TABLE deployments ADD COLUMN last_error TEXT`,
+      `ALTER TABLE deployments ADD COLUMN expires_at TEXT`,
+      `ALTER TABLE deployments ADD COLUMN updated_at TEXT`,
+      // demo_deployments (covers upgrades from older worker_name/demo_url schema)
+      `ALTER TABLE demo_deployments ADD COLUMN client_worker_name TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE demo_deployments ADD COLUMN client_d1_id TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN client_d1_name TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE demo_deployments ADD COLUMN workers_dev_url TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE demo_deployments ADD COLUMN r2_prefix TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE demo_deployments ADD COLUMN status TEXT NOT NULL DEFAULT 'provisioning'`,
+      `ALTER TABLE demo_deployments ADD COLUMN job_token_hash TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN job_token_expires TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN job_token_used_at TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN github_run_url TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN last_error TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN updated_at TEXT`,
+    ];
+
+    for (const stmt of alterStatements) {
+      await safeAlterAddColumn(db, stmt);
+    }
+
+    // 3. Create all indexes safely after columns are guaranteed present
+    const indexStatements = [
+      `CREATE INDEX IF NOT EXISTS idx_releases_project ON releases (project_id, released_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_cf_accounts_best_fit ON cf_accounts (purpose, status, (max_capacity - used_capacity) ASC)`,
+      `CREATE INDEX IF NOT EXISTS idx_deployments_buyer ON deployments (buyer_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_deployments_status_deadline ON deployments (status, ns_deadline_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_deployments_expiry ON deployments (status, expires_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_deployments_account ON deployments (cf_account_id, status)`,
+      `CREATE INDEX IF NOT EXISTS idx_deploy_logs_dep ON deployment_logs (deployment_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_support_tickets_buyer ON support_tickets (buyer_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_demo_deployments_project ON demo_deployments (project_id, updated_at DESC)`,
+    ];
+
+    for (const sql of indexStatements) {
+      await safeCreateIndex(db, sql);
+    }
+
+    schemaEnsured = true;
+  })().catch((err) => {
+    schemaEnsurePromise = null;
+    throw err;
+  });
+
+  return schemaEnsurePromise;
+}
+
+async function ensureSettingsTable(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+): Promise<void> {
+  await ensureSchema(db);
 }
 
 async function readSettingsMap(
@@ -451,46 +837,17 @@ async function resolveGithubDispatchToken(
   return (env.GITHUB_DISPATCH_TOKEN ?? '').trim();
 }
 
-let catalogThumbnailEnsured = false;
-
 async function ensureCatalogThumbnailColumn(
   db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
 ): Promise<void> {
-  if (!db || catalogThumbnailEnsured) return;
-  try {
-    await db.prepare(`ALTER TABLE catalog_projects ADD COLUMN thumbnail_url TEXT`).run();
-  } catch {
-    // Column already exists or table not yet created
-  }
-  catalogThumbnailEnsured = true;
+  if (!db) return;
+  await ensureSchema(db);
 }
-
-let releasesTableEnsured = false;
 
 async function ensureReleasesTable(
   db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
 ): Promise<void> {
-  if (!db) {
-    throw new Error('D1 database binding (DB / MASTER_DB) is not configured.');
-  }
-  if (releasesTableEnsured) return;
-  await db
-    .prepare(
-      `CREATE TABLE IF NOT EXISTS releases (
-         id                    TEXT PRIMARY KEY,
-         project_id            TEXT NOT NULL,
-         version               TEXT NOT NULL,
-         title                 TEXT NOT NULL DEFAULT '',
-         release_notes         TEXT NOT NULL DEFAULT '',
-         highlights_json       TEXT NOT NULL DEFAULT '[]',
-         d1_migration_required INTEGER NOT NULL DEFAULT 0 CHECK (d1_migration_required IN (0, 1)),
-         breaking              INTEGER NOT NULL DEFAULT 0 CHECK (breaking IN (0, 1)),
-         released_at           TEXT NOT NULL,
-         updated_at            TEXT NOT NULL
-       )`
-    )
-    .run();
-  releasesTableEnsured = true;
+  await ensureSchema(db);
 }
 
 interface ReleaseDbRow {
@@ -574,43 +931,11 @@ function isValidAccountPurpose(val: unknown): val is CfAccountPurpose {
 }
 
 async function ensureCfAccountPurposeColumn(db: HonoAppEnv['Bindings']['MASTER_DB']): Promise<void> {
-  try {
-    await db
-      .prepare(`ALTER TABLE cf_accounts ADD COLUMN purpose TEXT NOT NULL DEFAULT 'production'`)
-      .run();
-  } catch {
-    // Column already exists or table is up to date
-  }
+  await ensureSchema(db);
 }
 
 async function ensureDemoDeploymentsTable(db: HonoAppEnv['Bindings']['MASTER_DB']): Promise<void> {
-  await db
-    .prepare(
-      `CREATE TABLE IF NOT EXISTS demo_deployments (
-         id TEXT PRIMARY KEY,
-         project_id TEXT NOT NULL,
-         cf_account_id TEXT NOT NULL,
-         worker_name TEXT NOT NULL,
-         demo_url TEXT NOT NULL,
-         status TEXT NOT NULL DEFAULT 'provisioning',
-         job_token_hash TEXT,
-         job_token_expires TEXT,
-         job_token_used_at TEXT,
-         github_run_url TEXT,
-         last_error TEXT,
-         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-         FOREIGN KEY (project_id) REFERENCES catalog_projects(id) ON DELETE CASCADE,
-         FOREIGN KEY (cf_account_id) REFERENCES cf_accounts(id) ON DELETE CASCADE
-       )`
-    )
-    .run();
-  await db
-    .prepare(
-      `CREATE INDEX IF NOT EXISTS idx_demo_deployments_project
-       ON demo_deployments (project_id, updated_at DESC)`
-    )
-    .run();
+  await ensureSchema(db);
 }
 
 async function syncProjectReleasesCache(
@@ -716,6 +1041,23 @@ app.use('*', async (c: AppContext, next: Next) => {
     return c.body(null, 204);
   }
 
+  // Safely ensure all required D1 tables/columns exist once per isolate before API routes execute
+  if (c.req.path.startsWith('/api/') && c.env.MASTER_DB) {
+    try {
+      await ensureSchema(c.env.MASTER_DB);
+    } catch (err) {
+      return c.json(
+        {
+          ok: false,
+          error: `Database schema initialization failed: ${
+            err instanceof Error ? err.message : 'Unable to initialize D1 schema.'
+          }`,
+        },
+        500
+      );
+    }
+  }
+
   await next();
 });
 
@@ -793,33 +1135,10 @@ function buildBuyerSessionCookie(c: AppContext, tokenValue: string, maxAgeSecond
   return `awd_session=${encodeURIComponent(tokenValue)}; HttpOnly; Path=/; SameSite=Lax${secureFlag}; Max-Age=${maxAgeSeconds}`;
 }
 
-let buyersTableEnsured = false;
-
 async function ensureBuyersTable(
   db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
 ): Promise<void> {
-  if (!db) {
-    throw new Error('D1 database binding (DB / MASTER_DB) is not configured.');
-  }
-  if (buyersTableEnsured) return;
-  await db
-    .prepare(
-      `CREATE TABLE IF NOT EXISTS buyers (
-         id TEXT PRIMARY KEY,
-         email TEXT NOT NULL UNIQUE,
-         full_name TEXT NOT NULL,
-         phone TEXT,
-         avatar_url TEXT,
-         auth_provider TEXT NOT NULL DEFAULT 'password',
-         password_hash TEXT NOT NULL DEFAULT '',
-         role TEXT NOT NULL DEFAULT 'buyer',
-         is_active INTEGER NOT NULL DEFAULT 1,
-         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-       )`
-    )
-    .run();
-  buyersTableEnsured = true;
+  await ensureSchema(db);
 }
 
 async function hashPasswordSafe(password: string): Promise<string> {
@@ -3095,131 +3414,164 @@ app.delete('/api/admin/projects/:id/thumbnail', verifyAdminAuth, async (c: AppCo
 
 // POST /api/admin/projects/:id/deploy-demo — Deploy or refresh live demo onto the Dedicated Demo Cloudflare Account (*.workers.dev)
 app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppContext) => {
-  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
-  await ensureDemoDeploymentsTable(c.env.MASTER_DB);
-
-  const projectId = (c.req.param('id') ?? '').trim();
-  if (!projectId) return c.json({ error: 'Project ID is required.' }, 400);
-
-  const project = await c.env.MASTER_DB.prepare(
-    `SELECT id, slug, name, github_repo, github_workflow, github_ref, bundle_version, demo_url
-     FROM catalog_projects WHERE id = ?1 LIMIT 1`
-  )
-    .bind(projectId)
-    .first<{
-      id: string;
-      slug: string;
-      name: string;
-      github_repo: string;
-      github_workflow: string;
-      github_ref: string;
-      bundle_version: string;
-      demo_url: string | null;
-    }>();
-
-  if (!project) {
-    return c.json({ error: 'Catalog package not found.' }, 404);
-  }
-
-  const demoAccount = await c.env.MASTER_DB.prepare(
-    `SELECT * FROM cf_accounts
-     WHERE COALESCE(purpose, 'production') = 'demo' AND status = 'active'
-     ORDER BY updated_at DESC
-     LIMIT 1`
-  ).first<CfAccountRecord>();
-
-  if (!demoAccount) {
-    return c.json(
-      {
-        error:
-          'No active Dedicated Demo Cloudflare Account found. Open CF Pool Manager and mark an active account as "Use as Dedicated Demo Account" first.',
-      },
-      400
-    );
-  }
-
-  let rawCfToken: string;
   try {
-    const encSecret = await resolveEncryptionSecret(c.env);
-    rawCfToken = await decryptToken(demoAccount.api_token_enc, encSecret);
-  } catch (err) {
-    return c.json(
-      {
-        error: `Could not decrypt Dedicated Demo Account token: ${
-          err instanceof Error ? err.message : 'decryption failed'
-        }`,
-      },
-      500
-    );
-  }
+    if (!c.env.MASTER_DB) {
+      return c.json(
+        { ok: false, error: 'D1 database binding (DB / MASTER_DB) is not configured.' },
+        500
+      );
+    }
 
-  const verify = await verifyCloudflareAccount(rawCfToken, demoAccount.cf_account_id);
-  if (!verify.ok) {
-    return c.json(
-      {
-        error: `Dedicated Demo Account (${demoAccount.label}) connection failed: ${verify.error ?? 'Check API token.'}`,
-      },
-      502
-    );
-  }
+    await ensureSchema(c.env.MASTER_DB);
 
-  const accountSub = verify.subdomain || demoAccount.account_subdomain || demoAccount.label;
-  const safeSlug =
-    project.slug
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, '-')
-      .replace(/-+/g, '-')
-      .replace(/^-|-$/g, '') || 'app';
-  const workerName = `demo-${safeSlug}`;
-  const d1Name = `awd_demo_${safeSlug.replace(/-/g, '_')}`;
-  const demoUrl = buildWorkersDevUrl(workerName, accountSub);
-  const ts = nowIso();
+    const projectId = (c.req.param('id') ?? '').trim();
+    if (!projectId) {
+      return c.json({ ok: false, error: 'Project ID is required.' }, 400);
+    }
 
-  if (verify.subdomain && verify.subdomain !== demoAccount.account_subdomain) {
-    await c.env.MASTER_DB.prepare(
-      `UPDATE cf_accounts SET account_subdomain = ?1, last_checked_at = ?2, updated_at = ?2 WHERE id = ?3`
+    const project = await c.env.MASTER_DB.prepare(
+      `SELECT id, slug, name, github_repo, github_workflow, github_ref, bundle_version, demo_url
+       FROM catalog_projects WHERE id = ?1 LIMIT 1`
     )
-      .bind(verify.subdomain, ts, demoAccount.id)
-      .run();
-  }
+      .bind(projectId)
+      .first<{
+        id: string;
+        slug: string;
+        name: string;
+        github_repo: string;
+        github_workflow: string;
+        github_ref: string;
+        bundle_version: string;
+        demo_url: string | null;
+      }>();
 
-  // Persist generated live demo URL directly back to catalog_projects in D1
-  await c.env.MASTER_DB.prepare(
-    `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
-  )
-    .bind(demoUrl, ts, project.id)
-    .run();
+    if (!project) {
+      return c.json({ ok: false, error: 'Catalog package not found.' }, 404);
+    }
 
-  const existingDemo = await c.env.MASTER_DB.prepare(
-    `SELECT id, client_d1_id FROM demo_deployments WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1`
-  )
-    .bind(project.id)
-    .first<{ id: string; client_d1_id: string | null }>();
+    const demoAccount = await c.env.MASTER_DB.prepare(
+      `SELECT * FROM cf_accounts
+       WHERE COALESCE(purpose, 'production') = 'demo' AND status = 'active'
+       ORDER BY updated_at DESC
+       LIMIT 1`
+    ).first<CfAccountRecord>();
 
-  const demoJobId = existingDemo?.id ?? newId('demo');
-  const existingD1Id = existingDemo?.client_d1_id ?? null;
-  const jobToken = generateJobToken(32);
-  const jobTokenHash = await sha256Hex(jobToken);
-  const tokenExpiresAt = addHoursIso(1);
-  const r2Prefix = makeR2Prefix(demoJobId);
+    if (!demoAccount) {
+      return c.json(
+        {
+          ok: false,
+          error:
+            'Missing Dedicated Demo Cloudflare Account. Open CF Pool Manager and mark an active account with "Use as Dedicated Demo Account" first.',
+        },
+        400
+      );
+    }
 
-  if (existingDemo) {
-    await c.env.MASTER_DB.prepare(
-      `UPDATE demo_deployments
-       SET cf_account_id = ?1,
-           client_worker_name = ?2,
-           client_d1_name = ?3,
-           workers_dev_url = ?4,
-           status = 'provisioning',
-           job_token_hash = ?5,
-           job_token_expires = ?6,
-           job_token_used_at = NULL,
-           last_error = NULL,
-           updated_at = ?7
-       WHERE id = ?8`
+    if (!project.github_repo || !project.github_repo.trim()) {
+      return c.json(
+        {
+          ok: false,
+          error: `Package "${project.name}" is missing a GitHub repository (owner/repo). Edit the package and select a repository first.`,
+        },
+        400
+      );
+    }
+
+    const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+    const githubToken = await resolveGithubDispatchToken(c.env, settingsMap);
+    if (!githubToken) {
+      return c.json(
+        {
+          ok: false,
+          error:
+            'Missing GitHub Dispatch Token. Open Admin -> Settings & Audit -> GitHub Integration and save a valid token (with actions:write permission) before deploying a live demo.',
+        },
+        400
+      );
+    }
+
+    let rawCfToken: string;
+    try {
+      const encSecret = await resolveEncryptionSecret(c.env);
+      rawCfToken = await decryptToken(demoAccount.api_token_enc, encSecret);
+    } catch (err) {
+      return c.json(
+        {
+          ok: false,
+          error: `Could not decrypt Dedicated Demo Account token for "${demoAccount.label}": ${
+            err instanceof Error ? err.message : 'decryption failed'
+          }. Re-save the account token in CF Pool Manager.`,
+        },
+        400
+      );
+    }
+
+    const verify = await verifyCloudflareAccount(rawCfToken, demoAccount.cf_account_id);
+    if (!verify.ok) {
+      return c.json(
+        {
+          ok: false,
+          error: `Dedicated Demo Account (${demoAccount.label}) Cloudflare API error: ${
+            verify.error ?? 'Check your Account ID and API token.'
+          }`,
+        },
+        502
+      );
+    }
+
+    const accountSub = verify.subdomain || demoAccount.account_subdomain || demoAccount.label;
+    const safeSlug =
+      project.slug
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '') || 'app';
+    const workerName = `demo-${safeSlug}`;
+    const d1Name = `awd_demo_${safeSlug.replace(/-/g, '_')}`;
+    const demoUrl = buildWorkersDevUrl(workerName, accountSub);
+    const ts = nowIso();
+
+    if (verify.subdomain && verify.subdomain !== demoAccount.account_subdomain) {
+      await c.env.MASTER_DB.prepare(
+        `UPDATE cf_accounts SET account_subdomain = ?1, last_checked_at = ?2, updated_at = ?2 WHERE id = ?3`
+      )
+        .bind(verify.subdomain, ts, demoAccount.id)
+        .run();
+    }
+
+    const existingDemo = await c.env.MASTER_DB.prepare(
+      `SELECT id, client_d1_id FROM demo_deployments WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1`
     )
-      .bind(
+      .bind(project.id)
+      .first<{ id: string; client_d1_id: string | null }>();
+
+    const demoJobId = existingDemo?.id ?? newId('demo');
+    const existingD1Id = existingDemo?.client_d1_id ?? null;
+    const jobToken = generateJobToken(32);
+    const jobTokenHash = await sha256Hex(jobToken);
+    const tokenExpiresAt = addHoursIso(1);
+    const r2Prefix = makeR2Prefix(demoJobId);
+
+    // Handle pre-existing demo_deployments tables that may still carry legacy NOT NULL worker_name/demo_url columns
+    const demoCols = await getTableColumns(c.env.MASTER_DB, 'demo_deployments');
+    const hasLegacyWorkerName = demoCols.has('worker_name');
+    const hasLegacyDemoUrl = demoCols.has('demo_url');
+
+    if (existingDemo) {
+      const setClauses = [
+        'cf_account_id = ?1',
+        'client_worker_name = ?2',
+        'client_d1_name = ?3',
+        'workers_dev_url = ?4',
+        "status = 'provisioning'",
+        'job_token_hash = ?5',
+        'job_token_expires = ?6',
+        'job_token_used_at = NULL',
+        'last_error = NULL',
+        'updated_at = ?7',
+      ];
+      const binds: Array<string | null> = [
         demoAccount.id,
         workerName,
         d1Name,
@@ -3227,46 +3579,78 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         jobTokenHash,
         tokenExpiresAt,
         ts,
-        demoJobId
+      ];
+      if (hasLegacyWorkerName) {
+        binds.push(workerName);
+        setClauses.push(`worker_name = ?${binds.length}`);
+      }
+      if (hasLegacyDemoUrl) {
+        binds.push(demoUrl);
+        setClauses.push(`demo_url = ?${binds.length}`);
+      }
+      binds.push(demoJobId);
+      await c.env.MASTER_DB.prepare(
+        `UPDATE demo_deployments SET ${setClauses.join(', ')} WHERE id = ?${binds.length}`
       )
-      .run();
-  } else {
-    await c.env.MASTER_DB.prepare(
-      `INSERT INTO demo_deployments (
-         id, project_id, cf_account_id, client_worker_name, client_d1_id, client_d1_name,
-         workers_dev_url, r2_prefix, status, job_token_hash, job_token_expires, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, 'provisioning', ?8, ?9, ?10, ?10)`
-    )
-      .bind(
+        .bind(...binds)
+        .run();
+    } else {
+      const cols = [
+        'id',
+        'project_id',
+        'cf_account_id',
+        'client_worker_name',
+        'client_d1_id',
+        'client_d1_name',
+        'workers_dev_url',
+        'r2_prefix',
+        'status',
+        'job_token_hash',
+        'job_token_expires',
+        'created_at',
+        'updated_at',
+      ];
+      const vals: Array<string | null> = [
         demoJobId,
         project.id,
         demoAccount.id,
         workerName,
+        null,
         d1Name,
         demoUrl,
         r2Prefix,
+        'provisioning',
         jobTokenHash,
         tokenExpiresAt,
-        ts
+        ts,
+        ts,
+      ];
+      if (hasLegacyWorkerName) {
+        cols.push('worker_name');
+        vals.push(workerName);
+      }
+      if (hasLegacyDemoUrl) {
+        cols.push('demo_url');
+        vals.push(demoUrl);
+      }
+      const placeholders = vals.map((_, i) => `?${i + 1}`).join(', ');
+      await c.env.MASTER_DB.prepare(
+        `INSERT INTO demo_deployments (${cols.join(', ')}) VALUES (${placeholders})`
       )
-      .run();
-  }
+        .bind(...vals)
+        .run();
+    }
 
-  let githubDispatched = false;
-  let dispatchNote = '';
-  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
-  const githubToken = await resolveGithubDispatchToken(c.env, settingsMap);
-  const workflowFile =
-    (project.github_workflow && project.github_workflow.trim()) ||
-    settingsMap.github_default_workflow ||
-    'provision.yml';
+    const workflowFile =
+      (project.github_workflow && project.github_workflow.trim()) ||
+      settingsMap.github_default_workflow ||
+      'provision.yml';
 
-  if (githubToken && project.github_repo) {
     try {
       const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
       await triggerProvisionWorkflow({
         githubToken,
-        repo: project.github_repo,
+        repo: project.github_repo.trim(),
         workflowFile,
         ref: project.github_ref || 'main',
         deploymentId: demoJobId,
@@ -3274,36 +3658,55 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         callbackUrl: callbackOrigin,
         d1DatabaseId: existingD1Id,
       });
-      githubDispatched = true;
-      dispatchNote = `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}".`;
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed.';
-      dispatchNote = `Saved demo URL (${demoUrl}), but GitHub dispatch returned: ${errMsg}`;
-      await c.env.MASTER_DB.prepare(
-        `UPDATE demo_deployments SET last_error = ?1, updated_at = ?2 WHERE id = ?3`
-      )
-        .bind(errMsg.slice(0, 500), nowIso(), demoJobId)
-        .run();
+      const errMsg = err instanceof Error ? err.message : 'GitHub workflow dispatch rejected.';
+      try {
+        await c.env.MASTER_DB.prepare(
+          `UPDATE demo_deployments SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3`
+        )
+          .bind(errMsg.slice(0, 500), nowIso(), demoJobId)
+          .run();
+      } catch {
+        // Non-fatal status update failure
+      }
+      return c.json(
+        {
+          ok: false,
+          project_id: project.id,
+          demo_url: demoUrl,
+          error: `GitHub API error dispatching ${workflowFile} on ${project.github_repo}: ${errMsg}`,
+        },
+        502
+      );
     }
-  } else {
-    dispatchNote = `Assigned live demo URL on Demo Account "${demoAccount.label}". Configure a GitHub Dispatch Token in Settings to trigger automatic bundle builds.`;
-    await c.env.MASTER_DB.prepare(
-      `UPDATE demo_deployments SET status = 'live', updated_at = ?1 WHERE id = ?2`
-    )
-      .bind(nowIso(), demoJobId)
-      .run();
-  }
 
-  return c.json({
-    ok: true,
-    project_id: project.id,
-    demo_url: demoUrl,
-    worker_name: workerName,
-    demo_account_label: demoAccount.label,
-    demo_account_name: verify.account_name ?? demoAccount.label,
-    github_dispatched: githubDispatched,
-    message: dispatchNote,
-  });
+    // Persist generated live demo URL directly back to catalog_projects in D1
+    await c.env.MASTER_DB.prepare(
+      `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
+    )
+      .bind(demoUrl, ts, project.id)
+      .run();
+
+    return c.json({
+      ok: true,
+      project_id: project.id,
+      demo_url: demoUrl,
+      worker_name: workerName,
+      demo_account_label: demoAccount.label,
+      demo_account_name: verify.account_name ?? demoAccount.label,
+      github_dispatched: true,
+      message: `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" (${demoUrl}).`,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unexpected error during live demo deployment.';
+    return c.json(
+      {
+        ok: false,
+        error: `Demo deploy failed: ${message}`,
+      },
+      500
+    );
+  }
 });
 
 // ===========================================================================
@@ -4032,18 +4435,29 @@ app.post('/api/admin/branding/upload', verifyAdminAuth, async (c: AppContext) =>
 
 // GET /api/admin/cf-accounts — View pool capacity & purpose (NEVER returns `api_token_enc` or plaintext)
 app.get('/api/admin/cf-accounts', verifyAdminAuth, async (c: AppContext) => {
-  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
-  const rows = await c.env.MASTER_DB.prepare(
-    `SELECT id, label, cf_email, cf_account_id, account_subdomain, token_hint, max_capacity,
-            used_capacity, status, COALESCE(purpose, 'production') AS purpose,
-            notes, last_checked_at, created_at, updated_at
-     FROM cf_accounts
-     ORDER BY CASE WHEN COALESCE(purpose, 'production') = 'demo' THEN 1 ELSE 0 END ASC,
-              (max_capacity - used_capacity) ASC,
-              created_at DESC`
-  ).all<Record<string, unknown>>();
+  try {
+    await ensureSchema(c.env.MASTER_DB);
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT id, label, cf_email, cf_account_id, account_subdomain, token_hint, max_capacity,
+              used_capacity, status, COALESCE(purpose, 'production') AS purpose,
+              notes, last_checked_at, created_at, updated_at
+       FROM cf_accounts
+       ORDER BY CASE WHEN COALESCE(purpose, 'production') = 'demo' THEN 1 ELSE 0 END ASC,
+                (max_capacity - used_capacity) ASC,
+                created_at DESC`
+    ).all<Record<string, unknown>>();
 
-  return c.json({ accounts: rows.results });
+    return c.json({ accounts: rows.results });
+  } catch (err) {
+    return c.json(
+      {
+        error: `Failed to load Cloudflare accounts: ${
+          err instanceof Error ? err.message : 'database error'
+        }`,
+      },
+      500
+    );
+  }
 });
 
 // POST /api/admin/cf-accounts/test — Test unsaved Cloudflare Account ID + API token live before saving
@@ -4167,111 +4581,127 @@ app.post('/api/admin/cf-accounts/:id/test', verifyAdminAuth, async (c: AppContex
 
 // POST /api/admin/cf-accounts — Add free Cloudflare account with AES-GCM encrypted API token
 app.post('/api/admin/cf-accounts', verifyAdminAuth, async (c: AppContext) => {
-  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
-  const body = (await c.req.json().catch(() => ({}))) as {
-    label?: string;
-    cf_email?: string;
-    cf_account_id?: string;
-    api_token?: string;
-    purpose?: CfAccountPurpose;
-    notes?: string;
-  };
+  try {
+    await ensureSchema(c.env.MASTER_DB);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      label?: string;
+      cf_email?: string;
+      cf_account_id?: string;
+      api_token?: string;
+      purpose?: CfAccountPurpose;
+      notes?: string;
+    };
 
-  if (!body.label || !body.cf_email || !body.cf_account_id || !body.api_token) {
-    return c.json({ error: 'label, cf_email, cf_account_id, and api_token are required.' }, 400);
-  }
+    if (!body.label || !body.cf_email || !body.cf_account_id || !body.api_token) {
+      return c.json({ error: 'label, cf_email, cf_account_id, and api_token are required.' }, 400);
+    }
 
-  const purpose: CfAccountPurpose = isValidAccountPurpose(body.purpose) ? body.purpose : 'production';
-  const encSecret = await resolveEncryptionSecret(c.env);
-  const encrypted = await encryptToken(body.api_token.trim(), encSecret);
-  const hint = getTokenHint(body.api_token.trim());
-  const id = newId('cfa');
-  const ts = nowIso();
+    const purpose: CfAccountPurpose = isValidAccountPurpose(body.purpose) ? body.purpose : 'production';
+    const encSecret = await resolveEncryptionSecret(c.env);
+    const encrypted = await encryptToken(body.api_token.trim(), encSecret);
+    const hint = getTokenHint(body.api_token.trim());
+    const id = newId('cfa');
+    const ts = nowIso();
 
-  await c.env.MASTER_DB.prepare(
-    `INSERT INTO cf_accounts (
-       id, label, cf_email, cf_account_id, api_token_enc, token_hint,
-       max_capacity, used_capacity, status, purpose, notes, created_at, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 100, 0, 'active', ?7, ?8, ?9, ?9)`
-  )
-    .bind(
-      id,
-      body.label.trim(),
-      body.cf_email.trim().toLowerCase(),
-      body.cf_account_id.trim(),
-      encrypted,
-      hint,
-      purpose,
-      (body.notes ?? '').trim() || null,
-      ts
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO cf_accounts (
+         id, label, cf_email, cf_account_id, api_token_enc, token_hint,
+         max_capacity, used_capacity, status, purpose, notes, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 100, 0, 'active', ?7, ?8, ?9, ?9)`
     )
-    .run();
+      .bind(
+        id,
+        body.label.trim(),
+        body.cf_email.trim().toLowerCase(),
+        body.cf_account_id.trim(),
+        encrypted,
+        hint,
+        purpose,
+        (body.notes ?? '').trim() || null,
+        ts
+      )
+      .run();
 
-  return c.json({ ok: true, id, token_hint: hint, purpose }, 201);
+    return c.json({ ok: true, id, token_hint: hint, purpose }, 201);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to save Cloudflare account.';
+    if (/UNIQUE constraint failed/i.test(msg)) {
+      return c.json({ error: 'A Cloudflare account with this Account ID already exists.' }, 409);
+    }
+    return c.json({ error: `Failed to save Cloudflare account: ${msg}` }, 500);
+  }
 });
 
 // PATCH /api/admin/cf-accounts/:id — Update label, email, account ID, purpose (production/demo), token, status, or notes
 app.patch('/api/admin/cf-accounts/:id', verifyAdminAuth, async (c: AppContext) => {
-  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
-  const id = (c.req.param('id') ?? '').trim();
-  if (!id) return c.json({ error: 'Account ID is required.' }, 400);
+  try {
+    await ensureSchema(c.env.MASTER_DB);
+    const id = (c.req.param('id') ?? '').trim();
+    if (!id) return c.json({ error: 'Account ID is required.' }, 400);
 
-  const body = (await c.req.json().catch(() => ({}))) as {
-    label?: string;
-    cf_email?: string;
-    cf_account_id?: string;
-    api_token?: string;
-    status?: string;
-    purpose?: string;
-    notes?: string;
-  };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      label?: string;
+      cf_email?: string;
+      cf_account_id?: string;
+      api_token?: string;
+      status?: string;
+      purpose?: string;
+      notes?: string;
+    };
 
-  if (body.status !== undefined && !isValidAccountStatus(body.status)) {
-    return c.json({ error: 'Invalid status. Use active, disabled, flagged, or full.' }, 400);
-  }
-  if (body.purpose !== undefined && !isValidAccountPurpose(body.purpose)) {
-    return c.json({ error: 'Invalid purpose. Use production or demo.' }, 400);
-  }
-
-  let nextEncrypted: string | null = null;
-  let nextHint: string | null = null;
-  if (body.api_token && body.api_token.trim().length > 0) {
-    if (body.api_token.trim().length < 8) {
-      return c.json({ error: 'API token must be at least 8 characters.' }, 400);
+    if (body.status !== undefined && !isValidAccountStatus(body.status)) {
+      return c.json({ error: 'Invalid status. Use active, disabled, flagged, or full.' }, 400);
     }
-    const encSecret = await resolveEncryptionSecret(c.env);
-    nextEncrypted = await encryptToken(body.api_token.trim(), encSecret);
-    nextHint = getTokenHint(body.api_token.trim());
-  }
+    if (body.purpose !== undefined && !isValidAccountPurpose(body.purpose)) {
+      return c.json({ error: 'Invalid purpose. Use production or demo.' }, 400);
+    }
 
-  await c.env.MASTER_DB.prepare(
-    `UPDATE cf_accounts
-     SET label = COALESCE(?1, label),
-         cf_email = COALESCE(?2, cf_email),
-         cf_account_id = COALESCE(?3, cf_account_id),
-         api_token_enc = COALESCE(?4, api_token_enc),
-         token_hint = COALESCE(?5, token_hint),
-         status = COALESCE(?6, status),
-         purpose = COALESCE(?7, purpose),
-         notes = COALESCE(?8, notes),
-         updated_at = ?9
-     WHERE id = ?10`
-  )
-    .bind(
-      body.label?.trim() || null,
-      body.cf_email?.trim().toLowerCase() || null,
-      body.cf_account_id?.trim() || null,
-      nextEncrypted,
-      nextHint,
-      body.status ?? null,
-      body.purpose ?? null,
-      body.notes !== undefined ? body.notes.trim() : null,
-      nowIso(),
-      id
+    let nextEncrypted: string | null = null;
+    let nextHint: string | null = null;
+    if (body.api_token && body.api_token.trim().length > 0) {
+      if (body.api_token.trim().length < 8) {
+        return c.json({ error: 'API token must be at least 8 characters.' }, 400);
+      }
+      const encSecret = await resolveEncryptionSecret(c.env);
+      nextEncrypted = await encryptToken(body.api_token.trim(), encSecret);
+      nextHint = getTokenHint(body.api_token.trim());
+    }
+
+    await c.env.MASTER_DB.prepare(
+      `UPDATE cf_accounts
+       SET label = COALESCE(?1, label),
+           cf_email = COALESCE(?2, cf_email),
+           cf_account_id = COALESCE(?3, cf_account_id),
+           api_token_enc = COALESCE(?4, api_token_enc),
+           token_hint = COALESCE(?5, token_hint),
+           status = COALESCE(?6, status),
+           purpose = COALESCE(?7, purpose),
+           notes = COALESCE(?8, notes),
+           updated_at = ?9
+       WHERE id = ?10`
     )
-    .run();
+      .bind(
+        body.label?.trim() || null,
+        body.cf_email?.trim().toLowerCase() || null,
+        body.cf_account_id?.trim() || null,
+        nextEncrypted,
+        nextHint,
+        body.status ?? null,
+        body.purpose ?? null,
+        body.notes !== undefined ? body.notes.trim() : null,
+        nowIso(),
+        id
+      )
+      .run();
 
-  return c.json({ ok: true, token_hint: nextHint ?? undefined });
+    return c.json({ ok: true, token_hint: nextHint ?? undefined });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to update Cloudflare account.';
+    if (/UNIQUE constraint failed/i.test(msg)) {
+      return c.json({ error: 'Another Cloudflare account already uses this Account ID.' }, 409);
+    }
+    return c.json({ error: `Failed to update Cloudflare account: ${msg}` }, 500);
+  }
 });
 
 // DELETE /api/admin/cf-accounts/:id — Remove Cloudflare account from pool (warns/blocks unless force=true if deployments mapped)
@@ -5594,6 +6024,11 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
   cleanedZones: number;
   suspendedExpired: number;
 }> {
+  if (!env.MASTER_DB) {
+    return { cleanedZones: 0, suspendedExpired: 0 };
+  }
+  await ensureSchema(env.MASTER_DB);
+
   const ts = nowIso();
   let cleanedZones = 0;
   let suspendedExpired = 0;
