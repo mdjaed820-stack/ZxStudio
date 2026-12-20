@@ -1,0 +1,26 @@
+# Auto Web Delivery — Client Deployment Template
+# Placeholders are substituted automatically by `.github/workflows/provision.yml`.
+# Do NOT add [[r2_buckets]] bindings here: client media shares the Master R2 bucket prefix.
+
+name = "__WORKER_NAME__"
+main = "worker/index.ts"
+compatibility_date = "2025-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+routes = [{ pattern = "__CUSTOM_DOMAIN__/*", zone_name = "__CUSTOM_DOMAIN__" }]
+
+[[d1_databases]]
+binding = "DB"
+migrations_dir = "migrations"
+database_name = "__D1_NAME__"
+database_id = "__D1_ID__"
+
+[vars]
+DEPLOYMENT_ID = "__DEPLOYMENT_ID__"
+R2_MEDIA_PREFIX = "__R2_PREFIX__"
+MASTER_R2_BUCKET = "__MASTER_R2_BUCKET__"

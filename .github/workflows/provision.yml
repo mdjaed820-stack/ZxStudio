@@ -1,13 +1,9 @@
-# Zero-Leak Auto-Provisioning Workflow Template
-# Triggered strictly via GitHub Actions `workflow_dispatch` from the Master Control Panel.
-#
-# SECURITY GUARANTEES:
-#   - Inputs contain ONLY `deployment_id`, a 1-time `job_token` (SHA-256 hashed in D1),
-#     and `callback_url`. No Cloudflare tokens, D1 IDs, or R2 keys are ever passed in.
-#   - Every fetched credential is immediately masked with `::add-mask::`.
-#   - Client assets use the Centralized Master R2 prefix `sites/{deployment_id}/`.
+# Auto Web Delivery — Zero-Leak Provisioning Workflow
+# Triggered dynamically via `workflow_dispatch` from the Master Control Panel.
+# Never reads CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID from GitHub Secrets.
+# Never hardcodes a Master Panel callback URL.
 
-name: Provision Client Deployment
+name: Provision Auto Web Delivery Deployment
 
 on:
   workflow_dispatch:
@@ -21,13 +17,8 @@ on:
         required: true
         type: string
       callback_url:
-        description: 'Master Control Panel HTTPS base URL'
+        description: 'Dynamic Master Control Panel HTTPS origin URL'
         required: true
-        type: string
-      d1_database_id:
-        description: 'Existing client D1 UUID to preserve on updates (empty for first deploy)'
-        required: false
-        default: ''
         type: string
 
 permissions:
@@ -40,9 +31,9 @@ concurrency:
 jobs:
   provision:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Checkout pre-built release bundle
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Node.js 22
@@ -50,96 +41,146 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Fetch scoped deploy context & mask secrets
+      - name: Step 1 — Fetch deploy context & mask secrets
         id: ctx
         shell: bash
         env:
           DEPLOYMENT_ID: ${{ inputs.deployment_id }}
           JOB_TOKEN: ${{ inputs.job_token }}
           CALLBACK_URL: ${{ inputs.callback_url }}
-          EXISTING_D1_ID: ${{ inputs.d1_database_id }}
         run: |
           set -euo pipefail
-          # Mask job token immediately
           echo "::add-mask::${JOB_TOKEN}"
 
           PAYLOAD=$(jq -n --arg id "$DEPLOYMENT_ID" --arg tok "$JOB_TOKEN" '{deployment_id:$id, job_token:$tok}')
-          RESPONSE=$(curl -fsSL -X POST "${CALLBACK_URL%/}/api/internal/deploy-context" \
+          HTTP_BODY=$(mktemp)
+          HTTP_CODE=$(curl -sS -o "$HTTP_BODY" -w "%{http_code}" \
+            -X POST "${CALLBACK_URL%/}/api/internal/deploy-context" \
             -H "Content-Type: application/json" \
             -d "$PAYLOAD")
 
-          CF_TOKEN=$(echo "$RESPONSE" | jq -r '.cloudflare_api_token')
-          CF_ACCOUNT_ID=$(echo "$RESPONSE" | jq -r '.cloudflare_account_id')
-          CF_ZONE_ID=$(echo "$RESPONSE" | jq -r '.cloudflare_zone_id // empty')
-          DOMAIN=$(echo "$RESPONSE" | jq -r '.domain')
-          D1_ID=$(echo "$RESPONSE" | jq -r '.d1_database_id // .client_d1_id // empty')
-          if [ -z "$D1_ID" ] && [ -n "${EXISTING_D1_ID:-}" ]; then
-            D1_ID="$EXISTING_D1_ID"
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            ERR_MSG=$(jq -r '.error // .message // empty' "$HTTP_BODY" 2>/dev/null || cat "$HTTP_BODY")
+            echo "deploy-context failed (HTTP ${HTTP_CODE}): ${ERR_MSG}" >&2
+            echo "DEPLOY_ERROR=deploy-context HTTP ${HTTP_CODE}: ${ERR_MSG}" >> "$GITHUB_ENV"
+            rm -f "$HTTP_BODY"
+            exit 1
           fi
-          D1_NAME=$(echo "$RESPONSE" | jq -r '.client_d1_name')
-          WORKER_NAME=$(echo "$RESPONSE" | jq -r '.client_worker_name')
-          R2_PREFIX=$(echo "$RESPONSE" | jq -r '.master_r2_prefix')
-          BUNDLE_VERSION=$(echo "$RESPONSE" | jq -r '.bundle_version')
 
-          # Mask every sensitive value before writing to GITHUB_ENV
-          echo "::add-mask::${CF_TOKEN}"
+          CF_API_TOKEN=$(jq -r '.cf_api_token // .cloudflare_api_token // empty' "$HTTP_BODY")
+          CF_ACCOUNT_ID=$(jq -r '.cf_account_id // .cloudflare_account_id // empty' "$HTTP_BODY")
+          WORKER_NAME=$(jq -r '.worker_name // .client_worker_name // empty' "$HTTP_BODY")
+          CUSTOM_DOMAIN=$(jq -r '.custom_domain // .domain // empty' "$HTTP_BODY")
+          D1_NAME=$(jq -r '.d1_database_name // .client_d1_name // empty' "$HTTP_BODY")
+          D1_ID=$(jq -r '.d1_database_id // .client_d1_id // empty' "$HTTP_BODY")
+          R2_PREFIX=$(jq -r '.r2_prefix // .master_r2_prefix // empty' "$HTTP_BODY")
+          MASTER_R2_BUCKET=$(jq -r '.master_r2_bucket // "zxstudio-assets"' "$HTTP_BODY")
+          ADMIN_SETUP_TOKEN=$(jq -r '.admin_setup_token // empty' "$HTTP_BODY")
+          IS_DEMO=$(jq -r '.is_demo // false' "$HTTP_BODY")
+          WORKERS_DEV_URL=$(jq -r '.workers_dev_url // empty' "$HTTP_BODY")
+          rm -f "$HTTP_BODY"
+
+          if [ -z "$ADMIN_SETUP_TOKEN" ]; then
+            ADMIN_SETUP_TOKEN=$(openssl rand -hex 24)
+          fi
+
+          # Immediately mask all sensitive credentials before writing to GITHUB_ENV
+          echo "::add-mask::${CF_API_TOKEN}"
           echo "::add-mask::${CF_ACCOUNT_ID}"
+          echo "::add-mask::${ADMIN_SETUP_TOKEN}"
+
+          if [ -z "$CF_API_TOKEN" ] || [ -z "$CF_ACCOUNT_ID" ] || [ -z "$WORKER_NAME" ] || [ -z "$D1_NAME" ] || [ -z "$R2_PREFIX" ]; then
+            echo "DEPLOY_ERROR=Missing required credentials/fields from deploy-context." >> "$GITHUB_ENV"
+            echo "Missing required fields from deploy-context response." >&2
+            exit 1
+          fi
 
           {
-            echo "CLOUDFLARE_API_TOKEN=${CF_TOKEN}"
+            echo "CLOUDFLARE_API_TOKEN=${CF_API_TOKEN}"
             echo "CLOUDFLARE_ACCOUNT_ID=${CF_ACCOUNT_ID}"
-            echo "CLIENT_ZONE_ID=${CF_ZONE_ID}"
-            echo "CLIENT_DOMAIN=${DOMAIN}"
-            echo "CLIENT_D1_ID=${D1_ID}"
-            echo "CLIENT_D1_NAME=${D1_NAME}"
-            echo "CLIENT_WORKER_NAME=${WORKER_NAME}"
-            echo "MASTER_R2_PREFIX=${R2_PREFIX}"
-            echo "BUNDLE_VERSION=${BUNDLE_VERSION}"
+            echo "WORKER_NAME=${WORKER_NAME}"
+            echo "CUSTOM_DOMAIN=${CUSTOM_DOMAIN}"
+            echo "D1_NAME=${D1_NAME}"
+            echo "D1_ID=${D1_ID}"
+            echo "R2_PREFIX=${R2_PREFIX}"
+            echo "MASTER_R2_BUCKET=${MASTER_R2_BUCKET}"
+            echo "ADMIN_SETUP_TOKEN=${ADMIN_SETUP_TOKEN}"
+            echo "IS_DEMO=${IS_DEMO}"
+            echo "WORKERS_DEV_URL=${WORKERS_DEV_URL}"
           } >> "$GITHUB_ENV"
 
-      - name: Ensure isolated client D1 database exists
-        id: d1
+      - name: Step 2 — Install dependencies & build
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${CLIENT_D1_ID:-}" ]; then
-            OUT=$(npx --yes wrangler@latest d1 create "$CLIENT_D1_NAME" --json)
-            CREATED_ID=$(echo "$OUT" | jq -r '.uuid // .database_id // empty')
-            if [ -z "$CREATED_ID" ]; then
-              echo "Failed to parse D1 database ID" >&2
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm run build
+
+      - name: Step 3 — Provision D1, render wrangler.toml & apply migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${D1_ID:-}" ]; then
+            CREATED_JSON=$(mktemp)
+            if npx --yes wrangler@latest d1 create "${D1_NAME}" --json > "$CREATED_JSON" 2>/dev/null; then
+              D1_ID=$(jq -r '.uuid // .database_id // empty' "$CREATED_JSON")
+            fi
+            if [ -z "${D1_ID:-}" ]; then
+              D1_OUT=$(npx --yes wrangler@latest d1 create "${D1_NAME}" 2>&1 || true)
+              D1_ID=$(printf '%s\n' "$D1_OUT" | grep -Eo '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1 || true)
+            fi
+            rm -f "$CREATED_JSON"
+
+            if [ -z "${D1_ID:-}" ]; then
+              D1_LIST=$(npx --yes wrangler@latest d1 list --json 2>/dev/null || echo '[]')
+              D1_ID=$(printf '%s' "$D1_LIST" | jq -r --arg name "$D1_NAME" '.[] | select(.name == $name) | .uuid // empty' | head -n 1 || true)
+            fi
+
+            if [ -z "${D1_ID:-}" ]; then
+              echo "DEPLOY_ERROR=Failed to create or locate D1 database UUID for ${D1_NAME}." >> "$GITHUB_ENV"
+              echo "Failed to create or locate D1 database UUID for ${D1_NAME}." >&2
               exit 1
             fi
-            echo "CLIENT_D1_ID=${CREATED_ID}" >> "$GITHUB_ENV"
-            echo "d1_id=${CREATED_ID}" >> "$GITHUB_OUTPUT"
-          else
-            echo "d1_id=${CLIENT_D1_ID}" >> "$GITHUB_OUTPUT"
+            echo "D1_ID=${D1_ID}" >> "$GITHUB_ENV"
           fi
 
-      - name: Apply client D1 migrations
+          # Render wrangler.toml from wrangler.template.toml using safe Node replacement
+          node -e '
+            const fs = require("node:fs");
+            const tpl = fs.readFileSync("wrangler.template.toml", "utf8");
+            const map = {
+              __WORKER_NAME__: process.env.WORKER_NAME || "",
+              __CUSTOM_DOMAIN__: process.env.CUSTOM_DOMAIN || "",
+              __D1_NAME__: process.env.D1_NAME || "",
+              __D1_ID__: process.env.D1_ID || "",
+              __DEPLOYMENT_ID__: process.env.GITHUB_DEPLOYMENT_ID || "",
+              __R2_PREFIX__: process.env.R2_PREFIX || "",
+              __MASTER_R2_BUCKET__: process.env.MASTER_R2_BUCKET || "zxstudio-assets",
+            };
+            let out = tpl;
+            for (const [k, v] of Object.entries(map)) {
+              out = out.split(k).join(v);
+            }
+            if (process.env.IS_DEMO === "true" || (process.env.CUSTOM_DOMAIN || "").endsWith(".workers.dev")) {
+              out = out.replace(/^routes\s*=.*$/m, "# Demo/free subdomain uses workers.dev (no custom zone route)\nworkers_dev = true");
+            }
+            fs.writeFileSync("wrangler.toml", out, "utf8");
+          ' \
+            GITHUB_DEPLOYMENT_ID="${{ inputs.deployment_id }}"
+
+          npx --yes wrangler@latest d1 migrations apply "${D1_NAME}" --remote
+
+      - name: Step 4 — Deploy Worker
         shell: bash
         run: |
           set -euo pipefail
-          npx --yes wrangler@latest d1 migrations apply "$CLIENT_D1_NAME" --remote
+          npx --yes wrangler@latest deploy
 
-      - name: Deploy pre-built bundle to pool Worker
-        id: deploy
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Generate one-time admin setup token for buyer onboarding
-          SETUP_TOKEN=$(openssl rand -hex 24)
-          echo "::add-mask::${SETUP_TOKEN}"
-          echo "ADMIN_SETUP_URL=https://${CLIENT_DOMAIN}/admin/setup?token=${SETUP_TOKEN}" >> "$GITHUB_ENV"
-
-          # Deploy client worker bound to its own D1 DB + Centralized Master R2 prefix
-          npx --yes wrangler@latest deploy \
-            --name "$CLIENT_WORKER_NAME" \
-            --route "${CLIENT_DOMAIN}/*" \
-            --var "SITE_DOMAIN:${CLIENT_DOMAIN}" \
-            --var "MASTER_R2_PREFIX:${MASTER_R2_PREFIX}" \
-            --var "ADMIN_SETUP_HASH:$(printf '%s' "$SETUP_TOKEN" | sha256sum | awk '{print $1}')"
-
-      - name: Report completion or error back to Master Panel
+      - name: Step 5 — Report completion callback (always)
         if: always()
         shell: bash
         env:
@@ -151,42 +192,49 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$JOB_STATUS" = "success" ]; then
-            BODY=$(jq -n \
-              --arg id "$DEPLOYMENT_ID" \
-              --arg tok "$JOB_TOKEN" \
-              --arg d1id "${CLIENT_D1_ID:-}" \
-              --arg d1name "${CLIENT_D1_NAME:-}" \
-              --arg wname "${CLIENT_WORKER_NAME:-}" \
-              --arg ver "${BUNDLE_VERSION:-}" \
-              --arg live "https://${CLIENT_DOMAIN}" \
-              --arg setup "${ADMIN_SETUP_URL:-}" \
-              --arg run "$RUN_URL" \
-              '{
-                deployment_id: $id,
-                job_token: $tok,
-                success: true,
-                client_d1_id: $d1id,
-                client_d1_name: $d1name,
-                client_worker_name: $wname,
-                deployed_version: $ver,
-                live_url: $live,
-                admin_setup_url: $setup,
-                github_run_url: $run
-              }')
+            FINAL_STATUS="live"
+            SUCCESS_BOOL=true
+            ERR_MSG=""
           else
-            BODY=$(jq -n \
-              --arg id "$DEPLOYMENT_ID" \
-              --arg tok "$JOB_TOKEN" \
-              --arg run "$RUN_URL" \
-              --arg err "Workflow finished with status: ${JOB_STATUS}. Check GitHub Actions run logs." \
-              '{
-                deployment_id: $id,
-                job_token: $tok,
-                success: false,
-                github_run_url: $run,
-                error_message: $err
-              }')
+            FINAL_STATUS="failed"
+            SUCCESS_BOOL=false
+            ERR_MSG="${DEPLOY_ERROR:-Workflow finished with status: ${JOB_STATUS}. Check GitHub Actions logs.}"
           fi
+
+          if [ -n "${WORKERS_DEV_URL:-}" ] && [ "${IS_DEMO:-false}" = "true" ]; then
+            LIVE_URL="${WORKERS_DEV_URL}"
+          elif [ -n "${CUSTOM_DOMAIN:-}" ]; then
+            LIVE_URL="https://${CUSTOM_DOMAIN}"
+          else
+            LIVE_URL=""
+          fi
+
+          BODY=$(jq -n \
+            --arg id "$DEPLOYMENT_ID" \
+            --arg tok "$JOB_TOKEN" \
+            --arg status "$FINAL_STATUS" \
+            --argjson success "$SUCCESS_BOOL" \
+            --arg d1id "${D1_ID:-}" \
+            --arg d1name "${D1_NAME:-}" \
+            --arg wname "${WORKER_NAME:-}" \
+            --arg live "$LIVE_URL" \
+            --arg run "$RUN_URL" \
+            --arg err "$ERR_MSG" \
+            '{
+              deployment_id: $id,
+              job_token: $tok,
+              status: $status,
+              success: $success,
+              d1_database_id: ($d1id | if . == "" then null else . end),
+              client_d1_id: ($d1id | if . == "" then null else . end),
+              client_d1_name: ($d1name | if . == "" then null else . end),
+              worker_name: ($wname | if . == "" then null else . end),
+              client_worker_name: ($wname | if . == "" then null else . end),
+              live_url: ($live | if . == "" then null else . end),
+              github_run_url: $run,
+              error: ($err | if . == "" then null else . end),
+              error_message: ($err | if . == "" then null else . end)
+            }')
 
           curl -fsSL -X POST "${CALLBACK_URL%/}/api/internal/deploy-complete" \
             -H "Content-Type: application/json" \
