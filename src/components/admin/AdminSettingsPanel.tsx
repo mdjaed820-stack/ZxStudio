@@ -5,10 +5,15 @@ import {
   Globe,
   Image as ImageIcon,
   KeyRound,
+  LifeBuoy,
+  Lock,
+  Mail,
+  MessageCircle,
   Palette,
   RefreshCw,
   Save,
   Search,
+  Send,
   ShieldCheck,
   Trash2,
   Upload,
@@ -66,6 +71,7 @@ export function AdminSettingsPanel({
   const [form, setForm] = useState<SystemSettings>(settings);
   const [googleSecretInput, setGoogleSecretInput] = useState('');
   const [clearGoogleSecret, setClearGoogleSecret] = useState(false);
+  const [adminPasswordInput, setAdminPasswordInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
@@ -80,6 +86,7 @@ export function AdminSettingsPanel({
     setForm(settings);
     setGoogleSecretInput('');
     setClearGoogleSecret(false);
+    setAdminPasswordInput('');
   }, [settings]);
 
   const detectedBrowserOrigin = resolveRuntimeOrigin();
@@ -190,6 +197,7 @@ export function AdminSettingsPanel({
         ...form,
         google_client_secret_raw: googleSecretInput.trim() || undefined,
         clear_google_secret: clearGoogleSecret,
+        admin_password_raw: adminPasswordInput.trim() || undefined,
       });
       if (!res.ok) {
         setFormError(res.message);
@@ -197,6 +205,7 @@ export function AdminSettingsPanel({
       }
       setGoogleSecretInput('');
       setClearGoogleSecret(false);
+      setAdminPasswordInput('');
     } finally {
       setSaving(false);
     }
@@ -526,6 +535,93 @@ export function AdminSettingsPanel({
                 </p>
               )}
             </div>
+          </div>
+        </section>
+
+        {/* SECTION 2B: SUPPORT LINKS & ADMIN PASSWORD */}
+        <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <LifeBuoy className="h-4 w-4 text-indigo-400 shrink-0" aria-hidden="true" />
+                Support Links &amp; Admin Access
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Links saved here power the floating Support widget and Header/Footer Support modal across the storefront and buyer dashboard.
+              </p>
+            </div>
+            <button
+              type="submit"
+              disabled={saving}
+              className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto disabled:opacity-60"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              {saving ? 'Saving…' : 'Save Settings'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label htmlFor="set-support-telegram" className="text-xs font-medium text-slate-300 mb-1 inline-flex items-center gap-1.5">
+                <Send className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                Telegram Support Link / @handle
+              </label>
+              <input
+                id="set-support-telegram"
+                value={form.support_telegram ?? ''}
+                onChange={(e) => setForm({ ...form, support_telegram: e.target.value })}
+                placeholder="https://t.me/zxstudiosupport"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="set-support-whatsapp" className="text-xs font-medium text-slate-300 mb-1 inline-flex items-center gap-1.5">
+                <MessageCircle className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                WhatsApp Link / Number
+              </label>
+              <input
+                id="set-support-whatsapp"
+                value={form.support_whatsapp ?? ''}
+                onChange={(e) => setForm({ ...form, support_whatsapp: e.target.value })}
+                placeholder="https://wa.me/8801700000123"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="set-support-email" className="text-xs font-medium text-slate-300 mb-1 inline-flex items-center gap-1.5">
+                <Mail className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                Support Email Address
+              </label>
+              <input
+                id="set-support-email"
+                type="email"
+                value={form.support_email ?? ''}
+                onChange={(e) => setForm({ ...form, support_email: e.target.value })}
+                placeholder="support@zxstudio.app"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-white/[0.07] max-w-md">
+            <label htmlFor="set-admin-password" className="text-xs font-medium text-slate-300 mb-1 inline-flex items-center gap-1.5">
+              <Lock className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+              Update Stored Admin Password (Optional)
+            </label>
+            <input
+              id="set-admin-password"
+              type="password"
+              value={adminPasswordInput}
+              onChange={(e) => setAdminPasswordInput(e.target.value)}
+              placeholder="Leave blank to keep current password (min 8 chars)"
+              autoComplete="new-password"
+              className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <p className="text-[11px] text-slate-400 mt-1">
+              Encrypted at rest in <code className="font-mono text-indigo-300">settings</code>. If <code className="font-mono text-indigo-300">ADMIN_API_SECRET</code> is set in Worker Secrets, it always takes priority.
+            </p>
           </div>
         </section>
 

@@ -1,10 +1,12 @@
 import {
   Activity,
+  AlertTriangle,
   KeyRound,
   Lock,
   Plus,
   Search,
   ShieldAlert,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
@@ -31,6 +33,7 @@ interface CfAccountManagerViewProps {
   onRotateToken: (accountId: string, newRawToken: string) => Promise<ActionResult>;
   onCheckHealth: (accountId: string) => void;
   onUpdateStatus: (accountId: string, status: CfAccountStatus) => void;
+  onDeleteAccount: (accountId: string, force?: boolean) => Promise<ActionResult>;
   embedded?: boolean;
 }
 
@@ -45,6 +48,7 @@ export function CfAccountManagerView({
   onRotateToken,
   onCheckHealth,
   onUpdateStatus,
+  onDeleteAccount,
   embedded = false,
 }: CfAccountManagerViewProps) {
   const [search, setSearch] = useState('');
@@ -65,6 +69,12 @@ export function CfAccountManagerView({
   const [newToken, setNewToken] = useState('');
   const [rotateError, setRotateError] = useState<string | null>(null);
   const [rotateBusy, setRotateBusy] = useState(false);
+
+  // Delete account modal
+  const [deletingAccount, setDeletingAccount] = useState<CfAccountRecord | null>(null);
+  const [forceDeleteConfirmed, setForceDeleteConfirmed] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const totalMax = accounts.reduce((s, a) => s + a.max_capacity, 0);
   const totalUsed = accounts.reduce((s, a) => s + a.used_capacity, 0);
@@ -129,6 +139,33 @@ export function CfAccountManagerView({
       setNewToken('');
     } finally {
       setRotateBusy(false);
+    }
+  };
+
+  const deletingMappedSites = deletingAccount
+    ? deployments.filter(
+        (d) => d.cf_account_id === deletingAccount.id && d.status !== 'cancelled_ns_expired'
+      )
+    : [];
+
+  const handleConfirmDeleteAccount = async () => {
+    if (!deletingAccount) return;
+    if (deletingMappedSites.length > 0 && !forceDeleteConfirmed) {
+      setDeleteError('Confirm the force-remove checkbox before deleting an account with active deployments.');
+      return;
+    }
+    setDeleteError(null);
+    setDeleteBusy(true);
+    try {
+      const res = await onDeleteAccount(deletingAccount.id, deletingMappedSites.length > 0);
+      if (!res.ok) {
+        setDeleteError(res.message);
+        return;
+      }
+      setDeletingAccount(null);
+      setForceDeleteConfirmed(false);
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -467,6 +504,19 @@ export function CfAccountManagerView({
                         Disable
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeleteError(null);
+                        setForceDeleteConfirmed(false);
+                        setDeletingAccount(acct);
+                      }}
+                      aria-label={`Delete Cloudflare account ${acct.label}`}
+                      className="h-9 px-3 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ml-auto"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      Delete
+                    </button>
                   </div>
                 </article>
               </ScrollReveal>
@@ -655,6 +705,113 @@ export function CfAccountManagerView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Delete Cloudflare Pool Account Confirmation */}
+      {deletingAccount && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cf-delete-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deleteBusy) setDeletingAccount(null);
+          }}
+        >
+          <div className="w-full sm:max-w-md awd-surface rounded-t-2xl sm:rounded-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <div>
+                <h2 id="cf-delete-modal-title" className="text-base font-semibold text-white">
+                  Delete Pool Account?
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                  {deletingAccount.label} · {deletingAccount.cf_email}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => setDeletingAccount(null)}
+                aria-label="Close delete account dialog"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {deletingMappedSites.length > 0 ? (
+                <div className="rounded-xl bg-amber-950/45 border border-amber-500/35 p-3.5 space-y-2.5 text-xs">
+                  <div className="flex items-start gap-2 text-amber-200 font-semibold">
+                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      Safety Warning: {deletingMappedSites.length} active deployment
+                      {deletingMappedSites.length === 1 ? ' is' : 's are'} mapped to this account.
+                    </span>
+                  </div>
+                  <ul className="space-y-1 pl-6 list-disc text-amber-100/90 font-mono text-[11px]">
+                    {deletingMappedSites.slice(0, 5).map((site) => (
+                      <li key={site.id} className="truncate">
+                        {site.domain} ({site.status})
+                      </li>
+                    ))}
+                    {deletingMappedSites.length > 5 && (
+                      <li>+{deletingMappedSites.length - 5} more deployments</li>
+                    )}
+                  </ul>
+                  <label className="flex items-start gap-2 pt-1 text-amber-100 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={forceDeleteConfirmed}
+                      onChange={(e) => {
+                        setForceDeleteConfirmed(e.target.checked);
+                        if (deleteError) setDeleteError(null);
+                      }}
+                      className="mt-0.5 h-4 w-4 rounded border-amber-400/40 bg-[#06080f] text-rose-600 focus:ring-rose-500"
+                    />
+                    <span>
+                      Force-remove <strong className="text-white">{deletingAccount.label}</strong> and detach these {deletingMappedSites.length} mapped deployment{deletingMappedSites.length === 1 ? '' : 's'}.
+                    </span>
+                  </label>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  No active deployments are mapped to <strong className="text-white">{deletingAccount.label}</strong>. Removing it will permanently delete its encrypted API token and pool entry from the database.
+                </p>
+              )}
+
+              {deleteError && (
+                <p role="alert" className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/30 rounded-lg px-3 py-2">
+                  {deleteError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deleteBusy}
+                  onClick={() => setDeletingAccount(null)}
+                  className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deleteBusy || (deletingMappedSites.length > 0 && !forceDeleteConfirmed)}
+                  onClick={handleConfirmDeleteAccount}
+                  className="h-10 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {deleteBusy
+                    ? 'Removing…'
+                    : deletingMappedSites.length > 0
+                      ? 'Force Remove Account'
+                      : 'Delete Account'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

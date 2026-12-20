@@ -225,7 +225,12 @@ INSERT OR IGNORE INTO settings (key, value, is_encrypted) VALUES
   ('google_login_enabled', '0', 0),
   ('google_client_id', '', 0),
   ('google_client_secret_enc', '', 1),
-  ('google_client_secret_hint', '', 0);
+  ('google_client_secret_hint', '', 0),
+  ('support_telegram', 'https://t.me/zxstudiosupport', 0),
+  ('support_whatsapp', 'https://wa.me/8801700000123', 0),
+  ('support_email', 'support@zxstudio.app', 0),
+  ('admin_password_enc', '', 1),
+  ('admin_password_hash', '', 1);
 
 -- ---------------------------------------------------------------------------
 -- Default Catalog Seed Data (idempotent)

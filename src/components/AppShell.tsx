@@ -1,5 +1,6 @@
 import {
   GitBranch,
+  Headphones,
   LayoutDashboard,
   LogIn,
   LogOut,
@@ -30,6 +31,7 @@ interface AppShellProps {
   currentUser: Buyer | null;
   onNavigate: (next: RoutePath) => void;
   onPrimaryAction: () => void;
+  onOpenSupport: () => void;
   onSignOut: () => void;
   notice: { kind: 'success' | 'error' | 'info'; text: string } | null;
   onDismissNotice: () => void;
@@ -71,6 +73,7 @@ export function AppShell({
   currentUser,
   onNavigate,
   onPrimaryAction,
+  onOpenSupport,
   onSignOut,
   notice,
   onDismissNotice,
@@ -145,6 +148,14 @@ export function AppShell({
                 </a>
               );
             })}
+            <button
+              type="button"
+              onClick={onOpenSupport}
+              className="py-1.5 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 border-transparent text-slate-400 hover:text-indigo-200 hover:border-indigo-400/50 transition-colors inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded-sm"
+            >
+              <Headphones className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+              <span>Support</span>
+            </button>
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -239,18 +250,27 @@ export function AppShell({
               {brandName} · <span className="text-indigo-300/80 font-medium">Powered by ZxStudio</span>
             </span>
           </span>
-          {!isAdmin && (
-            <a
-              href="/admin"
-              onClick={(e) => {
-                e.preventDefault();
-                onNavigate('/admin');
-              }}
-              className="text-slate-500 hover:text-slate-300 transition-colors shrink-0"
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenSupport}
+              className="text-indigo-300 hover:text-indigo-200 font-medium transition-colors"
             >
-              Admin
-            </a>
-          )}
+              Support
+            </button>
+            {!isAdmin && (
+              <a
+                href="/admin"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onNavigate('/admin');
+                }}
+                className="text-slate-500 hover:text-slate-300 transition-colors shrink-0"
+              >
+                Admin
+              </a>
+            )}
+          </div>
         </div>
       </main>
 
@@ -275,6 +295,14 @@ export function AppShell({
           </div>
           <div className="flex items-center gap-4 shrink-0">
             <span>Enterprise-Grade Security · Automated SSL · 24/7 Cloud Uptime</span>
+            <button
+              type="button"
+              onClick={onOpenSupport}
+              className="text-indigo-300 hover:text-indigo-200 font-medium transition-colors inline-flex items-center gap-1"
+            >
+              <Headphones className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Support</span>
+            </button>
             <a
               href="/admin"
               onClick={(e) => {

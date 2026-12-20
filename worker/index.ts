@@ -42,6 +42,7 @@ import {
   makeR2Prefix,
   normalizeDomain,
   normalizePreviewSlug,
+  resolveSafeSupportChannels,
   safeHttpsUrl,
   validateTrxId,
   type CapacityWeight,
@@ -360,7 +361,7 @@ app.use('*', async (c: AppContext, next: Next) => {
     c.header('Access-Control-Allow-Origin', origin);
     c.header('Vary', 'Origin');
     c.header('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Job-Token');
+    c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Job-Token, X-Requested-With');
     c.header('Access-Control-Allow-Credentials', 'true');
   }
 
@@ -376,26 +377,110 @@ app.use('*', async (c: AppContext, next: Next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Auth Middlewares (Fail-Closed)
+// Auth Middlewares & Admin Password Hashing (Fail-Closed)
 // ---------------------------------------------------------------------------
 
-async function verifyAdminAuth(c: AppContext, next: Next) {
+let ephemeralIsolateSessionKey: string | null = null;
+
+function resolveSessionSigningSecret(env: HonoAppEnv['Bindings']): string {
+  const configured = env.SESSION_SECRET?.trim();
+  if (configured) return configured;
+  if (!ephemeralIsolateSessionKey) {
+    ephemeralIsolateSessionKey = generateJobToken(32);
+  }
+  return ephemeralIsolateSessionKey;
+}
+
+async function hashPasswordPbkdf2(password: string): Promise<string> {
+  const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+  const saltHex = Array.from(saltBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  const keyMat = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: saltBytes, iterations: 100000, hash: 'SHA-256' },
+    keyMat,
+    256
+  );
+  const hashHex = Array.from(new Uint8Array(derived), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `pbkdf2_sha256$${saltHex}$${hashHex}`;
+}
+
+async function verifyPasswordPbkdf2(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'pbkdf2_sha256') return false;
+  const [, saltHex, expectedHex] = parts;
+  if (!/^[0-9a-f]{32}$/i.test(saltHex) || !/^[0-9a-f]{64}$/i.test(expectedHex)) return false;
+
+  const saltBytes = new Uint8Array(saltHex.length / 2);
+  for (let i = 0; i < saltBytes.length; i++) {
+    saltBytes[i] = parseInt(saltHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  const keyMat = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: saltBytes, iterations: 100000, hash: 'SHA-256' },
+    keyMat,
+    256
+  );
+  const hashHex = Array.from(new Uint8Array(derived), (b) => b.toString(16).padStart(2, '0')).join('');
+  return timingSafeEqual(hashHex, expectedHex);
+}
+
+async function hasValidAdminSession(c: AppContext): Promise<{ ok: boolean; viaCookie: boolean }> {
   const authHeader = c.req.header('Authorization') ?? '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const expectedSecret = c.env.ADMIN_API_SECRET?.trim() ?? '';
 
-  if (!expectedSecret || !token) {
-    return c.json({ error: 'Unauthorized: admin bearer token required.' }, 401);
+  if (bearerToken && expectedSecret) {
+    const [providedHash, expectedHash] = await Promise.all([
+      sha256Hex(bearerToken),
+      sha256Hex(expectedSecret),
+    ]);
+    if (timingSafeEqual(providedHash, expectedHash)) {
+      return { ok: true, viaCookie: false };
+    }
   }
 
-  // Constant-time comparison against server-side secret digest
-  const [providedHash, expectedHash] = await Promise.all([
-    sha256Hex(token),
-    sha256Hex(expectedSecret),
-  ]);
+  const cookies = parseCookies(c.req.header('Cookie'));
+  const sessionCookie = cookies.awd_admin_session ?? '';
+  if (sessionCookie) {
+    const verified = await verifySessionTokenString(
+      sessionCookie,
+      resolveSessionSigningSecret(c.env)
+    );
+    if (verified && verified.role === 'admin') {
+      return { ok: true, viaCookie: true };
+    }
+  }
 
-  if (!timingSafeEqual(providedHash, expectedHash)) {
-    return c.json({ error: 'Forbidden: invalid admin credentials.' }, 403);
+  return { ok: false, viaCookie: false };
+}
+
+async function verifyAdminAuth(c: AppContext, next: Next) {
+  const session = await hasValidAdminSession(c);
+  if (!session.ok) {
+    return c.json({ error: 'Unauthorized: admin sign-in required.' }, 401);
+  }
+
+  // CSRF guard for cookie-authenticated mutations
+  if (session.viaCookie && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method.toUpperCase())) {
+    const originHeader = c.req.header('Origin') ?? '';
+    const requestedWith = c.req.header('X-Requested-With') ?? '';
+    const expectedOrigin = await resolveRequestOrigin(c);
+    const originMatches = Boolean(originHeader && expectedOrigin && originHeader === expectedOrigin);
+    if (!originMatches && !requestedWith) {
+      return c.json({ error: 'Forbidden: cross-site request blocked.' }, 403);
+    }
   }
 
   c.set('user', { id: 'admin_master', email: 'admin@master.local', role: 'admin' });
@@ -427,10 +512,142 @@ async function verifyBuyerAuth(c: AppContext, next: Next) {
 }
 
 // ===========================================================================
+// ADMIN AUTHENTICATION APIs (HttpOnly Signed Cookie Session)
+// ===========================================================================
+
+// GET /api/admin/session — Check whether the current browser holds a valid Admin session
+app.get('/api/admin/session', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const session = await hasValidAdminSession(c);
+  const envSecret = c.env.ADMIN_API_SECRET?.trim() ?? '';
+  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const hasStoredPassword = Boolean(
+    settingsMap.admin_password_enc || settingsMap.admin_password_hash
+  );
+  const setupRequired = !envSecret && !hasStoredPassword;
+
+  return c.json({
+    authenticated: session.ok,
+    setup_required: setupRequired,
+  });
+});
+
+// POST /api/admin/login — Verify password against env.ADMIN_API_SECRET or encrypted settings password
+app.post('/api/admin/login', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const body = (await c.req.json().catch(() => ({}))) as {
+    password?: string;
+    setup?: boolean;
+  };
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!password || password.length < 4) {
+    return c.json({ error: 'Enter your admin password.' }, 400);
+  }
+
+  const envSecret = c.env.ADMIN_API_SECRET?.trim() ?? '';
+  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const storedEnc = (settingsMap.admin_password_enc ?? '').trim();
+  const storedHash = (settingsMap.admin_password_hash ?? '').trim();
+
+  let verified = false;
+
+  if (envSecret) {
+    // Configured env.ADMIN_API_SECRET always takes precedence
+    const [providedDigest, expectedDigest] = await Promise.all([
+      sha256Hex(password),
+      sha256Hex(envSecret),
+    ]);
+    verified = timingSafeEqual(providedDigest, expectedDigest);
+  } else if (storedEnc && c.env.MASTER_ENCRYPTION_KEY) {
+    try {
+      const decrypted = await decryptToken(storedEnc, c.env.MASTER_ENCRYPTION_KEY);
+      const [providedDigest, expectedDigest] = await Promise.all([
+        sha256Hex(password),
+        sha256Hex(decrypted),
+      ]);
+      verified = timingSafeEqual(providedDigest, expectedDigest);
+    } catch {
+      verified = false;
+    }
+  } else if (storedHash) {
+    verified = await verifyPasswordPbkdf2(password, storedHash);
+  } else {
+    // One-time first-run admin password setup when neither env secret nor stored password exists yet
+    if (!body.setup) {
+      return c.json(
+        { error: 'Admin password has not been claimed yet.', setup_required: true },
+        409
+      );
+    }
+    if (password.length < 8) {
+      return c.json({ error: 'Choose an admin password with at least 8 characters.' }, 400);
+    }
+    const hashed = await hashPasswordPbkdf2(password);
+    // Atomic claim: only succeeds if admin_password_hash is still empty
+    const claimRes = await c.env.MASTER_DB.prepare(
+      `UPDATE settings SET value = ?1, is_encrypted = 1, updated_at = ?2
+       WHERE key = 'admin_password_hash' AND (value IS NULL OR value = '')`
+    )
+      .bind(hashed, nowIso())
+      .run();
+    let claimed = Boolean(claimRes.meta?.changes);
+    if (!claimed) {
+      const insertRes = await c.env.MASTER_DB.prepare(
+        `INSERT OR IGNORE INTO settings (key, value, is_encrypted, updated_at)
+         VALUES ('admin_password_hash', ?1, 1, ?2)`
+      )
+        .bind(hashed, nowIso())
+        .run();
+      claimed = Boolean(insertRes.meta?.changes);
+    }
+    if (!claimed) {
+      return c.json({ error: 'Admin password was already set. Please sign in.' }, 409);
+    }
+    if (c.env.MASTER_ENCRYPTION_KEY) {
+      const enc = await encryptToken(password, c.env.MASTER_ENCRYPTION_KEY);
+      await upsertSetting(c.env.MASTER_DB, 'admin_password_enc', enc, true);
+    }
+    verified = true;
+  }
+
+  if (!verified) {
+    return c.json({ error: 'Invalid admin password.' }, 401);
+  }
+
+  const adminToken = await createBuyerSessionToken(
+    { id: 'admin_master', email: 'admin@master.local', role: 'admin' },
+    resolveSessionSigningSecret(c.env),
+    60 * 60 * 24 // 24 hours
+  );
+
+  c.header(
+    'Set-Cookie',
+    `awd_admin_session=${encodeURIComponent(adminToken)}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=86400`
+  );
+  return c.json({ ok: true, authenticated: true });
+});
+
+// POST /api/admin/logout — Clears signed Admin session cookie
+app.post('/api/admin/logout', async (c: AppContext) => {
+  const originHeader = c.req.header('Origin') ?? '';
+  const expectedOrigin = await resolveRequestOrigin(c);
+  if (originHeader && expectedOrigin && originHeader !== expectedOrigin) {
+    return c.json({ error: 'Invalid request origin.' }, 403);
+  }
+
+  c.header(
+    'Set-Cookie',
+    'awd_admin_session=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0'
+  );
+  c.header('Cache-Control', 'no-store');
+  return c.json({ ok: true });
+});
+
+// ===========================================================================
 // PUBLIC BRANDING, MEDIA & GOOGLE OAUTH 2.0 AUTH APIs
 // ===========================================================================
 
-// GET /api/public/branding — Public white-label site branding & auto-detected runtime origin
+// GET /api/public/branding — Public white-label site branding, support links & auto-detected runtime origin
 app.get('/api/public/branding', async (c: AppContext) => {
   const settingsMap = await readSettingsMap(c.env.MASTER_DB);
   const origin = await resolveRequestOrigin(c, settingsMap);
@@ -444,6 +661,9 @@ app.get('/api/public/branding', async (c: AppContext) => {
     logo_url: logoUrl,
     favicon_url: faviconUrl,
     google_login_enabled: settingsMap.google_login_enabled !== 'false',
+    support_telegram: settingsMap.support_telegram || '',
+    support_whatsapp: settingsMap.support_whatsapp || '',
+    support_email: settingsMap.support_email || '',
     origin,
   });
 });
@@ -1911,7 +2131,7 @@ app.get('/api/admin/docs/context', verifyAdminAuth, async (c: AppContext) => {
   });
 });
 
-// GET /api/admin/settings — White-label branding, auto-detected endpoints & Google OAuth status (never exposes secret)
+// GET /api/admin/settings — White-label branding, support links, auto-detected endpoints & Google OAuth status (never exposes secrets)
 app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
   const settingsMap = await readSettingsMap(c.env.MASTER_DB);
   const origin = await resolveRequestOrigin(c, settingsMap);
@@ -1929,6 +2149,9 @@ app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
         settingsMap.google_client_secret_enc || c.env.GOOGLE_CLIENT_SECRET
       ),
       google_client_secret_hint: settingsMap.google_client_secret_hint || null,
+      support_telegram: settingsMap.support_telegram || '',
+      support_whatsapp: settingsMap.support_whatsapp || '',
+      support_email: settingsMap.support_email || '',
     },
     detected_origin: origin,
     webhook_url: `${origin}/api/webhooks/takapulse`,
@@ -1936,7 +2159,7 @@ app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
   });
 });
 
-// PATCH /api/admin/settings — Save Site Branding, optional site_url override & encrypted Google OAuth credentials
+// PATCH /api/admin/settings — Save Site Branding, Support Links, optional site_url override & encrypted credentials
 app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     site_name?: string;
@@ -1948,6 +2171,10 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
     google_client_id?: string;
     google_client_secret?: string;
     clear_google_secret?: boolean;
+    support_telegram?: string;
+    support_whatsapp?: string;
+    support_email?: string;
+    admin_password?: string;
   };
 
   if (body.site_url !== undefined) {
@@ -1984,6 +2211,43 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
       return c.json({ error: 'Invalid favicon image URL.' }, 400);
     }
     await upsertSetting(c.env.MASTER_DB, 'favicon_url', body.favicon_url ?? '');
+  }
+
+  if (body.support_telegram !== undefined) {
+    const raw = body.support_telegram.trim();
+    if (raw && !resolveSafeSupportChannels({ support_telegram: raw }).telegramHref) {
+      return c.json({ error: 'Enter a valid Telegram link (https://t.me/...) or @username.' }, 400);
+    }
+    await upsertSetting(c.env.MASTER_DB, 'support_telegram', raw.slice(0, 160));
+  }
+
+  if (body.support_whatsapp !== undefined) {
+    const raw = body.support_whatsapp.trim();
+    if (raw && !resolveSafeSupportChannels({ support_whatsapp: raw }).whatsappHref) {
+      return c.json({ error: 'Enter a valid WhatsApp link (https://wa.me/...) or phone number.' }, 400);
+    }
+    await upsertSetting(c.env.MASTER_DB, 'support_whatsapp', raw.slice(0, 160));
+  }
+
+  if (body.support_email !== undefined) {
+    const raw = body.support_email.trim().toLowerCase();
+    if (raw && !resolveSafeSupportChannels({ support_email: raw }).emailHref) {
+      return c.json({ error: 'Enter a valid support email address.' }, 400);
+    }
+    await upsertSetting(c.env.MASTER_DB, 'support_email', raw.slice(0, 160));
+  }
+
+  if (body.admin_password && body.admin_password.trim().length > 0) {
+    const cleanPass = body.admin_password.trim();
+    if (cleanPass.length < 8) {
+      return c.json({ error: 'Admin password must be at least 8 characters.' }, 400);
+    }
+    const hashed = await hashPasswordPbkdf2(cleanPass);
+    await upsertSetting(c.env.MASTER_DB, 'admin_password_hash', hashed, true);
+    if (c.env.MASTER_ENCRYPTION_KEY) {
+      const enc = await encryptToken(cleanPass, c.env.MASTER_ENCRYPTION_KEY);
+      await upsertSetting(c.env.MASTER_DB, 'admin_password_enc', enc, true);
+    }
   }
 
   if (body.google_login_enabled !== undefined) {
@@ -2133,6 +2397,114 @@ app.patch('/api/admin/cf-accounts/:id', verifyAdminAuth, async (c: AppContext) =
     .run();
 
   return c.json({ ok: true });
+});
+
+// DELETE /api/admin/cf-accounts/:id — Remove Cloudflare account from pool (warns/blocks unless force=true if deployments mapped)
+app.delete('/api/admin/cf-accounts/:id', verifyAdminAuth, async (c: AppContext) => {
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Account ID is required.' }, 400);
+
+  const body = (await c.req.json().catch(() => ({}))) as { force?: boolean };
+  const force = c.req.query('force') === 'true' || body.force === true;
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, label FROM cf_accounts WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{ id: string; label: string }>();
+
+  if (!existing) {
+    return c.json({ error: 'Cloudflare pool account not found.' }, 404);
+  }
+
+  const mappedRow = await c.env.MASTER_DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM deployments
+     WHERE cf_account_id = ?1 AND status NOT IN ('cancelled_ns_expired')`
+  )
+    .bind(id)
+    .first<{ cnt: number }>();
+  const activeCount = Number(mappedRow?.cnt ?? 0);
+
+  if (activeCount > 0 && !force) {
+    return c.json(
+      {
+        error: `${existing.label} currently has ${activeCount} active deployment${activeCount === 1 ? '' : 's'} mapped. Pass force=true to remove anyway.`,
+        active_deployments: activeCount,
+        requires_force: true,
+      },
+      409
+    );
+  }
+
+  const ts = nowIso();
+  await c.env.MASTER_DB.batch([
+    c.env.MASTER_DB.prepare(
+      `UPDATE deployments SET cf_account_id = NULL, updated_at = ?1 WHERE cf_account_id = ?2`
+    ).bind(ts, id),
+    c.env.MASTER_DB.prepare(`DELETE FROM cf_accounts WHERE id = ?1`).bind(id),
+  ]);
+
+  return c.json({
+    ok: true,
+    deleted_id: id,
+    label: existing.label,
+    unmapped_deployments: activeCount,
+  });
+});
+
+// DELETE /api/admin/orders/:id — Delete order/invoice record cleanly, cascade logs/tickets, and release pool capacity
+app.delete('/api/admin/orders/:id', verifyAdminAuth, async (c: AppContext) => {
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Order ID is required.' }, 400);
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, domain_normalized, cf_account_id, capacity_weight, status
+     FROM deployments WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{
+      id: string;
+      domain_normalized: string;
+      cf_account_id: string | null;
+      capacity_weight: number;
+      status: string;
+    }>();
+
+  if (!existing) {
+    return c.json({ error: 'Order not found.' }, 404);
+  }
+
+  const shouldReleaseCapacity =
+    Boolean(existing.cf_account_id) && existing.status !== 'cancelled_ns_expired';
+  const releasedWeight = shouldReleaseCapacity ? Number(existing.capacity_weight || 0) : 0;
+  const ts = nowIso();
+
+  const statements = [
+    c.env.MASTER_DB.prepare(`DELETE FROM deployment_logs WHERE deployment_id = ?1`).bind(id),
+    c.env.MASTER_DB.prepare(`DELETE FROM support_tickets WHERE deployment_id = ?1`).bind(id),
+    c.env.MASTER_DB.prepare(`DELETE FROM deployments WHERE id = ?1`).bind(id),
+  ];
+
+  if (shouldReleaseCapacity && existing.cf_account_id && releasedWeight > 0) {
+    statements.push(
+      c.env.MASTER_DB.prepare(
+        `UPDATE cf_accounts
+         SET used_capacity = MAX(0, used_capacity - ?1),
+             status = CASE WHEN status = 'full' THEN 'active' ELSE status END,
+             updated_at = ?2
+         WHERE id = ?3`
+      ).bind(releasedWeight, ts, existing.cf_account_id)
+    );
+  }
+
+  await c.env.MASTER_DB.batch(statements);
+
+  return c.json({
+    ok: true,
+    deleted_id: id,
+    domain: existing.domain_normalized,
+    released_capacity: releasedWeight,
+  });
 });
 
 // GET /api/admin/deployments

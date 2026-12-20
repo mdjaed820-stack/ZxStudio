@@ -180,6 +180,10 @@ export interface SystemSettings {
   google_client_secret_enc?: string | null;
   google_client_secret_hint?: string | null;
   google_client_secret_configured?: boolean;
+  // Support Links (publicly visible in Header/Footer & Floating Support Widget)
+  support_telegram: string;
+  support_whatsapp: string;
+  support_email: string;
   // Payment & Automation
   bkash_number: string;
   nagad_number: string;
@@ -571,6 +575,92 @@ export function isSafeBrandAssetUrl(rawUrl: string | null | undefined): boolean 
   if (SAFE_BRAND_DATA_URI_REGEX.test(trimmed)) return true;
   const parsed = safeHttpsUrl(trimmed);
   return parsed !== null;
+}
+
+export interface SafeSupportChannels {
+  telegramHref: string | null;
+  telegramDisplay: string | null;
+  whatsappHref: string | null;
+  whatsappDisplay: string | null;
+  emailHref: string | null;
+  emailDisplay: string | null;
+}
+
+const SIMPLE_EMAIL_REGEX = /^[^\s@<>'"`]+@[^\s@<>'"`]+\.[^\s@<>'"`]{2,}$/;
+
+/**
+ * Sanitizes admin-configured Telegram, WhatsApp, and Email support contacts
+ * into strictly validated https:// or mailto: links (blocks javascript:/data: schemes).
+ */
+export function resolveSafeSupportChannels(input: {
+  support_telegram?: string | null;
+  support_whatsapp?: string | null;
+  support_email?: string | null;
+}): SafeSupportChannels {
+  let telegramHref: string | null = null;
+  let telegramDisplay: string | null = null;
+  const rawTg = (input.support_telegram ?? '').trim();
+  if (rawTg) {
+    if (/^https?:\/\//i.test(rawTg)) {
+      const parsed = safeHttpsUrl(rawTg);
+      if (parsed) {
+        const u = new URL(parsed);
+        if (u.hostname === 't.me' || u.hostname === 'telegram.me' || u.hostname.endsWith('.t.me')) {
+          telegramHref = parsed;
+          telegramDisplay = `@${u.pathname.replace(/^\/+/, '') || u.hostname}`;
+        }
+      }
+    } else {
+      const handle = rawTg.replace(/^@+/, '').replace(/[^a-zA-Z0-9_]/g, '');
+      if (handle.length >= 3) {
+        telegramHref = `https://t.me/${handle}`;
+        telegramDisplay = `@${handle}`;
+      }
+    }
+  }
+
+  let whatsappHref: string | null = null;
+  let whatsappDisplay: string | null = null;
+  const rawWa = (input.support_whatsapp ?? '').trim();
+  if (rawWa) {
+    if (/^https?:\/\//i.test(rawWa)) {
+      const parsed = safeHttpsUrl(rawWa);
+      if (parsed) {
+        const u = new URL(parsed);
+        if (
+          u.hostname === 'wa.me' ||
+          u.hostname === 'api.whatsapp.com' ||
+          u.hostname === 'chat.whatsapp.com'
+        ) {
+          whatsappHref = parsed;
+          whatsappDisplay = u.pathname.replace(/^\/+/, '') || 'WhatsApp Support';
+        }
+      }
+    } else {
+      const digits = rawWa.replace(/[^0-9]/g, '');
+      if (digits.length >= 8 && digits.length <= 16) {
+        whatsappHref = `https://wa.me/${digits}`;
+        whatsappDisplay = `+${digits}`;
+      }
+    }
+  }
+
+  let emailHref: string | null = null;
+  let emailDisplay: string | null = null;
+  const rawEmail = (input.support_email ?? '').trim().toLowerCase();
+  if (rawEmail && SIMPLE_EMAIL_REGEX.test(rawEmail)) {
+    emailHref = `mailto:${rawEmail}`;
+    emailDisplay = rawEmail;
+  }
+
+  return {
+    telegramHref,
+    telegramDisplay,
+    whatsappHref,
+    whatsappDisplay,
+    emailHref,
+    emailDisplay,
+  };
 }
 
 export function makeR2Prefix(deploymentId: string): string {

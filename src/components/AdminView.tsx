@@ -87,6 +87,7 @@ interface AdminViewProps {
   onSetLifecycle: (deploymentId: string, action: 'suspend' | 'resume') => void;
   onExtendRenewal: (deploymentId: string, extraDays?: number) => ActionResult;
   onCancelAndRelease: (deploymentId: string) => ActionResult;
+  onDeleteOrder: (deploymentId: string) => Promise<ActionResult>;
   onAddCustomDomain: (deploymentId: string, domain: string) => ActionResult;
   onRemoveCustomDomain: (deploymentId: string) => ActionResult;
   onUpgradeAllOutdated: (projectId?: string) => Promise<ActionResult>;
@@ -101,6 +102,7 @@ interface AdminViewProps {
   onRotateCfToken: (accountId: string, newRawToken: string) => Promise<ActionResult>;
   onCheckCfHealth: (accountId: string) => void;
   onUpdateCfStatus: (accountId: string, status: CfAccountStatus) => void;
+  onDeleteCfAccount: (accountId: string, force?: boolean) => Promise<ActionResult>;
   onSaveProject: (input: {
     id?: string;
     name: string;
@@ -209,6 +211,7 @@ export function AdminView({
   onSetLifecycle,
   onExtendRenewal,
   onCancelAndRelease,
+  onDeleteOrder,
   onAddCustomDomain,
   onRemoveCustomDomain,
   onUpgradeAllOutdated,
@@ -217,6 +220,7 @@ export function AdminView({
   onRotateCfToken,
   onCheckCfHealth,
   onUpdateCfStatus,
+  onDeleteCfAccount,
   onSaveProject,
   onToggleProjectActive,
   onDeleteProject,
@@ -262,6 +266,10 @@ export function AdminView({
   } | null>(null);
   const [copiedNs, setCopiedNs] = useState<string | null>(null);
   const [removeDomainTarget, setRemoveDomainTarget] = useState<DeploymentRecord | null>(null);
+  const [deleteOrderTarget, setDeleteOrderTarget] = useState<DeploymentRecord | null>(null);
+  const [deleteOrderBusy, setDeleteOrderBusy] = useState(false);
+  const [deleteOrderError, setDeleteOrderError] = useState<string | null>(null);
+  const [inlineToast, setInlineToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
   const [siteHealthMap, setSiteHealthMap] = useState<
     Record<
       string,
@@ -272,6 +280,31 @@ export function AdminView({
       }
     >
   >({});
+
+  const showInlineToast = (kind: 'success' | 'error', text: string) => {
+    setInlineToast({ kind, text });
+    window.setTimeout(() => {
+      setInlineToast((prev) => (prev?.text === text ? null : prev));
+    }, 4500);
+  };
+
+  const handleConfirmDeleteOrder = async () => {
+    if (!deleteOrderTarget) return;
+    setDeleteOrderError(null);
+    setDeleteOrderBusy(true);
+    try {
+      const res = await onDeleteOrder(deleteOrderTarget.id);
+      if (!res.ok) {
+        setDeleteOrderError(res.message);
+        showInlineToast('error', res.message);
+        return;
+      }
+      showInlineToast('success', res.message);
+      setDeleteOrderTarget(null);
+    } finally {
+      setDeleteOrderBusy(false);
+    }
+  };
 
   const runAdminHealthCheck = (dep: DeploymentRecord) => {
     const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -532,10 +565,10 @@ export function AdminView({
               <button
                 type="button"
                 onClick={onExitAdmin}
-                className="w-full h-9 px-3 rounded-lg text-xs font-medium text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="w-full h-9 px-3 rounded-lg text-xs font-medium text-slate-300 hover:text-rose-200 hover:bg-rose-500/15 border border-white/[0.06] hover:border-rose-500/30 flex items-center gap-2 transition-colors whitespace-nowrap"
               >
                 <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                Exit Admin View
+                Logout
               </button>
             )}
           </div>
@@ -570,15 +603,37 @@ export function AdminView({
                   <button
                     type="button"
                     onClick={onExitAdmin}
-                    className="lg:hidden h-10 px-3 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-rose-500/15 hover:text-rose-300 text-xs font-medium text-slate-300 inline-flex items-center gap-1.5 whitespace-nowrap"
+                    className="h-10 px-3.5 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-rose-500/15 hover:border-rose-500/35 hover:text-rose-200 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
                   >
                     <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                    Exit
+                    Logout
                   </button>
                 )}
               </div>
             </div>
           </ScrollReveal>
+
+          {inlineToast && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl border text-xs ${
+                inlineToast.kind === 'success'
+                  ? 'bg-emerald-950/60 border-emerald-500/35 text-emerald-200'
+                  : 'bg-rose-950/60 border-rose-500/35 text-rose-200'
+              }`}
+            >
+              <span>{inlineToast.text}</span>
+              <button
+                type="button"
+                onClick={() => setInlineToast(null)}
+                aria-label="Dismiss toast"
+                className="p-0.5 opacity-80 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* MODULE 1: EXECUTIVE OVERVIEW */}
           {activeModule === 'overview' && (
@@ -693,6 +748,18 @@ export function AdminView({
                                 className="h-8 px-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 whitespace-nowrap"
                               >
                                 Reject
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeleteOrderError(null);
+                                  setDeleteOrderTarget(dep);
+                                }}
+                                aria-label={`Delete order ${dep.domain}`}
+                                title="Delete order"
+                                className="h-8 px-2 rounded-lg border border-rose-500/25 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 inline-flex items-center"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                               </button>
                             </div>
                           </li>
@@ -1050,6 +1117,18 @@ export function AdminView({
                                     <FileText className="h-3 w-3" aria-hidden="true" />
                                     Logs
                                   </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeleteOrderError(null);
+                                      setDeleteOrderTarget(dep);
+                                    }}
+                                    aria-label={`Delete order ${dep.domain}`}
+                                    className="h-7 px-2 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                    Delete
+                                  </button>
                                 </div>
                               </td>
                             </tr>
@@ -1073,6 +1152,7 @@ export function AdminView({
               onRotateToken={onRotateCfToken}
               onCheckHealth={onCheckCfHealth}
               onUpdateStatus={onUpdateCfStatus}
+              onDeleteAccount={onDeleteCfAccount}
             />
           )}
 
@@ -1689,6 +1769,99 @@ export function AdminView({
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   Delete Zone &amp; Revert
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Admin Delete Order & Payment Verification Record */}
+      {deleteOrderTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-delete-order-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deleteOrderBusy) setDeleteOrderTarget(null);
+          }}
+        >
+          <div className="w-full sm:max-w-md awd-surface rounded-t-2xl sm:rounded-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <div>
+                <h2 id="admin-delete-order-title" className="text-base font-semibold text-white">
+                  Delete Order &amp; Payment Record?
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                  {deleteOrderTarget.id} · {deleteOrderTarget.domain}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={deleteOrderBusy}
+                onClick={() => setDeleteOrderTarget(null)}
+                aria-label="Close delete order dialog"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl bg-[#06080f] border border-white/[0.1] p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Domain / Site</span>
+                  <span className="font-mono text-white font-medium truncate">
+                    {deleteOrderTarget.domain}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Payment / TrxID</span>
+                  <span className="font-mono text-indigo-300">
+                    {deleteOrderTarget.payment_trx_id
+                      ? `${deleteOrderTarget.payment_trx_id} (${formatBdt(deleteOrderTarget.amount_bdt)})`
+                      : `Unpaid (${formatBdt(deleteOrderTarget.amount_bdt)})`}
+                  </span>
+                </div>
+                {deleteOrderTarget.cf_account_id &&
+                  deleteOrderTarget.status !== 'cancelled_ns_expired' && (
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-400">Pool Capacity Freed</span>
+                      <span className="font-mono text-emerald-300">
+                        +{deleteOrderTarget.capacity_weight}w ({deleteOrderTarget.cf_account_label ?? 'pool'})
+                      </span>
+                    </div>
+                  )}
+              </div>
+
+              <p className="text-xs text-slate-300 leading-relaxed">
+                This permanently deletes the order, linked payment verification entry, audit logs, and support tickets from D1 so no orphaned records remain. This action cannot be undone.
+              </p>
+
+              {deleteOrderError && (
+                <p role="alert" className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/30 rounded-lg px-3 py-2">
+                  {deleteOrderError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deleteOrderBusy}
+                  onClick={() => setDeleteOrderTarget(null)}
+                  className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deleteOrderBusy}
+                  onClick={handleConfirmDeleteOrder}
+                  className="h-10 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-xs font-medium text-white inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {deleteOrderBusy ? 'Deleting…' : 'Delete Permanently'}
                 </button>
               </div>
             </div>

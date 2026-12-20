@@ -6,6 +6,7 @@
 import { ShieldAlert } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { isSafeBrandAssetUrl, type CatalogProject, type DeploymentRecord } from '../lib/types';
+import { AdminLoginView } from './components/AdminLoginView';
 import { AdminView, type AdminModule } from './components/AdminView';
 import { AppShell, type RoutePath } from './components/AppShell';
 import { CatalogView } from './components/CatalogView';
@@ -14,6 +15,7 @@ import { LoginView } from './components/LoginView';
 import { LogsDrawer } from './components/LogsDrawer';
 import { OrderModal } from './components/OrderModal';
 import { ReleasesView } from './components/ReleasesView';
+import { SupportWidgetModal } from './components/SupportWidgetModal';
 import { useControlStore } from './lib/controlStore';
 
 function readRouteFromPath(): RoutePath {
@@ -37,24 +39,48 @@ function isProtectedAdminRoute(r: RoutePath): boolean {
 export default function App() {
   const store = useControlStore();
   const [route, setRoute] = useState<RoutePath>(readRouteFromPath);
-  // Keep admin UI visibility strictly in memory (never store auth tokens in localStorage)
-  const [isAdminSession, setIsAdminSession] = useState<boolean>(() =>
-    isProtectedAdminRoute(readRouteFromPath())
-  );
+  // Strict fail-closed admin session state (verified via HttpOnly cookie / POST /api/admin/login)
+  const [isAdminSession, setIsAdminSession] = useState<boolean>(false);
+  const [adminSessionChecked, setAdminSessionChecked] = useState<boolean>(false);
+  const [adminSetupRequired, setAdminSetupRequired] = useState<boolean>(false);
+  const [isLiveBackend, setIsLiveBackend] = useState<boolean>(false);
   const [orderModalProject, setOrderModalProject] = useState<CatalogProject | null>(null);
   const [orderModalOpen, setOrderModalOpen] = useState(false);
+  const [supportModalOpen, setSupportModalOpen] = useState(false);
   const [logsDeploymentId, setLogsDeploymentId] = useState<string | null>(null);
 
   useEffect(() => {
     const onPopState = () => {
-      const next = readRouteFromPath();
-      setRoute(next);
-      if (isProtectedAdminRoute(next)) {
-        setIsAdminSession(true);
-      }
+      setRoute(readRouteFromPath());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Verify existing signed HttpOnly Admin session cookie with Worker backend on load
+  useEffect(() => {
+    let active = true;
+    fetch('/api/admin/session', { credentials: 'include' })
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') ?? '';
+        if (!ct.includes('application/json')) return null;
+        return (await res.json()) as { authenticated?: boolean; setup_required?: boolean };
+      })
+      .then((data) => {
+        if (!active || !data) return;
+        setIsLiveBackend(true);
+        setIsAdminSession(Boolean(data.authenticated));
+        setAdminSetupRequired(Boolean(data.setup_required));
+      })
+      .catch(() => {
+        // Static Vite preview without Worker backend stays fail-closed until AdminLoginView succeeds
+      })
+      .finally(() => {
+        if (active) setAdminSessionChecked(true);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Dynamically sync document <title> with white-label Site Name & Tagline
@@ -85,16 +111,25 @@ export default function App() {
     if (window.location.pathname !== next) {
       window.history.pushState({}, '', next);
     }
-    if (isProtectedAdminRoute(next)) {
-      setIsAdminSession(true);
-    }
     setRoute(next);
     window.scrollTo({ top: 0 });
   };
 
-  const handleExitAdmin = () => {
+  const handleAdminLoginSuccess = () => {
+    setIsAdminSession(true);
+    setAdminSetupRequired(false);
+    store.showNotice('success', 'Signed in to Admin Control Panel.');
+  };
+
+  const handleAdminLogout = () => {
     setIsAdminSession(false);
-    navigate('/');
+    fetch('/api/admin/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    }).catch(() => {});
+    store.showNotice('info', 'Logged out of Admin Control Panel.');
+    navigate('/admin');
   };
 
   const handleAdminModuleChange = (mod: AdminModule) => {
@@ -126,6 +161,7 @@ export default function App() {
       currentUser={store.currentUser}
       onNavigate={navigate}
       onPrimaryAction={() => openOrderModal(store.projects[0] ?? null)}
+      onOpenSupport={() => setSupportModalOpen(true)}
       onSignOut={store.signOut}
       notice={store.notice}
       onDismissNotice={store.dismissNotice}
@@ -221,47 +257,62 @@ export default function App() {
         </section>
       )}
 
-      {isAdminRoute && (
-        <AdminView
-          key={route}
-          initialModule={adminInitialModule}
-          onModuleChange={handleAdminModuleChange}
-          projects={store.projects}
-          accounts={store.accounts}
-          buyers={store.buyers}
-          deployments={store.deployments}
-          logs={store.logs}
-          settings={store.settings}
-          cronHistory={store.cronHistory}
-          fleetRollout={store.fleetRollout}
-          isFleetUpdating={store.isFleetUpdating}
-          onApprovePayment={store.approvePaymentAndAllocate}
-          onRejectPayment={store.rejectPayment}
-          onVerifyNsAndProvision={store.verifyNsAndProvision}
-          onPushUpdate={(id) => store.pushUpdateToDeployment(id, 'admin')}
-          onSetLifecycle={store.setDeploymentLifecycle}
-          onExtendRenewal={store.extendDeploymentRenewal}
-          onCancelAndRelease={store.cancelAndReleaseDeployment}
-          onAddCustomDomain={(id, d) => store.attachCustomDomain(id, d, 'admin')}
-          onRemoveCustomDomain={(id) => store.removeCustomDomain(id, 'admin')}
-          onUpgradeAllOutdated={store.upgradeAllOutdated}
-          onOpenLogs={(dep) => setLogsDeploymentId(dep.id)}
-          onAddCfAccount={store.addCfAccount}
-          onRotateCfToken={store.rotateCfAccountToken}
-          onCheckCfHealth={store.checkCfAccountHealth}
-          onUpdateCfStatus={store.updateCfAccountStatus}
-          onSaveProject={store.saveProject}
-          onToggleProjectActive={store.toggleProjectActive}
-          onDeleteProject={store.deleteProject}
-          onPublishRelease={store.publishRelease}
-          onAddBuyer={store.addBuyer}
-          onToggleBuyerActive={store.toggleBuyerActive}
-          onSaveSettings={store.saveSettings}
-          onRunCron={store.runCronMaintenance}
-          onResetState={store.resetDemoState}
-          onExitAdmin={handleExitAdmin}
-        />
-      )}
+      {isAdminRoute &&
+        (isAdminSession ? (
+          <AdminView
+            key={route}
+            initialModule={adminInitialModule}
+            onModuleChange={handleAdminModuleChange}
+            projects={store.projects}
+            accounts={store.accounts}
+            buyers={store.buyers}
+            deployments={store.deployments}
+            logs={store.logs}
+            settings={store.settings}
+            cronHistory={store.cronHistory}
+            fleetRollout={store.fleetRollout}
+            isFleetUpdating={store.isFleetUpdating}
+            onApprovePayment={store.approvePaymentAndAllocate}
+            onRejectPayment={store.rejectPayment}
+            onVerifyNsAndProvision={store.verifyNsAndProvision}
+            onPushUpdate={(id) => store.pushUpdateToDeployment(id, 'admin')}
+            onSetLifecycle={store.setDeploymentLifecycle}
+            onExtendRenewal={store.extendDeploymentRenewal}
+            onCancelAndRelease={store.cancelAndReleaseDeployment}
+            onDeleteOrder={store.deleteOrder}
+            onAddCustomDomain={(id, d) => store.attachCustomDomain(id, d, 'admin')}
+            onRemoveCustomDomain={(id) => store.removeCustomDomain(id, 'admin')}
+            onUpgradeAllOutdated={store.upgradeAllOutdated}
+            onOpenLogs={(dep) => setLogsDeploymentId(dep.id)}
+            onAddCfAccount={store.addCfAccount}
+            onRotateCfToken={store.rotateCfAccountToken}
+            onCheckCfHealth={store.checkCfAccountHealth}
+            onUpdateCfStatus={store.updateCfAccountStatus}
+            onDeleteCfAccount={store.deleteCfAccount}
+            onSaveProject={store.saveProject}
+            onToggleProjectActive={store.toggleProjectActive}
+            onDeleteProject={store.deleteProject}
+            onPublishRelease={store.publishRelease}
+            onAddBuyer={store.addBuyer}
+            onToggleBuyerActive={store.toggleBuyerActive}
+            onSaveSettings={store.saveSettings}
+            onRunCron={store.runCronMaintenance}
+            onResetState={store.resetDemoState}
+            onExitAdmin={handleAdminLogout}
+          />
+        ) : adminSessionChecked ? (
+          <AdminLoginView
+            settings={store.settings}
+            setupRequired={adminSetupRequired}
+            isLiveBackend={isLiveBackend}
+            onLoginSuccess={handleAdminLoginSuccess}
+            onReturnStore={() => navigate('/')}
+          />
+        ) : (
+          <div className="max-w-md mx-auto my-14 awd-surface rounded-2xl p-8 text-center text-xs text-slate-400">
+            Checking admin session…
+          </div>
+        ))}
 
       {orderModalOpen && (
         <OrderModal
@@ -275,6 +326,14 @@ export default function App() {
           onOrderCreated={() => navigate('/orders')}
         />
       )}
+
+      <SupportWidgetModal
+        open={supportModalOpen}
+        showFloatingButton={!isAdminRoute}
+        settings={store.settings}
+        onOpen={() => setSupportModalOpen(true)}
+        onClose={() => setSupportModalOpen(false)}
+      />
 
       <LogsDrawer
         deployment={logsDeployment}

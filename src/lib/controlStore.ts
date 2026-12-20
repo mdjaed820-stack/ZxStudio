@@ -8,6 +8,7 @@ import {
   makeR2Prefix,
   normalizeDomain,
   normalizePreviewSlug,
+  resolveSafeSupportChannels,
   safeHttpsUrl,
   selectBestFitAccount,
   validateTrxId,
@@ -128,6 +129,7 @@ export interface ActionResult {
 export type SaveSettingsInput = SystemSettings & {
   google_client_secret_raw?: string;
   clear_google_secret?: boolean;
+  admin_password_raw?: string;
 };
 
 export function useControlStore() {
@@ -1353,6 +1355,123 @@ export function useControlStore() {
     [showNotice]
   );
 
+  const deleteCfAccount = useCallback(
+    async (accountId: string, force = false): Promise<ActionResult> => {
+      const target = state.accounts.find((a) => a.id === accountId);
+      if (!target) {
+        showNotice('error', 'Cloudflare pool account not found.');
+        return { ok: false, message: 'Cloudflare pool account not found.' };
+      }
+
+      const activeMapped = state.deployments.filter(
+        (d) => d.cf_account_id === accountId && d.status !== 'cancelled_ns_expired'
+      );
+      if (activeMapped.length > 0 && !force) {
+        const msg = `${target.label} has ${activeMapped.length} active deployment${activeMapped.length === 1 ? '' : 's'} mapped. Confirm force removal to proceed.`;
+        showNotice('error', msg);
+        return { ok: false, message: msg };
+      }
+
+      // Sync with live Worker API when available
+      try {
+        const res = await fetch(
+          `/api/admin/cf-accounts/${encodeURIComponent(accountId)}${force ? '?force=true' : ''}`,
+          {
+            method: 'DELETE',
+            credentials: 'include',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          }
+        );
+        const ct = res.headers.get('content-type') ?? '';
+        if (ct.includes('application/json') && !res.ok && res.status !== 404) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          const errMsg = data.error ?? 'Failed to remove Cloudflare pool account.';
+          showNotice('error', errMsg);
+          return { ok: false, message: errMsg };
+        }
+      } catch {
+        // Offline / local Vite preview fallback
+      }
+
+      const now = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        accounts: prev.accounts.filter((a) => a.id !== accountId),
+        deployments: prev.deployments.map((d) =>
+          d.cf_account_id === accountId
+            ? { ...d, cf_account_id: null, cf_account_label: null, updated_at: now }
+            : d
+        ),
+      }));
+
+      const msg =
+        activeMapped.length > 0
+          ? `Removed ${target.label} from pool and detached ${activeMapped.length} mapped deployment${activeMapped.length === 1 ? '' : 's'}.`
+          : `Removed ${target.label} from Cloudflare account pool.`;
+      showNotice('success', msg);
+      return { ok: true, message: msg };
+    },
+    [state.accounts, state.deployments, showNotice]
+  );
+
+  const deleteOrder = useCallback(
+    async (deploymentId: string): Promise<ActionResult> => {
+      const target = state.deployments.find((d) => d.id === deploymentId);
+      if (!target) {
+        showNotice('error', 'Order not found.');
+        return { ok: false, message: 'Order not found.' };
+      }
+
+      // Sync with live Worker API when available
+      try {
+        const res = await fetch(`/api/admin/orders/${encodeURIComponent(deploymentId)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = res.headers.get('content-type') ?? '';
+        if (ct.includes('application/json') && !res.ok && res.status !== 404) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          const errMsg = data.error ?? 'Failed to delete order.';
+          showNotice('error', errMsg);
+          return { ok: false, message: errMsg };
+        }
+      } catch {
+        // Offline / local Vite preview fallback
+      }
+
+      const shouldRelease =
+        Boolean(target.cf_account_id) && target.status !== 'cancelled_ns_expired';
+      const releaseWeight = shouldRelease ? target.capacity_weight : 0;
+      const now = new Date().toISOString();
+
+      setState((prev) => ({
+        ...prev,
+        deployments: prev.deployments.filter((d) => d.id !== deploymentId),
+        logs: prev.logs.filter((l) => l.deployment_id !== deploymentId),
+        tickets: prev.tickets.filter((t) => t.deployment_id !== deploymentId),
+        accounts: prev.accounts.map((a) => {
+          if (!shouldRelease || a.id !== target.cf_account_id) return a;
+          const nextUsed = Math.max(0, a.used_capacity - releaseWeight);
+          return {
+            ...a,
+            used_capacity: nextUsed,
+            status: a.status === 'full' && nextUsed < a.max_capacity ? 'active' : a.status,
+            updated_at: now,
+          };
+        }),
+      }));
+
+      const msg =
+        releaseWeight > 0
+          ? `Deleted order ${target.domain} and released +${releaseWeight}w capacity back to pool.`
+          : `Deleted order ${target.domain} and cleared linked records.`;
+      showNotice('success', msg);
+      return { ok: true, message: msg };
+    },
+    [state.deployments, showNotice]
+  );
+
   const saveProject = useCallback(
     (input: {
       id?: string;
@@ -2068,6 +2187,59 @@ export function useControlStore() {
         secretConfigured = true;
       }
 
+      const rawSupportTg = (next.support_telegram ?? '').trim();
+      if (rawSupportTg && !resolveSafeSupportChannels({ support_telegram: rawSupportTg }).telegramHref) {
+        return { ok: false, message: 'Telegram support link must be a valid https://t.me/... URL or @username.' };
+      }
+
+      const rawSupportWa = (next.support_whatsapp ?? '').trim();
+      if (rawSupportWa && !resolveSafeSupportChannels({ support_whatsapp: rawSupportWa }).whatsappHref) {
+        return { ok: false, message: 'WhatsApp support link must be a valid https://wa.me/... URL or phone number.' };
+      }
+
+      const rawSupportEmail = (next.support_email ?? '').trim().toLowerCase();
+      if (rawSupportEmail && !resolveSafeSupportChannels({ support_email: rawSupportEmail }).emailHref) {
+        return { ok: false, message: 'Support email must be a valid email address.' };
+      }
+
+      if (next.admin_password_raw && next.admin_password_raw.trim().length > 0 && next.admin_password_raw.trim().length < 8) {
+        return { ok: false, message: 'New admin password must be at least 8 characters.' };
+      }
+
+      // Sync settings with live Worker API when available
+      try {
+        const res = await fetch('/api/admin/settings', {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            site_name: siteName.slice(0, 80),
+            site_tagline: (next.site_tagline ?? '').trim().slice(0, 140),
+            site_url: cleanSiteUrl,
+            logo_url: next.logo_url ?? null,
+            favicon_url: next.favicon_url ?? null,
+            google_login_enabled: Boolean(next.google_login_enabled),
+            google_client_id: (next.google_client_id ?? '').trim(),
+            google_client_secret: next.google_client_secret_raw?.trim() || undefined,
+            clear_google_secret: Boolean(next.clear_google_secret),
+            support_telegram: rawSupportTg.slice(0, 160),
+            support_whatsapp: rawSupportWa.slice(0, 160),
+            support_email: rawSupportEmail.slice(0, 160),
+            admin_password: next.admin_password_raw?.trim() || undefined,
+          }),
+        });
+        const ct = res.headers.get('content-type') ?? '';
+        if (ct.includes('application/json') && !res.ok && res.status !== 401) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          return { ok: false, message: data.error ?? 'Failed to save settings.' };
+        }
+      } catch {
+        // Offline / local Vite preview fallback
+      }
+
       setState((prev) => ({
         ...prev,
         settings: {
@@ -2081,6 +2253,9 @@ export function useControlStore() {
           google_client_secret_enc: secretEnc,
           google_client_secret_hint: secretHint,
           google_client_secret_configured: secretConfigured,
+          support_telegram: rawSupportTg.slice(0, 160),
+          support_whatsapp: rawSupportWa.slice(0, 160),
+          support_email: rawSupportEmail.slice(0, 160),
           bkash_number: next.bkash_number.trim() || prev.settings.bkash_number,
           nagad_number: next.nagad_number.trim() || prev.settings.nagad_number,
           rocket_number: next.rocket_number.trim() || prev.settings.rocket_number,
@@ -2094,7 +2269,7 @@ export function useControlStore() {
           auto_suspend_expired: Boolean(next.auto_suspend_expired),
         },
       }));
-      showNotice('success', 'Site branding, auth & panel settings saved.');
+      showNotice('success', 'Site branding, support links, auth & panel settings saved.');
       return { ok: true, message: 'Settings saved.' };
     },
     [
@@ -2236,11 +2411,13 @@ export function useControlStore() {
     setDeploymentLifecycle,
     extendDeploymentRenewal,
     cancelAndReleaseDeployment,
+    deleteOrder,
     upgradeAllOutdated,
     addCfAccount,
     rotateCfAccountToken,
     checkCfAccountHealth,
     updateCfAccountStatus,
+    deleteCfAccount,
     saveProject,
     toggleProjectActive,
     deleteProject,
