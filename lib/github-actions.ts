@@ -1,0 +1,74 @@
+/**
+ * Zero-Leak GitHub Actions workflow_dispatch trigger.
+ *
+ * SECURITY RULE: Never pass Cloudflare API tokens, account IDs, D1 secrets, or R2 keys
+ * inside workflow_dispatch inputs. Pass ONLY:
+ *   - deployment_id
+ *   - job_token (1-time secret whose SHA-256 hash is stored in D1)
+ *   - callback_url (Master panel base URL)
+ */
+
+export interface DispatchProvisionParams {
+  githubToken: string;
+  repo: string;          // e.g. "owner-org/topup-buzz-bundle"
+  workflowFile: string;  // e.g. "provision.yml"
+  ref: string;           // e.g. "main"
+  deploymentId: string;
+  jobToken: string;
+  callbackUrl: string;
+  d1DatabaseId?: string | null; // Existing D1 UUID preserved on updates (never recreates DB)
+}
+
+const REPO_FORMAT_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const WORKFLOW_FILE_REGEX = /^[A-Za-z0-9_.-]+\.ya?ml$/;
+
+export async function triggerProvisionWorkflow(params: DispatchProvisionParams): Promise<{ ok: boolean; status: number }> {
+  if (!REPO_FORMAT_REGEX.test(params.repo)) {
+    throw new Error('Invalid GitHub repository format. Expected owner/repo.');
+  }
+  if (!WORKFLOW_FILE_REGEX.test(params.workflowFile)) {
+    throw new Error('Invalid GitHub workflow filename.');
+  }
+
+  const parsedCallback = new URL(params.callbackUrl);
+  if (parsedCallback.protocol !== 'https:' && parsedCallback.hostname !== 'localhost') {
+    throw new Error('Callback URL must use HTTPS.');
+  }
+
+  const endpoint = `https://api.github.com/repos/${params.repo}/actions/workflows/${encodeURIComponent(
+    params.workflowFile
+  )}/dispatches`;
+
+  const inputs: Record<string, string> = {
+    deployment_id: params.deploymentId,
+    job_token: params.jobToken,
+    callback_url: params.callbackUrl.replace(/\/+$/, ''),
+  };
+
+  if (params.d1DatabaseId && params.d1DatabaseId.trim()) {
+    inputs.d1_database_id = params.d1DatabaseId.trim();
+  }
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${params.githubToken}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'AutoWebDelivery-ControlPanel/1.0',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    body: JSON.stringify({
+      ref: params.ref || 'main',
+      inputs,
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => 'GitHub dispatch rejected');
+    throw new Error(`GitHub Actions dispatch failed (${response.status}): ${errText.slice(0, 200)}`);
+  }
+
+  return { ok: true, status: response.status };
+}

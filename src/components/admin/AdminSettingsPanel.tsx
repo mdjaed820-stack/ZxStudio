@@ -1,0 +1,860 @@
+import {
+  Check,
+  Chrome,
+  Copy,
+  Globe,
+  Image as ImageIcon,
+  KeyRound,
+  Palette,
+  RefreshCw,
+  Save,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  isSafeBrandAssetUrl,
+  resolveRuntimeOrigin,
+  type CronRunRecord,
+  type DeploymentLog,
+  type DeploymentRecord,
+  type LogStage,
+  type SystemSettings,
+} from '../../../lib/types';
+import type { ActionResult, SaveSettingsInput } from '../../lib/controlStore';
+import { formatRelativeDate } from '../StatusText';
+
+interface AdminSettingsPanelProps {
+  settings: SystemSettings;
+  cronHistory: CronRunRecord[];
+  cronEligibleCount: number;
+  logs: DeploymentLog[];
+  deployments: DeploymentRecord[];
+  onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
+  onRunCron: () => void;
+}
+
+const ALLOWED_LOGO_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/svg+xml',
+]);
+
+const ALLOWED_FAVICON_TYPES = new Set([
+  'image/png',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+  'image/svg+xml',
+  'image/webp',
+]);
+
+const MAX_BRAND_BYTES = 512 * 1024; // 512 KB
+
+export function AdminSettingsPanel({
+  settings,
+  cronHistory,
+  cronEligibleCount,
+  logs,
+  deployments,
+  onSaveSettings,
+  onRunCron,
+}: AdminSettingsPanelProps) {
+  const [form, setForm] = useState<SystemSettings>(settings);
+  const [googleSecretInput, setGoogleSecretInput] = useState('');
+  const [clearGoogleSecret, setClearGoogleSecret] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [stageFilter, setStageFilter] = useState<'all' | LogStage>('all');
+  const [logSearch, setLogSearch] = useState('');
+
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const faviconInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setForm(settings);
+    setGoogleSecretInput('');
+    setClearGoogleSecret(false);
+  }, [settings]);
+
+  const detectedBrowserOrigin = resolveRuntimeOrigin();
+  const activeOrigin = resolveRuntimeOrigin(form.site_url || form.master_panel_url);
+  const googleRedirectUri = `${activeOrigin}/api/auth/google/callback`;
+  const webhookUrl = `${activeOrigin}/api/webhooks/takapulse`;
+
+  const deploymentMap = new Map(deployments.map((d) => [d.id, d.domain]));
+
+  const filteredLogs = logs.filter((entry) => {
+    if (stageFilter !== 'all' && entry.stage !== stageFilter) return false;
+    if (!logSearch.trim()) return true;
+    const q = logSearch.trim().toLowerCase();
+    const dom = deploymentMap.get(entry.deployment_id)?.toLowerCase() ?? '';
+    return (
+      entry.message.toLowerCase().includes(q) ||
+      entry.deployment_id.toLowerCase().includes(q) ||
+      dom.includes(q)
+    );
+  });
+
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleBrandImageUpload = (
+    target: 'logo' | 'favicon',
+    e: ChangeEvent<HTMLInputElement>
+  ) => {
+    setFormError(null);
+    setUploadNotice(null);
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const allowed = target === 'logo' ? ALLOWED_LOGO_TYPES : ALLOWED_FAVICON_TYPES;
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    const inferredIco = target === 'favicon' && ext === 'ico';
+    if (!allowed.has(file.type) && !inferredIco) {
+      setFormError(
+        target === 'logo'
+          ? 'Site Logo must be a PNG, JPG, SVG, or WebP image.'
+          : 'Favicon must be a PNG, ICO, SVG, or WebP image.'
+      );
+      return;
+    }
+
+    if (file.size > MAX_BRAND_BYTES) {
+      setFormError('Uploaded image must be smaller than 512 KB.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl || !isSafeBrandAssetUrl(dataUrl)) {
+        setFormError('Could not validate uploaded image format.');
+        return;
+      }
+
+      if (file.type === 'image/svg+xml' || dataUrl.startsWith('data:image/svg+xml')) {
+        try {
+          const base64 = dataUrl.split(',')[1] ?? '';
+          const svgText = atob(base64).toLowerCase();
+          if (
+            svgText.includes('<script') ||
+            svgText.includes('javascript:') ||
+            svgText.includes('<foreignobject') ||
+            svgText.includes('<iframe') ||
+            /\son[a-z]+\s*=/.test(svgText)
+          ) {
+            setFormError('SVG file contains disallowed script or event handler attributes.');
+            return;
+          }
+        } catch {
+          setFormError('Invalid SVG file encoding.');
+          return;
+        }
+      }
+
+      setForm((prev) => ({
+        ...prev,
+        [target === 'logo' ? 'logo_url' : 'favicon_url']: dataUrl,
+      }));
+      setUploadNotice(
+        `${target === 'logo' ? 'Site Logo' : 'Favicon'} loaded (${Math.max(1, Math.round(file.size / 1024))} KB). Click Save Settings to publish.`
+      );
+    };
+    reader.onerror = () => {
+      setFormError('Failed to read the selected image file.');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    setUploadNotice(null);
+    setSaving(true);
+    try {
+      const res = await onSaveSettings({
+        ...form,
+        google_client_secret_raw: googleSecretInput.trim() || undefined,
+        clear_google_secret: clearGoogleSecret,
+      });
+      if (!res.ok) {
+        setFormError(res.message);
+        return;
+      }
+      setGoogleSecretInput('');
+      setClearGoogleSecret(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const safeLogoPreview = isSafeBrandAssetUrl(form.logo_url) ? form.logo_url : null;
+  const safeFaviconPreview = isSafeBrandAssetUrl(form.favicon_url) ? form.favicon_url : null;
+  const hasConfiguredSecret =
+    !clearGoogleSecret &&
+    Boolean(settings.google_client_secret_configured || settings.google_client_secret_enc);
+
+  return (
+    <div className="space-y-6">
+      <form onSubmit={handleSave} className="space-y-6">
+        {/* SECTION 1: SITE BRANDING (LOGO, FAVICON, NAME & DYNAMIC DOMAIN) */}
+        <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <Palette className="h-4 w-4 text-indigo-400 shrink-0" aria-hidden="true" />
+                Site Branding &amp; Auto-Detected Domain
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Customize your white-label brand identity. Logo renders in Header, Sidebar, Checkout Card &amp; Footer; Favicon updates the browser tab icon automatically.
+              </p>
+            </div>
+            <button
+              type="submit"
+              disabled={saving}
+              className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto disabled:opacity-60"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              {saving ? 'Saving…' : 'Save Settings'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="set-site-name" className="block text-xs font-medium text-slate-300 mb-1">
+                Site Name
+              </label>
+              <input
+                id="set-site-name"
+                required
+                maxLength={80}
+                value={form.site_name}
+                onChange={(e) => setForm({ ...form, site_name: e.target.value })}
+                placeholder="Auto Web Delivery"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="set-site-tagline" className="block text-xs font-medium text-slate-300 mb-1">
+                Site Tagline
+              </label>
+              <input
+                id="set-site-tagline"
+                maxLength={140}
+                value={form.site_tagline}
+                onChange={(e) => setForm({ ...form, site_tagline: e.target.value })}
+                placeholder="Managed Web Apps & Instant Custom Domains"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+          </div>
+
+          {/* Logo & Favicon Upload Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+            {/* Site Logo Upload */}
+            <div className="rounded-xl bg-[#070910] border border-white/[0.08] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-white">Site Logo</div>
+                  <div className="text-[11px] text-slate-400">
+                    PNG, JPG, SVG, or WebP · Max 512 KB
+                  </div>
+                </div>
+                <input
+                  ref={logoInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                  onChange={(e) => handleBrandImageUpload('logo', e)}
+                  className="hidden"
+                />
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => logoInputRef.current?.click()}
+                    className="h-8 px-3 rounded-lg border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    Upload
+                  </button>
+                  {safeLogoPreview && (
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, logo_url: null })}
+                      aria-label="Remove site logo"
+                      className="h-8 px-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs text-rose-300 inline-flex items-center"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="h-16 rounded-lg bg-[#040508] border border-dashed border-white/[0.1] flex items-center justify-center px-4">
+                {safeLogoPreview ? (
+                  <img
+                    src={safeLogoPreview}
+                    alt="Uploaded site logo preview"
+                    className="max-h-11 max-w-full object-contain"
+                  />
+                ) : (
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <ImageIcon className="h-4 w-4" aria-hidden="true" />
+                    <span>No custom logo uploaded (using text brand)</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Favicon Upload */}
+            <div className="rounded-xl bg-[#070910] border border-white/[0.08] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-white">Browser Favicon</div>
+                  <div className="text-[11px] text-slate-400">
+                    PNG, ICO, SVG, or WebP · Square 32×32 or 64×64
+                  </div>
+                </div>
+                <input
+                  ref={faviconInputRef}
+                  type="file"
+                  accept="image/png,image/x-icon,image/vnd.microsoft.icon,image/svg+xml,image/webp,.ico"
+                  onChange={(e) => handleBrandImageUpload('favicon', e)}
+                  className="hidden"
+                />
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => faviconInputRef.current?.click()}
+                    className="h-8 px-3 rounded-lg border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    Upload
+                  </button>
+                  {safeFaviconPreview && (
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, favicon_url: null })}
+                      aria-label="Remove favicon"
+                      className="h-8 px-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs text-rose-300 inline-flex items-center"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="h-16 rounded-lg bg-[#040508] border border-dashed border-white/[0.1] flex items-center justify-center px-4 gap-3">
+                {safeFaviconPreview ? (
+                  <>
+                    <div className="h-10 w-10 rounded-lg bg-white/[0.06] border border-white/[0.1] flex items-center justify-center p-1.5">
+                      <img
+                        src={safeFaviconPreview}
+                        alt="Uploaded favicon preview"
+                        className="h-full w-full object-contain"
+                      />
+                    </div>
+                    <span className="text-xs text-emerald-300">
+                      Injected into <code className="font-mono">&lt;link rel=&quot;icon&quot;&gt;</code>
+                    </span>
+                  </>
+                ) : (
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <Globe className="h-4 w-4" aria-hidden="true" />
+                    <span>Default browser icon active</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Auto-Detected Origin & Optional site_url Override */}
+          <div className="pt-4 border-t border-white/[0.07] space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <label htmlFor="set-site-url" className="text-xs font-medium text-slate-300">
+                Optional <code className="font-mono text-indigo-300">site_url</code> Override (leave blank for automatic domain detection)
+              </label>
+              <span className="text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded self-start sm:self-auto">
+                Live Origin: {activeOrigin || 'Auto-detected at runtime'}
+              </span>
+            </div>
+            <input
+              id="set-site-url"
+              type="url"
+              value={form.site_url}
+              onChange={(e) => setForm({ ...form, site_url: e.target.value })}
+              placeholder={detectedBrowserOrigin ? `Auto-detected: ${detectedBrowserOrigin}` : 'https://yourdomain.com'}
+              className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <p className="text-[11px] text-slate-400">
+              All API Docs, cURL examples, TakaPulse webhooks, and Google OAuth redirect URIs automatically use your active runtime domain without hardcoding.
+            </p>
+          </div>
+
+          {uploadNotice && (
+            <p role="status" className="text-xs text-emerald-300 bg-emerald-950/50 border border-emerald-500/30 rounded-lg px-3 py-2">
+              {uploadNotice}
+            </p>
+          )}
+        </section>
+
+        {/* SECTION 2: GOOGLE LOGIN (OAUTH 2.0) */}
+        <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <Chrome className="h-4 w-4 text-indigo-400 shrink-0" aria-hidden="true" />
+                Google Login (OAuth 2.0)
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Allow buyers to sign in or register in 1 click using Google. Client secret is encrypted at rest (AES-256-GCM) and never sent back to browsers.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-200 cursor-pointer self-start sm:self-auto">
+              <input
+                type="checkbox"
+                checked={form.google_login_enabled}
+                onChange={(e) => setForm({ ...form, google_login_enabled: e.target.checked })}
+                className="h-4 w-4 rounded border-white/20 bg-[#06080f] text-indigo-600 focus:ring-indigo-500"
+              />
+              Enable Google Login
+            </label>
+          </div>
+
+          {/* 1-Click Copyable Authorized Redirect URI */}
+          <div className="rounded-xl bg-[#070910] border border-indigo-400/20 p-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-indigo-200">
+                Authorized Redirect URI (paste into Google Cloud Console)
+              </span>
+              <button
+                type="button"
+                onClick={() => copyText('google-redirect', googleRedirectUri)}
+                className="h-7 px-2.5 rounded-md border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.1] text-[11px] font-medium text-slate-200 inline-flex items-center gap-1.5"
+              >
+                {copiedKey === 'google-redirect' ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    Copy URI
+                  </>
+                )}
+              </button>
+            </div>
+            <code className="block rounded-lg bg-[#040508] border border-white/[0.08] px-3 py-2 font-mono text-xs text-indigo-300 overflow-x-auto select-all">
+              {googleRedirectUri}
+            </code>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="set-google-client-id" className="block text-xs font-medium text-slate-300 mb-1">
+                Google Client ID
+              </label>
+              <input
+                id="set-google-client-id"
+                value={form.google_client_id}
+                onChange={(e) => setForm({ ...form, google_client_id: e.target.value })}
+                placeholder="1234567890-abc.apps.googleusercontent.com"
+                autoComplete="off"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label htmlFor="set-google-client-secret" className="text-xs font-medium text-slate-300 inline-flex items-center gap-1.5">
+                  <KeyRound className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                  Google Client Secret
+                </label>
+                {hasConfiguredSecret && (
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-300">
+                      <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                      Encrypted {settings.google_client_secret_hint ?? '••••'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearGoogleSecret(true);
+                        setGoogleSecretInput('');
+                      }}
+                      className="text-[11px] text-rose-300 hover:text-rose-200 underline"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+              </div>
+              <input
+                id="set-google-client-secret"
+                type="password"
+                value={googleSecretInput}
+                onChange={(e) => {
+                  setGoogleSecretInput(e.target.value);
+                  if (clearGoogleSecret) setClearGoogleSecret(false);
+                }}
+                placeholder={
+                  hasConfiguredSecret
+                    ? 'Leave blank to keep encrypted secret, or paste new secret'
+                    : 'GOCSPX-...'
+                }
+                autoComplete="new-password"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              {clearGoogleSecret && (
+                <p className="text-[11px] text-amber-300 mt-1">
+                  Stored secret will be removed when you click Save Settings.
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* SECTION 3: PAYMENT GATEWAYS, MASTER R2 & AUTOMATION RULES */}
+        <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+            <div>
+              <h2 className="text-base font-bold text-white">
+                Payment Gateways, Master R2 &amp; Automation Rules
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Receiver numbers sync directly to the Buyer Order modal and Payment Dashboard.
+              </p>
+            </div>
+            <button
+              type="submit"
+              disabled={saving}
+              className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto disabled:opacity-60"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              {saving ? 'Saving…' : 'Save Settings'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label htmlFor="set-bkash" className="block text-xs font-medium text-slate-300 mb-1">
+                bKash Personal / Merchant Number (Fallback)
+              </label>
+              <input
+                id="set-bkash"
+                value={form.bkash_number}
+                onChange={(e) => setForm({ ...form, bkash_number: e.target.value })}
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="set-nagad" className="block text-xs font-medium text-slate-300 mb-1">
+                Nagad Receiver Number (Fallback)
+              </label>
+              <input
+                id="set-nagad"
+                value={form.nagad_number}
+                onChange={(e) => setForm({ ...form, nagad_number: e.target.value })}
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="set-rocket" className="block text-xs font-medium text-slate-300 mb-1">
+                Rocket Receiver Number (Fallback)
+              </label>
+              <input
+                id="set-rocket"
+                value={form.rocket_number}
+                onChange={(e) => setForm({ ...form, rocket_number: e.target.value })}
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+          </div>
+
+          {/* Central TakaPulse Payment Gateway + Auto-Detected Webhook URL */}
+          <div className="space-y-4 pt-4 border-t border-white/[0.07]">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+              <div className="md:col-span-2">
+                <label htmlFor="set-takapulse-url" className="block text-xs font-medium text-slate-300 mb-1">
+                  Central TakaPulse Gateway Origin (HTTPS)
+                </label>
+                <input
+                  id="set-takapulse-url"
+                  type="url"
+                  value={form.takapulse_gateway_url}
+                  onChange={(e) => setForm({ ...form, takapulse_gateway_url: e.target.value })}
+                  placeholder="https://pay.takapulse.app"
+                  className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Server secrets <code className="font-mono text-indigo-300">PAYMENT_GATEWAY_API_KEY</code> and{' '}
+                  <code className="font-mono text-indigo-300">PAYMENT_GATEWAY_WEBHOOK_SECRET</code> are stored strictly in Worker Secrets (never exposed to browser).
+                </p>
+              </div>
+              <label className="flex items-center gap-2.5 h-10 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.takapulse_enabled}
+                  onChange={(e) => setForm({ ...form, takapulse_enabled: e.target.checked })}
+                  className="h-4 w-4 rounded border-white/20 bg-[#06080f] text-indigo-600 focus:ring-indigo-500"
+                />
+                Enable TakaPulse instant checkout &amp; webhook
+              </label>
+            </div>
+
+            <div className="rounded-xl bg-[#070910] border border-white/[0.08] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-slate-400">
+                  Auto-Detected TakaPulse Webhook Callback URL
+                </div>
+                <code className="block mt-0.5 font-mono text-xs text-emerald-300 truncate">
+                  {webhookUrl}
+                </code>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyText('takapulse-webhook', webhookUrl)}
+                className="h-8 px-2.5 rounded-md border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.1] text-[11px] font-medium text-slate-200 inline-flex items-center gap-1.5 shrink-0 self-start sm:self-center"
+              >
+                {copiedKey === 'takapulse-webhook' ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    Copy Webhook
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4 border-t border-white/[0.07]">
+            <div>
+              <label htmlFor="set-r2" className="block text-xs font-medium text-slate-300 mb-1">
+                Centralized Master R2 Bucket
+              </label>
+              <input
+                id="set-r2"
+                required
+                value={form.master_r2_bucket}
+                onChange={(e) => setForm({ ...form, master_r2_bucket: e.target.value })}
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="set-gh-org" className="block text-xs font-medium text-slate-300 mb-1">
+                GitHub Template Org / Owner
+              </label>
+              <input
+                id="set-gh-org"
+                required
+                value={form.github_org}
+                onChange={(e) => setForm({ ...form, github_org: e.target.value })}
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end pt-4 border-t border-white/[0.07]">
+            <div>
+              <label htmlFor="set-ns-hours" className="block text-xs font-medium text-slate-300 mb-1">
+                NS Auto-Cleanup Deadline (Hours)
+              </label>
+              <input
+                id="set-ns-hours"
+                type="number"
+                min={24}
+                max={168}
+                value={form.ns_deadline_hours}
+                onChange={(e) => setForm({ ...form, ns_deadline_hours: Number(e.target.value) })}
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="set-billing-days" className="block text-xs font-medium text-slate-300 mb-1">
+                Default Subscription Cycle (Days)
+              </label>
+              <input
+                id="set-billing-days"
+                type="number"
+                min={7}
+                max={365}
+                value={form.default_billing_days}
+                onChange={(e) => setForm({ ...form, default_billing_days: Number(e.target.value) })}
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <label className="flex items-center gap-2.5 h-10 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.auto_suspend_expired}
+                onChange={(e) => setForm({ ...form, auto_suspend_expired: e.target.checked })}
+                className="h-4 w-4 rounded border-white/20 bg-[#06080f] text-indigo-600 focus:ring-indigo-500"
+              />
+              Auto-suspend sites past renewal expiry via Cron
+            </label>
+          </div>
+
+          {formError && (
+            <p role="alert" className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/30 rounded-lg px-3 py-2">
+              {formError}
+            </p>
+          )}
+        </section>
+      </form>
+
+      {/* Cron Schedule & Run History */}
+      <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-white">Scheduled Cron Maintenance</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Runs every 6 hours (<code className="font-mono text-indigo-300">0 */6 * * *</code>) to delete abandoned pending zones and auto-suspend overdue sites.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onRunCron}
+            className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Trigger Cron Now{cronEligibleCount > 0 ? ` (${cronEligibleCount})` : ''}
+          </button>
+        </div>
+
+        <div className="overflow-x-auto border-t border-white/[0.07] pt-3">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="text-slate-400 border-b border-white/[0.07]">
+                <th className="py-2 pr-4">Run ID</th>
+                <th className="py-2 px-4">Executed</th>
+                <th className="py-2 px-4 text-right">Stale Zones Deleted</th>
+                <th className="py-2 px-4 text-right">Capacity Freed</th>
+                <th className="py-2 pl-4 text-right">Expired Suspended</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/[0.05] tabular-nums">
+              {cronHistory.map((run) => (
+                <tr key={run.id} className="text-slate-300">
+                  <td className="py-2.5 pr-4 font-mono text-slate-200">{run.id}</td>
+                  <td className="py-2.5 px-4 text-slate-400">{formatRelativeDate(run.ran_at)}</td>
+                  <td className="py-2.5 px-4 text-right font-mono">{run.cleaned_zones}</td>
+                  <td className="py-2.5 px-4 text-right font-mono text-emerald-400">
+                    +{run.released_capacity}w
+                  </td>
+                  <td className="py-2.5 pl-4 text-right font-mono text-amber-300">
+                    {run.suspended_sites}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Global Audit & Provisioning Logs */}
+      <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-white">Global Audit &amp; Provisioning Logs</h2>
+            <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+              Showing {filteredLogs.length} of {logs.length} immutable pipeline events
+            </p>
+          </div>
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div className="relative">
+              <Search
+                className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                placeholder="Filter by domain or message"
+                aria-label="Filter global audit logs"
+                className="h-9 pl-8 pr-3 w-full sm:w-56 rounded-lg bg-[#06080f] border border-white/[0.1] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div className="inline-flex flex-nowrap items-center gap-1 p-1 bg-white/[0.04] border border-white/[0.08] rounded-lg max-w-full overflow-x-auto">
+              {(['all', 'payment', 'allocation', 'dns', 'dispatch', 'deploy', 'cron'] as Array<'all' | LogStage>).map(
+                (st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStageFilter(st)}
+                    className={`px-2.5 py-1 text-[11px] font-medium capitalize rounded-md transition-colors whitespace-nowrap ${
+                      stageFilter === st
+                        ? 'awd-btn-primary text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+
+        <ol className="divide-y divide-white/[0.06] max-h-96 overflow-y-auto pr-1">
+          {filteredLogs.length === 0 ? (
+            <li className="py-6 text-center text-xs text-slate-400">
+              No audit events match your filter.
+            </li>
+          ) : (
+            filteredLogs.map((entry) => {
+              const domain = deploymentMap.get(entry.deployment_id) ?? entry.deployment_id;
+              return (
+                <li key={entry.id} className="py-3 first:pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`font-medium capitalize ${
+                          entry.level === 'success'
+                            ? 'text-emerald-400'
+                            : entry.level === 'warn'
+                              ? 'text-amber-400'
+                              : entry.level === 'error'
+                                ? 'text-rose-400'
+                                : 'text-indigo-300'
+                        }`}
+                      >
+                        {entry.stage} · {entry.level}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-600">·</span>
+                      <span className="font-mono text-slate-300 truncate">{domain}</span>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                      {formatRelativeDate(entry.created_at)}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-300 leading-relaxed">{entry.message}</p>
+                </li>
+              );
+            })
+          )}
+        </ol>
+      </section>
+    </div>
+  );
+}

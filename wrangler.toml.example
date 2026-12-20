@@ -1,0 +1,40 @@
+# Cloudflare Worker Configuration — Auto Web Delivery Master Control Panel
+# Copy to `wrangler.toml` and fill in your D1 database_id and R2 bucket_name.
+# Never commit real secrets here; upload them with `wrangler secret put <NAME>`.
+
+name = "auto-web-delivery-master"
+main = "worker/index.ts"
+compatibility_date = "2026-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Master D1 database (apply schema with `wrangler d1 migrations apply master_saas_db`)
+[[d1_databases]]
+binding = "MASTER_DB"
+database_name = "master_saas_db"
+database_id = "YOUR_MASTER_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Centralized Master R2 bucket (all client assets live under prefix `sites/{deployment_id}/`)
+[[r2_buckets]]
+binding = "MASTER_R2"
+bucket_name = "auto-web-delivery-master-assets"
+
+# Non-secret environment variables
+[vars]
+MASTER_PANEL_URL = "https://panel.yourdomain.com"
+ALLOWED_ORIGINS = "https://panel.yourdomain.com"
+PAYMENT_GATEWAY_URL = "https://pay.takapulse.app"
+NS_DEADLINE_HOURS = "72"
+
+# Cron Trigger: Runs every 6 hours to delete abandoned `awaiting_ns` zones
+# (releasing `used_capacity`) and auto-suspend expired `expires_at` sites.
+[triggers]
+crons = ["0 */6 * * *"]
+
+# Required Worker Secrets (run `wrangler secret put` for each):
+# - MASTER_ENCRYPTION_KEY          (32-byte base64 key for Web Crypto AES-GCM pool token encryption)
+# - GITHUB_DISPATCH_TOKEN          (fine-grained token scoped only to actions:write on template repos)
+# - ADMIN_API_SECRET               (server-side admin API authorization secret)
+# - SESSION_SECRET                 (random 32-byte signing key for buyer/admin JWT sessions)
+# - PAYMENT_GATEWAY_API_KEY        (central TakaPulse X-API-Key for POST /api/v1/payment/create)
+# - PAYMENT_GATEWAY_WEBHOOK_SECRET (HMAC-SHA256 secret for verifying TakaPulse webhooks)

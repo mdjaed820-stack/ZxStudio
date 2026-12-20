@@ -1,0 +1,670 @@
+/**
+ * Shared types, explicit Hono v5 environment bindings, domain validator,
+ * and pure Best-Fit Packing algorithm for Auto Web Delivery.
+ */
+
+export type TierName = 'dedicated' | 'shared_medium' | 'shared_light';
+export type CapacityWeight = 20 | 50 | 100;
+export type CfAccountStatus = 'active' | 'disabled' | 'flagged' | 'full';
+export type PaymentMethod = 'bkash' | 'nagad' | 'rocket' | 'usdt_bep20';
+export type PaymentProvider = 'takapulse' | 'manual';
+export type DomainMode = 'custom_domain' | 'free_subdomain';
+export type DeploymentStatus =
+  | 'awaiting_payment'
+  | 'payment_submitted'
+  | 'awaiting_ns'
+  | 'provisioning'
+  | 'updating'
+  | 'live'
+  | 'suspended'
+  | 'suspended_expired'
+  | 'failed'
+  | 'cancelled_ns_expired';
+
+export type LogLevel = 'info' | 'warn' | 'error' | 'success';
+export type LogStage =
+  | 'order'
+  | 'payment'
+  | 'allocation'
+  | 'dns'
+  | 'dispatch'
+  | 'deploy'
+  | 'cron'
+  | 'lifecycle';
+
+export interface ReleaseEntry {
+  version: string;
+  released_at: string;
+  title: string;
+  highlights: string[];
+  d1_migration_required: boolean;
+  breaking: boolean;
+}
+
+export interface CatalogProject {
+  id: string;
+  slug: string;
+  name: string;
+  tagline: string;
+  description: string;
+  tier_name: TierName;
+  capacity_weight: CapacityWeight;
+  price_bdt: number;
+  renewal_bdt: number;
+  billing_days: number;
+  demo_url: string | null;
+  github_repo: string;
+  github_workflow: string;
+  github_ref: string;
+  bundle_version: string;
+  domain_mode: DomainMode;
+  features: string[];
+  releases: ReleaseEntry[];
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CfAccountRecord {
+  id: string;
+  label: string;
+  cf_email: string;
+  cf_account_id: string;
+  account_subdomain?: string | null;
+  api_token_enc: string;
+  token_hint: string;
+  max_capacity: number;
+  used_capacity: number;
+  status: CfAccountStatus;
+  notes?: string | null;
+  last_checked_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type PublicCfAccount = Omit<CfAccountRecord, 'api_token_enc'>;
+
+export interface Buyer {
+  id: string;
+  email: string;
+  full_name: string;
+  phone?: string | null;
+  avatar_url?: string | null;
+  auth_provider?: 'password' | 'google';
+  role: 'buyer' | 'admin';
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface DeploymentRecord {
+  id: string;
+  buyer_id: string;
+  buyer_email?: string;
+  buyer_name?: string;
+  project_id: string;
+  project_name?: string;
+  cf_account_id: string | null;
+  cf_account_label?: string | null;
+  domain: string;
+  domain_normalized: string;
+  domain_mode?: DomainMode;
+  buyer_domain?: string | null;
+  workers_dev?: boolean;
+  workers_dev_url?: string | null;
+  is_preview_subdomain?: boolean;
+  preview_subdomain?: string | null;
+  capacity_weight: CapacityWeight;
+  r2_prefix: string;
+  amount_bdt: number;
+  payment_provider?: PaymentProvider | null;
+  gateway_invoice_id?: string | null;
+  gateway_checkout_url?: string | null;
+  payment_method: PaymentMethod | null;
+  payment_sender: string | null;
+  payment_trx_id: string | null;
+  payment_verified_at: string | null;
+  payment_verified_by: string | null;
+  status: DeploymentStatus;
+  cf_zone_id: string | null;
+  cf_nameservers: string[];
+  ns_verified_at: string | null;
+  ns_deadline_at: string | null;
+  client_d1_id: string | null;
+  client_d1_name: string | null;
+  client_worker_name: string | null;
+  deployed_version: string | null;
+  live_url: string | null;
+  admin_setup_url: string | null;
+  admin_setup_used_at: string | null;
+  job_token_hash: string | null;
+  job_token_expires: string | null;
+  job_token_used_at: string | null;
+  update_token_hash?: string | null;
+  update_available?: boolean;
+  github_run_url: string | null;
+  last_error: string | null;
+  expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VersionCheckResponse {
+  slug: string;
+  latest_version: string;
+  current_version: string | null;
+  update_available: boolean;
+  release_notes: ReleaseEntry | null;
+  released_at: string | null;
+}
+
+export interface DeploymentLog {
+  id: string;
+  deployment_id: string;
+  level: LogLevel;
+  stage: LogStage;
+  message: string;
+  meta?: Record<string, string | number | boolean | null>;
+  created_at: string;
+}
+
+export interface SystemSettings {
+  // White-label Site Branding
+  site_name: string;
+  site_tagline: string;
+  site_url: string; // Optional override; blank auto-detects live origin
+  logo_url: string | null;
+  favicon_url: string | null;
+  // Google OAuth 2.0 (secret stored encrypted via AES-GCM; never exposed in plaintext)
+  google_login_enabled: boolean;
+  google_client_id: string;
+  google_client_secret_enc?: string | null;
+  google_client_secret_hint?: string | null;
+  google_client_secret_configured?: boolean;
+  // Payment & Automation
+  bkash_number: string;
+  nagad_number: string;
+  rocket_number: string;
+  takapulse_gateway_url: string;
+  takapulse_enabled: boolean;
+  ns_deadline_hours: number;
+  default_billing_days: number;
+  master_r2_bucket: string;
+  master_panel_url: string;
+  github_org: string;
+  auto_suspend_expired: boolean;
+}
+
+export interface CronRunRecord {
+  id: string;
+  ran_at: string;
+  cleaned_zones: number;
+  released_capacity: number;
+  suspended_sites: number;
+}
+
+export type DomainHealthState = 'waiting' | 'connected' | 'action_needed';
+
+export interface DomainHealthResult {
+  state: DomainHealthState;
+  label: string;
+  detail: string;
+  checkedAt: string;
+}
+
+export interface SupportTicketRecord {
+  id: string;
+  deployment_id: string;
+  domain: string;
+  buyer_id: string;
+  subject: string;
+  message: string;
+  status: 'open' | 'resolved';
+  created_at: string;
+}
+
+export type FleetSiteUpdateState = 'queued' | 'updating' | 'completed' | 'failed';
+
+export interface FleetRolloutSiteState {
+  deploymentId: string;
+  domain: string;
+  projectId: string;
+  projectName: string;
+  fromVersion: string;
+  toVersion: string;
+  state: FleetSiteUpdateState;
+  message?: string;
+  updatedAt: string;
+}
+
+export type RenewalCountdownState = 'active' | 'expiring_soon' | 'expired' | 'pending';
+
+export interface RenewalCountdown {
+  state: RenewalCountdownState;
+  label: string;
+  daysRemaining: number | null;
+}
+
+/**
+ * Cloudflare Worker D1/R2/Secrets Bindings for Hono v5
+ * Keep literal types minimal so this module also compiles cleanly in Vite client preview.
+ */
+export interface D1PreparedLike {
+  bind(...values: unknown[]): D1PreparedLike;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{ results: T[]; success: boolean }>;
+  run(): Promise<{ success: boolean; meta?: { changes?: number } }>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedLike;
+  batch(statements: D1PreparedLike[]): Promise<unknown[]>;
+}
+
+export interface R2BucketLike {
+  list(options?: { prefix?: string; limit?: number }): Promise<{ objects: Array<{ key: string; size: number }> }>;
+  delete(keys: string | string[]): Promise<void>;
+  put?(
+    key: string,
+    value: ArrayBuffer | Uint8Array | string,
+    options?: { httpMetadata?: { contentType?: string; cacheControl?: string } }
+  ): Promise<unknown>;
+  get?(key: string): Promise<{
+    arrayBuffer(): Promise<ArrayBuffer>;
+    httpMetadata?: { contentType?: string };
+  } | null>;
+}
+
+export interface WorkerBindings {
+  MASTER_DB: D1DatabaseLike;
+  MASTER_R2: R2BucketLike;
+  MASTER_ENCRYPTION_KEY: string; // Base64-encoded 32-byte AES-GCM master key
+  GITHUB_DISPATCH_TOKEN: string; // Scoped PAT / GitHub App token with actions:write
+  ADMIN_API_SECRET: string;      // Server-side admin bearer verification secret
+  MASTER_PANEL_URL?: string;     // Optional fallback; runtime auto-detects from request.url
+  APP_URL?: string;              // Platform runtime origin when behind reverse proxy
+  R2_MEDIA_PREFIX?: string;      // Optional prefix for uploaded branding media in cloud storage
+  SESSION_SECRET: string;        // HMAC signing key for buyer/admin JWT sessions
+  ALLOWED_ORIGINS: string;       // Comma-separated CORS allowlist
+  NS_DEADLINE_HOURS?: string;    // Defaults to "72"
+  PAYMENT_GATEWAY_URL?: string;  // Central TakaPulse API base URL
+  PAYMENT_GATEWAY_API_KEY?: string; // Server-side TakaPulse X-API-Key secret
+  PAYMENT_GATEWAY_WEBHOOK_SECRET?: string; // Optional HMAC-SHA256 webhook verification secret
+  GOOGLE_CLIENT_ID?: string;     // Optional env fallback for Google OAuth Client ID
+  GOOGLE_CLIENT_SECRET?: string; // Optional env fallback for Google OAuth Client Secret
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  role: 'buyer' | 'admin';
+}
+
+export type HonoAppEnv = {
+  Bindings: WorkerBindings;
+  Variables: {
+    user?: AuthUser;
+    requestId: string;
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Pure Domain Normalization & Validation
+// ---------------------------------------------------------------------------
+
+const DOMAIN_REGEX = /^(?!-)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
+const IPV4_REGEX = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+export interface NormalizedDomainResult {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+}
+
+export function normalizeDomain(rawInput: string): NormalizedDomainResult {
+  if (!rawInput || typeof rawInput !== 'string') {
+    return { valid: false, normalized: '', error: 'Enter a custom domain name.' };
+  }
+
+  let cleaned = rawInput.trim().toLowerCase();
+  cleaned = cleaned.replace(/^https?:\/\//, '');
+  cleaned = cleaned.split('/')[0] ?? '';
+  cleaned = cleaned.split('?')[0] ?? '';
+  cleaned = cleaned.split('#')[0] ?? '';
+  cleaned = cleaned.split(':')[0] ?? '';
+  cleaned = cleaned.replace(/^www\./, '');
+  cleaned = cleaned.replace(/\.+$/, '');
+
+  if (cleaned.length < 4 || cleaned.length > 253) {
+    return { valid: false, normalized: '', error: 'Domain length must be between 4 and 253 characters.' };
+  }
+
+  if (IPV4_REGEX.test(cleaned) || cleaned === 'localhost') {
+    return { valid: false, normalized: '', error: 'IP addresses and localhost are not supported.' };
+  }
+
+  if (!DOMAIN_REGEX.test(cleaned)) {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Use a valid root domain or subdomain (for example: myshop.com).',
+    };
+  }
+
+  return { valid: true, normalized: cleaned };
+}
+
+export const PREVIEW_SUBDOMAIN_ROOT = 'preview-app.com';
+
+export function buildWorkersDevUrl(workerName: string, accountSubdomain: string): string {
+  const safeWorker = workerName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '') || 'app';
+  const safeSub = accountSubdomain
+    .trim()
+    .toLowerCase()
+    .replace(/\.workers\.dev$/i, '')
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '') || 'edge-pool';
+  return `https://${safeWorker}.${safeSub}.workers.dev`;
+}
+
+export function getPublicSiteHost(urlOrDomain: string): string {
+  return urlOrDomain.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+}
+
+const PREVIEW_SLUG_REGEX = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])?$/;
+const RESERVED_PREVIEW_SLUGS = new Set([
+  'www',
+  'admin',
+  'api',
+  'app',
+  'mail',
+  'smtp',
+  'ftp',
+  'root',
+  'support',
+  'billing',
+  'checkout',
+  'status',
+  'docs',
+]);
+
+export function normalizePreviewSlug(rawInput: string): {
+  valid: boolean;
+  slug: string;
+  fullDomain: string;
+  error?: string;
+} {
+  const cleaned = (rawInput ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.preview-app\.com$/i, '')
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  if (cleaned.length < 3 || cleaned.length > 32) {
+    return {
+      valid: false,
+      slug: '',
+      fullDomain: '',
+      error: 'Choose a preview name between 3 and 32 letters, numbers, or hyphens.',
+    };
+  }
+
+  if (!PREVIEW_SLUG_REGEX.test(cleaned)) {
+    return {
+      valid: false,
+      slug: '',
+      fullDomain: '',
+      error: 'Preview name must start and end with a letter or number.',
+    };
+  }
+
+  if (RESERVED_PREVIEW_SLUGS.has(cleaned)) {
+    return {
+      valid: false,
+      slug: '',
+      fullDomain: '',
+      error: 'That preview name is reserved. Try adding your brand name.',
+    };
+  }
+
+  return {
+    valid: true,
+    slug: cleaned,
+    fullDomain: `${cleaned}.${PREVIEW_SUBDOMAIN_ROOT}`,
+  };
+}
+
+export function getRenewalCountdown(
+  expiresAt: string | null | undefined,
+  status: DeploymentStatus,
+  nowMs: number = Date.now()
+): RenewalCountdown {
+  if (status === 'suspended_expired') {
+    return { state: 'expired', label: 'Expired', daysRemaining: 0 };
+  }
+  if (!expiresAt) {
+    return { state: 'pending', label: 'Starts after launch', daysRemaining: null };
+  }
+  const expMs = Date.parse(expiresAt);
+  if (Number.isNaN(expMs)) {
+    return { state: 'pending', label: 'Starts after launch', daysRemaining: null };
+  }
+  const diffDays = Math.ceil((expMs - nowMs) / (1000 * 60 * 60 * 24));
+  if (diffDays <= 0) {
+    return { state: 'expired', label: 'Expired', daysRemaining: 0 };
+  }
+  if (diffDays <= 7) {
+    return { state: 'expiring_soon', label: `Expiring in ${diffDays}d`, daysRemaining: diffDays };
+  }
+  return { state: 'active', label: `Active · ${diffDays}d left`, daysRemaining: diffDays };
+}
+
+export function validateTrxId(rawTrxId: string): { valid: boolean; normalized: string; error?: string } {
+  const normalized = (rawTrxId ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (normalized.length < 6 || normalized.length > 24) {
+    return { valid: false, normalized: '', error: 'Transaction ID must be 6 to 24 letters or numbers.' };
+  }
+  return { valid: true, normalized };
+}
+
+// ---------------------------------------------------------------------------
+// Pure Best-Fit Packing Selector
+// Mirrors SQL:
+//   SELECT * FROM cf_accounts
+//   WHERE status = 'active' AND (max_capacity - used_capacity) >= ?1
+//   ORDER BY (max_capacity - used_capacity) ASC
+//   LIMIT 1
+// ---------------------------------------------------------------------------
+
+export function selectBestFitAccount<
+  T extends { id: string; status: CfAccountStatus; max_capacity: number; used_capacity: number }
+>(accounts: T[], requiredWeight: CapacityWeight): T | null {
+  const candidates = accounts
+    .filter((acct) => acct.status === 'active' && acct.max_capacity - acct.used_capacity >= requiredWeight)
+    .sort((a, b) => a.max_capacity - a.used_capacity - (b.max_capacity - b.used_capacity));
+
+  return candidates[0] ?? null;
+}
+
+export function getTierLabel(weight: CapacityWeight): string {
+  if (weight === 100) return 'Dedicated · 1 site / account';
+  if (weight === 50) return 'Medium · 2 sites / account';
+  return 'Light · 5 sites / account';
+}
+
+export function getTierBadgeName(tier: TierName): string {
+  if (tier === 'dedicated') return 'Dedicated';
+  if (tier === 'shared_medium') return 'Medium';
+  return 'Light';
+}
+
+export function getPublicPlanLabel(tier: TierName): string {
+  if (tier === 'dedicated') return 'Dedicated Plan';
+  if (tier === 'shared_medium') return 'Standard Plan';
+  return 'Starter Plan';
+}
+
+export function formatPaymentMethodLabel(method: PaymentMethod): string {
+  if (method === 'usdt_bep20') return 'USDT (BEP20)';
+  if (method === 'bkash') return 'bKash';
+  if (method === 'nagad') return 'Nagad';
+  return 'Rocket';
+}
+
+export function estimateUsdtFromBdt(amountBdt: number, rate = 122): string {
+  return (Math.max(0, amountBdt) / rate).toFixed(2);
+}
+
+export function safeHttpsUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Dynamically detects the live frontend origin without hardcoding localhost or fixed domains.
+ * Respects an optional valid `site_url` override saved in Admin Settings.
+ */
+export function resolveRuntimeOrigin(siteUrlOverride?: string | null): string {
+  const override = (siteUrlOverride ?? '').trim();
+  if (override) {
+    const parsed = safeHttpsUrl(override);
+    if (parsed) {
+      return new URL(parsed).origin;
+    }
+  }
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin.replace(/\/+$/, '');
+  }
+  return '';
+}
+
+const SAFE_BRAND_DATA_URI_REGEX =
+  /^data:image\/(?:png|jpeg|jpg|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[A-Za-z0-9+/=]+$/i;
+
+export function isSafeBrandAssetUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/api/public/media/')) return true;
+  if (SAFE_BRAND_DATA_URI_REGEX.test(trimmed)) return true;
+  const parsed = safeHttpsUrl(trimmed);
+  return parsed !== null;
+}
+
+export function makeR2Prefix(deploymentId: string): string {
+  const safeId = deploymentId.replace(/[^a-zA-Z0-9_-]/g, '');
+  return `sites/${safeId}/`;
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+export function isUpgradeAvailable(
+  deployedVersion: string | null | undefined,
+  latestVersion: string
+): boolean {
+  if (!deployedVersion) return false;
+  return compareSemver(latestVersion, deployedVersion) > 0;
+}
+
+export interface AdminSummary {
+  verifiedRevenueBdt: number;
+  pendingRevenueBdt: number;
+  liveCount: number;
+  pendingPaymentCount: number;
+  awaitingNsCount: number;
+  suspendedCount: number;
+  totalPoolCapacity: number;
+  usedPoolCapacity: number;
+  freeActiveCapacity: number;
+  upgradesReadyCount: number;
+  cronEligibleCount: number;
+}
+
+export function computeAdminSummary(
+  projects: CatalogProject[],
+  accounts: CfAccountRecord[],
+  deployments: DeploymentRecord[],
+  nowMs: number = Date.now()
+): AdminSummary {
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
+  let verifiedRevenueBdt = 0;
+  let pendingRevenueBdt = 0;
+  let liveCount = 0;
+  let pendingPaymentCount = 0;
+  let awaitingNsCount = 0;
+  let suspendedCount = 0;
+  let upgradesReadyCount = 0;
+  let cronEligibleCount = 0;
+
+  for (const d of deployments) {
+    if (d.payment_verified_at && d.status !== 'cancelled_ns_expired') {
+      verifiedRevenueBdt += d.amount_bdt;
+    } else if (d.status === 'payment_submitted' || d.status === 'awaiting_payment') {
+      pendingRevenueBdt += d.amount_bdt;
+    }
+
+    if (d.status === 'live') liveCount++;
+    if (d.status === 'payment_submitted') pendingPaymentCount++;
+    if (d.status === 'awaiting_ns') awaitingNsCount++;
+    if (d.status === 'suspended' || d.status === 'suspended_expired') suspendedCount++;
+
+    const proj = projectMap.get(d.project_id);
+    if (proj && isUpgradeAvailable(d.deployed_version, proj.bundle_version)) {
+      upgradesReadyCount++;
+    }
+
+    const nsExpired =
+      d.status === 'awaiting_ns' && d.ns_deadline_at && Date.parse(d.ns_deadline_at) <= nowMs;
+    const siteExpired =
+      d.status === 'live' && d.expires_at && Date.parse(d.expires_at) <= nowMs;
+    if (nsExpired || siteExpired) {
+      cronEligibleCount++;
+    }
+  }
+
+  const totalPoolCapacity = accounts.reduce((sum, a) => sum + a.max_capacity, 0);
+  const usedPoolCapacity = accounts.reduce((sum, a) => sum + a.used_capacity, 0);
+  const freeActiveCapacity = accounts
+    .filter((a) => a.status === 'active')
+    .reduce((sum, a) => sum + (a.max_capacity - a.used_capacity), 0);
+
+  return {
+    verifiedRevenueBdt,
+    pendingRevenueBdt,
+    liveCount,
+    pendingPaymentCount,
+    awaitingNsCount,
+    suspendedCount,
+    totalPoolCapacity,
+    usedPoolCapacity,
+    freeActiveCapacity,
+    upgradesReadyCount,
+    cronEligibleCount,
+  };
+}

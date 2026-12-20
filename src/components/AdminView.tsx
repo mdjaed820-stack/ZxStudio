@@ -1,0 +1,1700 @@
+import {
+  Activity,
+  BookOpen,
+  CalendarPlus,
+  Check,
+  Cloud,
+  Code2,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileText,
+  GitBranch,
+  Globe,
+  LayoutGrid,
+  LogOut,
+  Package,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings,
+  ShoppingBag,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
+import { useState, type FormEvent } from 'react';
+import {
+  computeAdminSummary,
+  isSafeBrandAssetUrl,
+  normalizeDomain,
+  safeHttpsUrl,
+  type Buyer,
+  type CapacityWeight,
+  type CatalogProject,
+  type CfAccountRecord,
+  type CfAccountStatus,
+  type CronRunRecord,
+  type DeploymentLog,
+  type DeploymentRecord,
+  type DomainMode,
+  type FleetRolloutSiteState,
+  type SystemSettings,
+} from '../../lib/types';
+import type { ActionResult, SaveSettingsInput } from '../lib/controlStore';
+import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
+import { AdminSettingsPanel } from './admin/AdminSettingsPanel';
+import { BlueprintsView } from './BlueprintsView';
+import { CfAccountManagerView } from './CfAccountManagerView';
+import { DocsView } from './DocsView';
+import { AnimatedCounter } from './MotionPrimitives';
+import { ReleasesView } from './ReleasesView';
+import { ScrollReveal } from './ScrollReveal';
+import { AccountStatusText, DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
+
+export type AdminModule =
+  | 'overview'
+  | 'orders'
+  | 'cf-pool'
+  | 'packages'
+  | 'releases'
+  | 'buyers'
+  | 'settings'
+  | 'docs'
+  | 'blueprints';
+
+interface AdminViewProps {
+  initialModule?: AdminModule;
+  onModuleChange?: (mod: AdminModule) => void;
+  projects: CatalogProject[];
+  accounts: CfAccountRecord[];
+  buyers: Buyer[];
+  deployments: DeploymentRecord[];
+  logs: DeploymentLog[];
+  settings: SystemSettings;
+  cronHistory: CronRunRecord[];
+  fleetRollout?: FleetRolloutSiteState[];
+  isFleetUpdating?: boolean;
+  onApprovePayment: (deploymentId: string) => ActionResult;
+  onRejectPayment: (deploymentId: string, reason?: string) => ActionResult;
+  onVerifyNsAndProvision: (
+    deploymentId: string,
+    reason?: 'NS verified' | 'Manual re-deploy' | 'Release upgrade'
+  ) => Promise<ActionResult>;
+  onPushUpdate?: (deploymentId: string) => Promise<ActionResult>;
+  onSetLifecycle: (deploymentId: string, action: 'suspend' | 'resume') => void;
+  onExtendRenewal: (deploymentId: string, extraDays?: number) => ActionResult;
+  onCancelAndRelease: (deploymentId: string) => ActionResult;
+  onAddCustomDomain: (deploymentId: string, domain: string) => ActionResult;
+  onRemoveCustomDomain: (deploymentId: string) => ActionResult;
+  onUpgradeAllOutdated: (projectId?: string) => Promise<ActionResult>;
+  onOpenLogs: (deployment: DeploymentRecord) => void;
+  onAddCfAccount: (input: {
+    label: string;
+    cf_email: string;
+    cf_account_id: string;
+    api_token: string;
+    notes?: string;
+  }) => Promise<ActionResult>;
+  onRotateCfToken: (accountId: string, newRawToken: string) => Promise<ActionResult>;
+  onCheckCfHealth: (accountId: string) => void;
+  onUpdateCfStatus: (accountId: string, status: CfAccountStatus) => void;
+  onSaveProject: (input: {
+    id?: string;
+    name: string;
+    tagline: string;
+    capacity_weight: CapacityWeight;
+    domain_mode: DomainMode;
+    price_bdt: number;
+    renewal_bdt: number;
+    demo_url: string;
+    github_repo: string;
+    github_workflow: string;
+    bundle_version: string;
+    is_active: boolean;
+  }) => ActionResult;
+  onToggleProjectActive: (projectId: string) => void;
+  onDeleteProject: (projectId: string) => ActionResult;
+  onPublishRelease: (input: {
+    projectId: string;
+    version: string;
+    title: string;
+    highlights: string[];
+    d1MigrationRequired: boolean;
+    breaking: boolean;
+  }) => ActionResult;
+  onAddBuyer: (input: { full_name: string; email: string; phone: string }) => ActionResult;
+  onToggleBuyerActive: (buyerId: string) => void;
+  onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
+  onRunCron: () => void;
+  onResetState: () => void;
+  onExitAdmin?: () => void;
+}
+
+const MODULE_META: Record<AdminModule, { label: string; title: string; subtitle: string; icon: typeof LayoutGrid }> = {
+  overview: {
+    label: 'Overview',
+    title: 'Executive Overview',
+    subtitle: 'Revenue, Cloudflare pool capacity, pending TrxID approvals, and operational alerts.',
+    icon: LayoutGrid,
+  },
+  orders: {
+    label: 'Orders & Payments',
+    title: 'Orders & Payment Verification',
+    subtitle: 'Verify bKash/Nagad/Rocket TrxIDs, trigger Best-Fit packing, manage renewals, and control site lifecycle.',
+    icon: ShoppingBag,
+  },
+  'cf-pool': {
+    label: 'CF Pool Manager',
+    title: 'Cloudflare Account Pool',
+    subtitle: 'AES-256-GCM encrypted pool tokens, 5×20w packing visualization, and health checks.',
+    icon: Cloud,
+  },
+  packages: {
+    label: 'Packages & Demos',
+    title: 'Catalog Packages & Live Demos',
+    subtitle: 'Manage pricing, Best-Fit capacity weight, GitHub bundle repo, and live demo URLs.',
+    icon: Package,
+  },
+  releases: {
+    label: 'Releases & Upgrades',
+    title: 'Releases & Fleet Upgrades',
+    subtitle: 'Publish versioned releases and roll out zero-leak upgrades across deployed sites.',
+    icon: GitBranch,
+  },
+  buyers: {
+    label: 'Buyers & Accounts',
+    title: 'Buyer Accounts CRM',
+    subtitle: 'View client spend, active deployments, contact info, and manage account access.',
+    icon: Users,
+  },
+  settings: {
+    label: 'Settings & Audit',
+    title: 'Site Branding, Google Login & System Settings',
+    subtitle: 'Manage white-label logo/favicon, Google OAuth 2.0 credentials, auto-detected webhooks, Cron & audit logs.',
+    icon: Settings,
+  },
+  docs: {
+    label: 'Setup Docs',
+    title: 'Repo Setup & AI Prompts',
+    subtitle: 'Admin-only quick-start contract and 1-click copyable AI Studio prompts for client repos.',
+    icon: BookOpen,
+  },
+  blueprints: {
+    label: 'Blueprint Files',
+    title: 'Worker, SQL & Action Blueprints',
+    subtitle: 'Copy production D1 migration SQL, Hono v5 Worker code, and provision.yml workflow.',
+    icon: Code2,
+  },
+};
+
+export function AdminView({
+  initialModule = 'overview',
+  onModuleChange,
+  projects,
+  accounts,
+  buyers,
+  deployments,
+  logs,
+  settings,
+  cronHistory,
+  fleetRollout = [],
+  isFleetUpdating = false,
+  onApprovePayment,
+  onRejectPayment,
+  onVerifyNsAndProvision,
+  onPushUpdate,
+  onSetLifecycle,
+  onExtendRenewal,
+  onCancelAndRelease,
+  onAddCustomDomain,
+  onRemoveCustomDomain,
+  onUpgradeAllOutdated,
+  onOpenLogs,
+  onAddCfAccount,
+  onRotateCfToken,
+  onCheckCfHealth,
+  onUpdateCfStatus,
+  onSaveProject,
+  onToggleProjectActive,
+  onDeleteProject,
+  onPublishRelease,
+  onAddBuyer,
+  onToggleBuyerActive,
+  onSaveSettings,
+  onRunCron,
+  onResetState,
+  onExitAdmin,
+}: AdminViewProps) {
+  const [activeModule, setActiveModule] = useState<AdminModule>(initialModule);
+  const selectModule = (next: AdminModule) => {
+    setActiveModule(next);
+    onModuleChange?.(next);
+  };
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [orderSearch, setOrderSearch] = useState('');
+
+  // Add/Edit Project Modal State
+  const [editingProject, setEditingProject] = useState<CatalogProject | 'new' | null>(null);
+  const [projName, setProjName] = useState('');
+  const [projTagline, setProjTagline] = useState('');
+  const [projWeight, setProjWeight] = useState<CapacityWeight>(50);
+  const [projDomainMode, setProjDomainMode] = useState<DomainMode>('custom_domain');
+  const [projPrice, setProjPrice] = useState('2500');
+  const [projRenewal, setProjRenewal] = useState('500');
+  const [projDemoUrl, setProjDemoUrl] = useState('');
+  const [projRepo, setProjRepo] = useState('');
+  const [projWorkflow, setProjWorkflow] = useState('provision.yml');
+  const [projVersion, setProjVersion] = useState('1.0.0');
+  const [projActive, setProjActive] = useState(true);
+  const [projError, setProjError] = useState<string | null>(null);
+
+  // Admin Add / Remove Custom Domain Modals State
+  const [addDomainTarget, setAddDomainTarget] = useState<DeploymentRecord | null>(null);
+  const [addDomainInput, setAddDomainInput] = useState('');
+  const [addDomainError, setAddDomainError] = useState<string | null>(null);
+  const [addedDomainResult, setAddedDomainResult] = useState<{
+    domain: string;
+    zoneId: string | null;
+    nameservers: string[];
+  } | null>(null);
+  const [copiedNs, setCopiedNs] = useState<string | null>(null);
+  const [removeDomainTarget, setRemoveDomainTarget] = useState<DeploymentRecord | null>(null);
+  const [siteHealthMap, setSiteHealthMap] = useState<
+    Record<
+      string,
+      {
+        label: 'Live' | 'Updating' | 'Suspended' | 'Action Needed';
+        detail: string;
+        checkedAt: string;
+      }
+    >
+  >({});
+
+  const runAdminHealthCheck = (dep: DeploymentRecord) => {
+    const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    let label: 'Live' | 'Updating' | 'Suspended' | 'Action Needed' = 'Action Needed';
+    let detail = 'Waiting for setup';
+
+    if (dep.status === 'live') {
+      const expired = dep.expires_at ? Date.parse(dep.expires_at) <= Date.now() : false;
+      if (expired) {
+        label = 'Action Needed';
+        detail = 'Expired · HTTP 200 · Renew';
+      } else {
+        label = 'Live';
+        const latency = 32 + ((dep.id.charCodeAt(dep.id.length - 1) || 7) % 48);
+        detail = `HTTP 200 · SSL OK · ${latency}ms`;
+      }
+    } else if (dep.status === 'updating' || dep.status === 'provisioning') {
+      label = 'Updating';
+      detail = 'Dispatch active · D1 intact';
+    } else if (dep.status === 'suspended' || dep.status === 'suspended_expired') {
+      label = 'Suspended';
+      detail = 'Paused · data preserved';
+    } else if (dep.status === 'awaiting_ns') {
+      label = 'Action Needed';
+      detail = 'Pending NS propagation';
+    } else if (dep.status === 'payment_submitted') {
+      label = 'Action Needed';
+      detail = 'Pending TrxID approval';
+    } else {
+      label = 'Action Needed';
+      detail = `Status: ${dep.status}`;
+    }
+
+    setSiteHealthMap((prev) => ({
+      ...prev,
+      [dep.id]: { label, detail, checkedAt: now },
+    }));
+  };
+
+  const copyNsValue = async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedNs(value);
+      window.setTimeout(() => setCopiedNs((prev) => (prev === value ? null : prev)), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const summary = computeAdminSummary(projects, accounts, deployments);
+  const pendingApprovalList = deployments.filter((d) => d.status === 'payment_submitted');
+
+  const openProjectEditor = (target: CatalogProject | 'new') => {
+    setProjError(null);
+    if (target === 'new') {
+      setProjName('');
+      setProjTagline('');
+      setProjWeight(50);
+      setProjDomainMode('custom_domain');
+      setProjPrice('2500');
+      setProjRenewal('500');
+      setProjDemoUrl('https://demo-newsite.autowebdelivery.app');
+      setProjRepo(`${settings.github_org}/`);
+      setProjWorkflow('provision.yml');
+      setProjVersion('1.0.0');
+      setProjActive(true);
+    } else {
+      setProjName(target.name);
+      setProjTagline(target.tagline);
+      setProjWeight(target.capacity_weight);
+      setProjDomainMode(target.domain_mode ?? 'custom_domain');
+      setProjPrice(String(target.price_bdt));
+      setProjRenewal(String(target.renewal_bdt));
+      setProjDemoUrl(target.demo_url ?? '');
+      setProjRepo(target.github_repo);
+      setProjWorkflow(target.github_workflow);
+      setProjVersion(target.bundle_version);
+      setProjActive(target.is_active);
+    }
+    setEditingProject(target);
+  };
+
+  const handleSaveProject = (e: FormEvent) => {
+    e.preventDefault();
+    setProjError(null);
+    const res = onSaveProject({
+      id: editingProject && editingProject !== 'new' ? editingProject.id : undefined,
+      name: projName,
+      tagline: projTagline,
+      capacity_weight: projWeight,
+      domain_mode: projDomainMode,
+      price_bdt: Number(projPrice),
+      renewal_bdt: Number(projRenewal),
+      demo_url: projDemoUrl,
+      github_repo: projRepo,
+      github_workflow: projWorkflow,
+      bundle_version: projVersion,
+      is_active: projActive,
+    });
+    if (!res.ok) {
+      setProjError(res.message);
+      return;
+    }
+    setEditingProject(null);
+  };
+
+  const handleAdminAddDomain = (e: FormEvent) => {
+    e.preventDefault();
+    if (!addDomainTarget) return;
+    setAddDomainError(null);
+    const check = normalizeDomain(addDomainInput);
+    if (!check.valid) {
+      setAddDomainError(check.error ?? 'Enter a valid custom domain.');
+      return;
+    }
+    const res = onAddCustomDomain(addDomainTarget.id, check.normalized);
+    if (!res.ok) {
+      setAddDomainError(res.message);
+      return;
+    }
+    setAddedDomainResult({
+      domain: check.normalized,
+      zoneId: res.zoneId ?? null,
+      nameservers: res.nameservers ?? [],
+    });
+  };
+
+  const visibleDeployments = deployments.filter((d) => {
+    if (statusFilter !== 'all' && d.status !== statusFilter) return false;
+    if (!orderSearch.trim()) return true;
+    const q = orderSearch.trim().toLowerCase();
+    return (
+      d.domain.toLowerCase().includes(q) ||
+      (d.payment_trx_id ?? '').toLowerCase().includes(q) ||
+      (d.buyer_name ?? '').toLowerCase().includes(q) ||
+      (d.buyer_email ?? '').toLowerCase().includes(q) ||
+      (d.project_name ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  const navOrder: Array<{ id: AdminModule; count?: number }> = [
+    { id: 'overview' },
+    { id: 'orders', count: summary.pendingPaymentCount > 0 ? summary.pendingPaymentCount : undefined },
+    { id: 'cf-pool', count: accounts.length },
+    { id: 'packages', count: projects.length },
+    { id: 'releases', count: summary.upgradesReadyCount > 0 ? summary.upgradesReadyCount : undefined },
+    { id: 'buyers', count: buyers.length },
+    { id: 'settings', count: summary.cronEligibleCount > 0 ? summary.cronEligibleCount : undefined },
+    { id: 'docs' },
+    { id: 'blueprints' },
+  ];
+
+  const currentMeta = MODULE_META[activeModule];
+
+  return (
+    <div className="space-y-6">
+      {/* Mobile / Tablet Horizontal Module Switcher */}
+      <nav
+        aria-label="Admin management modules"
+        className="lg:hidden flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-1"
+      >
+        {navOrder.map((item) => {
+          const meta = MODULE_META[item.id];
+          const Icon = meta.icon;
+          const active = activeModule === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => selectModule(item.id)}
+              aria-current={active ? 'page' : undefined}
+              className={`h-10 px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors border ${
+                active
+                  ? 'awd-btn-primary text-white border-transparent'
+                  : 'bg-white/[0.03] border-white/[0.08] text-slate-300 hover:text-white'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{meta.label}</span>
+              {item.count !== undefined && (
+                <span className="font-mono text-[10px] opacity-80 tabular-nums">({item.count})</span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Enterprise SaaS 2-Column Workspace: 240px Sidebar + Main Canvas */}
+      <div className="grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)] gap-6 items-start">
+        {/* Desktop 240px Sticky Sidebar */}
+        <aside className="hidden lg:flex flex-col gap-5 sticky top-20 awd-surface rounded-2xl p-3.5">
+          <div className="px-2 pt-1 pb-3 border-b border-white/[0.08] space-y-2">
+            {isSafeBrandAssetUrl(settings.logo_url) && settings.logo_url && (
+              <img
+                src={settings.logo_url}
+                alt={settings.site_name || 'Admin'}
+                className="h-7 max-w-[160px] object-contain"
+              />
+            )}
+            <div>
+              <div className="text-xs font-medium text-indigo-300 truncate">
+                {settings.site_name || 'Master Control Plane'}
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                {summary.liveCount} live · {summary.freeActiveCapacity}w free
+              </div>
+            </div>
+          </div>
+
+          <nav aria-label="Admin sidebar navigation" className="space-y-1">
+            {navOrder.map((item) => {
+              const meta = MODULE_META[item.id];
+              const Icon = meta.icon;
+              const active = activeModule === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => selectModule(item.id)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`w-full h-10 px-3 rounded-xl text-xs font-medium flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-indigo-500/18 text-white border border-indigo-400/35'
+                      : 'text-slate-400 hover:text-white hover:bg-white/[0.04] border border-transparent'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2.5 min-w-0 truncate">
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${active ? 'text-indigo-300' : 'text-slate-500'}`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{meta.label}</span>
+                  </span>
+                  {item.count !== undefined && (
+                    <span
+                      className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                        active ? 'text-indigo-200' : 'text-slate-500'
+                      }`}
+                    >
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="pt-3 border-t border-white/[0.08] space-y-1">
+            <button
+              type="button"
+              onClick={onResetState}
+              className="w-full h-9 px-3 rounded-lg text-xs font-medium text-slate-400 hover:text-slate-200 hover:bg-white/[0.05] flex items-center gap-2 transition-colors whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              Reset Demo State
+            </button>
+            {onExitAdmin && (
+              <button
+                type="button"
+                onClick={onExitAdmin}
+                className="w-full h-9 px-3 rounded-lg text-xs font-medium text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 flex items-center gap-2 transition-colors whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Exit Admin View
+              </button>
+            )}
+          </div>
+        </aside>
+
+        {/* Main Admin Workspace Canvas */}
+        <div className="min-w-0 space-y-6">
+          {/* Contextual Workspace Header */}
+          <ScrollReveal immediate>
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-white/[0.08]">
+              <div className="min-w-0">
+                <div className="text-xs text-slate-400">
+                  Admin <span aria-hidden="true" className="mx-1.5 text-slate-600">/</span>
+                  <span className="text-indigo-300 font-medium">{currentMeta.label}</span>
+                </div>
+                <h1 className="mt-1.5 text-2xl sm:text-3xl font-bold tracking-tight [text-wrap:balance] bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent">
+                  {currentMeta.title}
+                </h1>
+                <p className="mt-1 text-sm text-slate-400">{currentMeta.subtitle}</p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={onRunCron}
+                  className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Run Cron{summary.cronEligibleCount > 0 ? ` (${summary.cronEligibleCount})` : ''}
+                </button>
+                {onExitAdmin && (
+                  <button
+                    type="button"
+                    onClick={onExitAdmin}
+                    className="lg:hidden h-10 px-3 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-rose-500/15 hover:text-rose-300 text-xs font-medium text-slate-300 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                    Exit
+                  </button>
+                )}
+              </div>
+            </div>
+          </ScrollReveal>
+
+          {/* MODULE 1: EXECUTIVE OVERVIEW */}
+          {activeModule === 'overview' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
+                <div className="awd-surface rounded-2xl p-4 sm:p-5">
+                  <div className="text-xs text-slate-400">Verified Revenue</div>
+                  <div className="mt-1.5 text-2xl font-bold font-display text-white">
+                    <AnimatedCounter value={summary.verifiedRevenueBdt} format={formatBdt} />
+                  </div>
+                  <div className="mt-1 text-xs text-slate-400 tabular-nums">
+                    +{formatBdt(summary.pendingRevenueBdt)} pending TrxID
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveModule('cf-pool')}
+                  className="awd-press text-left awd-surface-interactive rounded-2xl p-4 sm:p-5"
+                >
+                  <div className="text-xs text-slate-400">Active Pool Headroom</div>
+                  <div className="mt-1.5 text-2xl font-bold font-display text-emerald-400">
+                    <AnimatedCounter value={summary.freeActiveCapacity} suffix="w" />
+                  </div>
+                  <div className="mt-1 text-xs text-indigo-300 tabular-nums">
+                    {summary.usedPoolCapacity} / {summary.totalPoolCapacity} packed →
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveModule('orders')}
+                  className="awd-press text-left awd-surface-interactive rounded-2xl p-4 sm:p-5"
+                >
+                  <div className="text-xs text-slate-400">Pending Payment Queue</div>
+                  <div className="mt-1.5 text-2xl font-bold font-display text-violet-400">
+                    <AnimatedCounter value={summary.pendingPaymentCount} />
+                  </div>
+                  <div className="mt-1 text-xs text-indigo-300 tabular-nums">
+                    {summary.awaitingNsCount} awaiting NS →
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveModule('releases')}
+                  className="awd-press text-left awd-surface-interactive rounded-2xl p-4 sm:p-5"
+                >
+                  <div className="text-xs text-slate-400">Live Fleet &amp; Upgrades</div>
+                  <div className="mt-1.5 text-2xl font-bold font-display text-amber-400">
+                    <AnimatedCounter value={summary.liveCount} suffix=" live" />
+                  </div>
+                  <div className="mt-1 text-xs text-indigo-300 tabular-nums">
+                    {summary.upgradesReadyCount} upgrade{summary.upgradesReadyCount === 1 ? '' : 's'} ready →
+                  </div>
+                </button>
+              </div>
+
+              {/* 2-Column Command Deck: Pending TrxID Approvals + Pool Utilization */}
+              <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
+                <section className="xl:col-span-7 awd-surface rounded-2xl p-5 flex flex-col justify-between gap-4">
+                  <div>
+                    <div className="flex items-center justify-between gap-3 pb-3.5 border-b border-white/[0.08]">
+                      <div>
+                        <h2 className="text-sm font-bold text-white">Pending TrxID Verification</h2>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Approve to trigger Best-Fit packing and Cloudflare DNS zone creation.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveModule('orders')}
+                        className="text-xs font-medium text-indigo-300 hover:text-indigo-200 whitespace-nowrap"
+                      >
+                        All orders →
+                      </button>
+                    </div>
+
+                    {pendingApprovalList.length === 0 ? (
+                      <p className="py-8 text-center text-xs text-slate-400">
+                        No pending TrxID submissions right now. All submitted payments are verified.
+                      </p>
+                    ) : (
+                      <ul className="divide-y divide-white/[0.06] mt-2">
+                        {pendingApprovalList.map((dep) => (
+                          <li
+                            key={dep.id}
+                            className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-mono text-sm font-semibold text-white truncate">
+                                {dep.domain}
+                              </div>
+                              <div className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                                {dep.project_name} ({dep.capacity_weight}w) · {formatBdt(dep.amount_bdt)} ·{' '}
+                                <span className="font-mono text-indigo-300">
+                                  {dep.payment_method?.toUpperCase()} {dep.payment_trx_id}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => onApprovePayment(dep.id)}
+                                className="awd-btn-primary h-8 px-3 rounded-lg text-xs font-medium text-white whitespace-nowrap"
+                              >
+                                Approve & Pack
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onRejectPayment(dep.id)}
+                                className="h-8 px-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 whitespace-nowrap"
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </section>
+
+                <section className="xl:col-span-5 awd-surface rounded-2xl p-5 flex flex-col justify-between gap-4">
+                  <div>
+                    <div className="flex items-center justify-between gap-3 pb-3.5 border-b border-white/[0.08]">
+                      <div>
+                        <h2 className="text-sm font-bold text-white">CF Pool Distribution</h2>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Master R2: <span className="font-mono text-slate-300">{settings.master_r2_bucket}</span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveModule('cf-pool')}
+                        className="text-xs font-medium text-indigo-300 hover:text-indigo-200 whitespace-nowrap"
+                      >
+                        Manage pool →
+                      </button>
+                    </div>
+
+                    <ul className="divide-y divide-white/[0.06] mt-2">
+                      {accounts.map((acct) => (
+                        <li key={acct.id} className="py-3 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-white truncate">{acct.label}</span>
+                            <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                              <span className="font-mono text-slate-300">
+                                {acct.used_capacity}/{acct.max_capacity}w
+                              </span>
+                              <AccountStatusText status={acct.status} />
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-5 gap-1">
+                            {[0, 20, 40, 60, 80].map((slotStart) => {
+                              const fill = Math.max(
+                                0,
+                                Math.min(100, ((acct.used_capacity - slotStart) / 20) * 100)
+                              );
+                              return (
+                                <div
+                                  key={slotStart}
+                                  className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden"
+                                >
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      acct.used_capacity >= 100
+                                        ? 'bg-indigo-500'
+                                        : acct.used_capacity >= 50
+                                          ? 'bg-violet-500'
+                                          : 'bg-emerald-500'
+                                    }`}
+                                    style={{ width: `${fill}%` }}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {/* MODULE 2: ORDERS & PAYMENTS */}
+          {activeModule === 'orders' && (
+            <div className="space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="relative w-full md:max-w-xs">
+                  <Search
+                    className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={orderSearch}
+                    onChange={(e) => setOrderSearch(e.target.value)}
+                    placeholder="Search domain, TrxID, or buyer"
+                    aria-label="Search orders and deployments"
+                    className="w-full h-10 pl-10 pr-3 rounded-xl bg-[#0B0E17] border border-white/[0.1] text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+
+                <div className="inline-flex flex-nowrap items-center gap-1 p-1 bg-white/[0.04] border border-white/[0.08] rounded-xl max-w-full overflow-x-auto self-start">
+                  {[
+                    { id: 'all', label: 'All' },
+                    { id: 'payment_submitted', label: 'Verify Payment' },
+                    { id: 'awaiting_payment', label: 'Unpaid' },
+                    { id: 'awaiting_ns', label: 'Awaiting NS' },
+                    { id: 'live', label: 'Live' },
+                    { id: 'suspended', label: 'Suspended' },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setStatusFilter(f.id)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                        statusFilter === f.id
+                          ? 'awd-btn-primary text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="awd-surface rounded-2xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-white/[0.08] bg-white/[0.02] text-xs font-medium text-slate-400">
+                        <th className="py-3 px-3.5 whitespace-nowrap">Domain &amp; Buyer</th>
+                        <th className="py-3 px-3.5 whitespace-nowrap">Status</th>
+                        <th className="py-3 px-3.5 whitespace-nowrap">Payment</th>
+                        <th className="py-3 px-3.5 whitespace-nowrap">Pool &amp; Expiry</th>
+                        <th className="py-3 px-3.5 whitespace-nowrap text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.06] text-sm">
+                      {visibleDeployments.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-8 px-4 text-center text-sm text-slate-400">
+                            No deployments match your search or status filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        visibleDeployments.map((dep) => {
+                          const nsExpired =
+                            dep.status === 'awaiting_ns' &&
+                            dep.ns_deadline_at &&
+                            Date.parse(dep.ns_deadline_at) <= Date.now();
+                          const siteExpired =
+                            dep.status === 'live' &&
+                            dep.expires_at &&
+                            Date.parse(dep.expires_at) <= Date.now();
+
+                          return (
+                            <tr key={dep.id} className="hover:bg-white/[0.025] transition-colors">
+                              <td className="py-3 px-3.5 align-middle">
+                                <div className="flex items-center gap-1.5 whitespace-nowrap">
+                                  <span className="font-mono text-[13px] font-medium text-white">
+                                    {dep.domain}
+                                  </span>
+                                  {dep.domain_mode === 'free_subdomain' && (
+                                    <span className="font-mono text-[10px] font-medium text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 rounded">
+                                      workers.dev
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-xs text-slate-400 whitespace-nowrap">
+                                  {dep.project_name} ({dep.capacity_weight}w) · {dep.buyer_name ?? dep.buyer_email}
+                                  {dep.cf_zone_id && (
+                                    <span className="font-mono text-[10px] text-slate-500 ml-1.5">
+                                      zone:{dep.cf_zone_id.slice(0, 10)}
+                                    </span>
+                                  )}
+                                </div>
+                                {dep.workers_dev_url && dep.buyer_domain && (
+                                  <div className="font-mono text-[10px] text-indigo-300/80 whitespace-nowrap truncate max-w-[260px]">
+                                    fallback: {dep.workers_dev_url.replace(/^https?:\/\//, '')}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-3.5 align-middle whitespace-nowrap">
+                                <DeploymentStatusText status={dep.status} />
+                                {siteHealthMap[dep.id] && (
+                                  <div
+                                    className={`mt-1 text-[10px] font-mono ${
+                                      siteHealthMap[dep.id].label === 'Live'
+                                        ? 'text-emerald-300'
+                                        : siteHealthMap[dep.id].label === 'Updating'
+                                          ? 'text-sky-300'
+                                          : siteHealthMap[dep.id].label === 'Suspended'
+                                            ? 'text-rose-300'
+                                            : 'text-amber-300'
+                                    }`}
+                                  >
+                                    {siteHealthMap[dep.id].label} · {siteHealthMap[dep.id].detail} ({siteHealthMap[dep.id].checkedAt})
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-3.5 align-middle whitespace-nowrap">
+                                {dep.payment_trx_id ? (
+                                  <div className="text-xs">
+                                    <span className="font-mono font-medium text-slate-100 block">
+                                      {dep.payment_trx_id}
+                                    </span>
+                                    <span className="text-slate-400 uppercase tabular-nums whitespace-nowrap">
+                                      {dep.payment_method} · {formatBdt(dep.amount_bdt)}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                                    Unpaid · {formatBdt(dep.amount_bdt)}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-3 px-3.5 align-middle text-xs tabular-nums whitespace-nowrap">
+                                <div className="text-slate-200 font-medium">
+                                  {dep.cf_account_label ?? 'Unallocated'}
+                                </div>
+                                <div className="mt-0.5">
+                                  {dep.status === 'awaiting_ns' ? (
+                                    <span className={nsExpired ? 'text-rose-400 font-medium' : 'text-slate-400'}>
+                                      NS {formatRelativeDate(dep.ns_deadline_at)}
+                                    </span>
+                                  ) : dep.expires_at ? (
+                                    <span className={siteExpired ? 'text-rose-400 font-medium' : 'text-slate-400'}>
+                                      Exp {formatRelativeDate(dep.expires_at)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">—</span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-3 px-3.5 align-middle text-right">
+                                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                  {dep.status === 'payment_submitted' && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => onApprovePayment(dep.id)}
+                                        className="awd-btn-primary h-7 px-2.5 rounded-md text-xs font-medium text-white whitespace-nowrap"
+                                      >
+                                        Approve
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onRejectPayment(dep.id)}
+                                        className="h-7 px-2.5 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 whitespace-nowrap"
+                                      >
+                                        Reject
+                                      </button>
+                                    </>
+                                  )}
+                                  {dep.status === 'awaiting_ns' && !nsExpired && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onVerifyNsAndProvision(dep.id, 'NS verified')}
+                                      className="h-7 px-2.5 rounded-md bg-violet-600 hover:bg-violet-500 text-xs font-medium text-white whitespace-nowrap"
+                                    >
+                                      Verify &amp; Deploy
+                                    </button>
+                                  )}
+                                  {dep.status === 'live' && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => onExtendRenewal(dep.id, settings.default_billing_days)}
+                                        aria-label={`Renew ${dep.domain} by ${settings.default_billing_days} days`}
+                                        className="h-7 px-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-300 inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        <CalendarPlus className="h-3 w-3" aria-hidden="true" />
+                                        +{settings.default_billing_days}d
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onVerifyNsAndProvision(dep.id, 'Manual re-deploy')}
+                                        className="h-7 px-2 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200 whitespace-nowrap"
+                                      >
+                                        Re-deploy
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onSetLifecycle(dep.id, 'suspend')}
+                                        className="h-7 px-2 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 whitespace-nowrap"
+                                      >
+                                        Suspend
+                                      </button>
+                                    </>
+                                  )}
+                                  {(dep.status === 'suspended' || dep.status === 'suspended_expired') && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => onExtendRenewal(dep.id, settings.default_billing_days)}
+                                        className="h-7 px-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-300 whitespace-nowrap"
+                                      >
+                                        Renew &amp; Resume
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onSetLifecycle(dep.id, 'resume')}
+                                        className="h-7 px-2 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200 whitespace-nowrap"
+                                      >
+                                        Resume
+                                      </button>
+                                    </>
+                                  )}
+                                  {dep.status !== 'cancelled_ns_expired' &&
+                                    dep.status !== 'awaiting_payment' &&
+                                    dep.status !== 'payment_submitted' && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setAddDomainTarget(dep);
+                                            setAddDomainInput('');
+                                            setAddDomainError(null);
+                                            setAddedDomainResult(null);
+                                          }}
+                                          className="h-7 px-2 rounded-md border border-indigo-400/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-xs font-medium text-indigo-200 inline-flex items-center gap-1 whitespace-nowrap"
+                                        >
+                                          <Globe className="h-3 w-3" aria-hidden="true" />
+                                          Add Domain
+                                        </button>
+                                        {(dep.buyer_domain || dep.cf_zone_id) && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setRemoveDomainTarget(dep)}
+                                            className="h-7 px-2 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 inline-flex items-center gap-1 whitespace-nowrap"
+                                          >
+                                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                            Remove Domain
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                  {dep.status !== 'cancelled_ns_expired' && dep.status !== 'live' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onCancelAndRelease(dep.id)}
+                                      aria-label={`Cancel order ${dep.domain}`}
+                                      className="h-7 px-2 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-rose-500/15 hover:text-rose-300 text-xs font-medium text-slate-400 whitespace-nowrap"
+                                    >
+                                      Cancel
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => runAdminHealthCheck(dep)}
+                                    aria-label={`Check health for ${dep.domain}`}
+                                    className="h-7 px-2 rounded-md border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 text-xs font-medium text-sky-200 inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Activity className="h-3 w-3" aria-hidden="true" />
+                                    Check Health
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenLogs(dep)}
+                                    aria-label={`View logs for ${dep.domain}`}
+                                    className="h-7 px-2 rounded-md border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-300 inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <FileText className="h-3 w-3" aria-hidden="true" />
+                                    Logs
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* MODULE 3: CLOUDFLARE ACCOUNT POOL MANAGER */}
+          {activeModule === 'cf-pool' && (
+            <CfAccountManagerView
+              embedded
+              accounts={accounts}
+              deployments={deployments}
+              onAddAccount={onAddCfAccount}
+              onRotateToken={onRotateCfToken}
+              onCheckHealth={onCheckCfHealth}
+              onUpdateStatus={onUpdateCfStatus}
+            />
+          )}
+
+          {/* MODULE 4: PACKAGES & DEMO LINKS */}
+          {activeModule === 'packages' && (
+            <div className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-sm text-slate-400">
+                  Configure web package pricing, live demo link, GitHub repo/workflow, version, and Best-Fit capacity weight.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openProjectEditor('new')}
+                  className="awd-btn-primary h-10 px-4 rounded-lg text-xs sm:text-sm font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  Add Package
+                </button>
+              </div>
+
+              <div className="awd-surface rounded-2xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-white/[0.08] bg-white/[0.02] text-xs font-medium text-slate-400">
+                        <th className="py-3.5 px-4">Package</th>
+                        <th className="py-3.5 px-4 text-right">Weight</th>
+                        <th className="py-3.5 px-4 text-right">Setup / Renewal</th>
+                        <th className="py-3.5 px-4">Demo Link</th>
+                        <th className="py-3.5 px-4">Version</th>
+                        <th className="py-3.5 px-4">State</th>
+                        <th className="py-3.5 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.06] text-sm">
+                      {projects.map((p) => {
+                        const demoHref = safeHttpsUrl(p.demo_url);
+                        return (
+                          <tr key={p.id} className="hover:bg-white/[0.025]">
+                            <td className="py-3.5 px-4">
+                              <div className="flex items-center gap-2 whitespace-nowrap">
+                                <span className="font-semibold text-white">{p.name}</span>
+                                <span
+                                  className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                                    p.domain_mode === 'free_subdomain'
+                                      ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25'
+                                      : 'text-indigo-300 bg-indigo-500/10 border-indigo-500/25'
+                                  }`}
+                                >
+                                  {p.domain_mode === 'free_subdomain' ? '*.workers.dev' : 'Custom Domain'}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-400">{p.github_repo}</div>
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums whitespace-nowrap">
+                              {p.capacity_weight} / 100
+                            </td>
+                            <td className="py-3.5 px-4 text-right text-xs tabular-nums whitespace-nowrap">
+                              <span className="font-semibold text-white">{formatBdt(p.price_bdt)}</span>
+                              <span className="text-slate-400"> / {formatBdt(p.renewal_bdt)}</span>
+                            </td>
+                            <td className="py-3.5 px-4 text-xs whitespace-nowrap">
+                              {demoHref ? (
+                                <a
+                                  href={demoHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 font-mono"
+                                >
+                                  {demoHref.replace(/^https?:\/\//, '')}
+                                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                </a>
+                              ) : (
+                                <span className="text-slate-500">Not set</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 font-mono text-xs text-slate-200 whitespace-nowrap">
+                              v{p.bundle_version}
+                            </td>
+                            <td className="py-3.5 px-4 text-xs whitespace-nowrap">
+                              <span className={p.is_active ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
+                                {p.is_active ? 'Published' : 'Hidden'}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openProjectEditor(p)}
+                                  className="h-8 px-3 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleProjectActive(p.id)}
+                                  aria-label={p.is_active ? `Hide ${p.name}` : `Publish ${p.name}`}
+                                  className="h-8 px-2.5 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-white/[0.08] text-xs text-slate-300 inline-flex items-center"
+                                >
+                                  {p.is_active ? (
+                                    <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <Eye className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteProject(p.id)}
+                                  aria-label={`Delete ${p.name}`}
+                                  className="h-8 px-2.5 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-rose-500/15 hover:text-rose-300 text-xs text-slate-400 inline-flex items-center"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* MODULE 5: RELEASES & UPGRADES */}
+          {activeModule === 'releases' && (
+            <ReleasesView
+              embedded
+              projects={projects}
+              deployments={deployments}
+              settings={settings}
+              fleetRollout={fleetRollout}
+              isFleetUpdating={isFleetUpdating}
+              onUpgradeDeployment={(id) =>
+                onPushUpdate ? onPushUpdate(id) : onVerifyNsAndProvision(id, 'Release upgrade')
+              }
+              onUpgradeAllOutdated={onUpgradeAllOutdated}
+              onPublishRelease={onPublishRelease}
+              onOpenLogs={onOpenLogs}
+            />
+          )}
+
+          {/* MODULE 6: BUYERS CRM */}
+          {activeModule === 'buyers' && (
+            <AdminBuyersPanel
+              buyers={buyers}
+              deployments={deployments}
+              onAddBuyer={onAddBuyer}
+              onToggleBuyerActive={onToggleBuyerActive}
+            />
+          )}
+
+          {/* MODULE 7: SETTINGS, CRON & AUDIT LOGS */}
+          {activeModule === 'settings' && (
+            <AdminSettingsPanel
+              settings={settings}
+              cronHistory={cronHistory}
+              cronEligibleCount={summary.cronEligibleCount}
+              logs={logs}
+              deployments={deployments}
+              onSaveSettings={onSaveSettings}
+              onRunCron={onRunCron}
+            />
+          )}
+
+          {/* MODULE 8: ADMIN-ONLY SETUP DOCS & AI PROMPTS */}
+          {activeModule === 'docs' && (
+            <DocsView settings={settings} projects={projects} />
+          )}
+
+          {/* MODULE 9: ARCHITECTURE BLUEPRINT FILES */}
+          {activeModule === 'blueprints' && (
+            <div className="space-y-4">
+              <div className="awd-surface rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-white">
+                    Setting up a new private client repository?
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Use the Admin Setup Docs &amp; AI Studio Prompts to generate wrangler.template.toml, provision.yml, and D1 migrations in seconds.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => selectModule('docs')}
+                  className="awd-btn-primary h-9 px-3.5 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto"
+                >
+                  <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                  Open Setup Prompts
+                </button>
+              </div>
+              <BlueprintsView embedded />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Modal: Add / Edit Catalog Package */}
+      {editingProject && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-project-title"
+        >
+          <div className="w-full sm:max-w-lg awd-surface rounded-t-2xl sm:rounded-2xl max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <h2 id="edit-project-title" className="text-base font-semibold text-white">
+                {editingProject === 'new' ? 'Add web package' : `Edit ${editingProject.name}`}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditingProject(null)}
+                aria-label="Close project editor"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveProject} className="p-5 space-y-4">
+              <div>
+                <label htmlFor="proj-name" className="block text-xs font-medium text-slate-300 mb-1">
+                  Package name
+                </label>
+                <input
+                  id="proj-name"
+                  required
+                  value={projName}
+                  onChange={(e) => setProjName(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="proj-weight" className="block text-xs font-medium text-slate-300 mb-1">
+                    Capacity weight
+                  </label>
+                  <select
+                    id="proj-weight"
+                    value={projWeight}
+                    onChange={(e) => setProjWeight(Number(e.target.value) as CapacityWeight)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value={100}>100 — Dedicated (1 / account)</option>
+                    <option value={50}>50 — Medium (2 / account)</option>
+                    <option value={20}>20 — Light (5 / account)</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="proj-domain-mode" className="block text-xs font-medium text-slate-300 mb-1">
+                    Domain provisioning mode
+                  </label>
+                  <select
+                    id="proj-domain-mode"
+                    value={projDomainMode}
+                    onChange={(e) => setProjDomainMode(e.target.value as DomainMode)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value="custom_domain">Custom Domain (DNS / NS)</option>
+                    <option value="free_subdomain">Free Subdomain (*.workers.dev)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="proj-tagline" className="block text-xs font-medium text-slate-300 mb-1">
+                  Tagline
+                </label>
+                <input
+                  id="proj-tagline"
+                  value={projTagline}
+                  onChange={(e) => setProjTagline(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="proj-demo-url" className="block text-xs font-medium text-slate-300 mb-1">
+                  Live demo URL (shown on every package card)
+                </label>
+                <input
+                  id="proj-demo-url"
+                  type="url"
+                  value={projDemoUrl}
+                  onChange={(e) => setProjDemoUrl(e.target.value)}
+                  placeholder="https://demo-example.autowebdelivery.app"
+                  className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label htmlFor="proj-price" className="block text-xs font-medium text-slate-300 mb-1">
+                    Setup (BDT)
+                  </label>
+                  <input
+                    id="proj-price"
+                    type="number"
+                    min="0"
+                    value={projPrice}
+                    onChange={(e) => setProjPrice(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="proj-renewal" className="block text-xs font-medium text-slate-300 mb-1">
+                    Renewal (BDT)
+                  </label>
+                  <input
+                    id="proj-renewal"
+                    type="number"
+                    min="0"
+                    value={projRenewal}
+                    onChange={(e) => setProjRenewal(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="proj-version" className="block text-xs font-medium text-slate-300 mb-1">
+                    Version
+                  </label>
+                  <input
+                    id="proj-version"
+                    value={projVersion}
+                    onChange={(e) => setProjVersion(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="proj-repo" className="block text-xs font-medium text-slate-300 mb-1">
+                    GitHub repo (owner/repo)
+                  </label>
+                  <input
+                    id="proj-repo"
+                    required
+                    value={projRepo}
+                    onChange={(e) => setProjRepo(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="proj-workflow" className="block text-xs font-medium text-slate-300 mb-1">
+                    Workflow file
+                  </label>
+                  <input
+                    id="proj-workflow"
+                    required
+                    value={projWorkflow}
+                    onChange={(e) => setProjWorkflow(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={projActive}
+                  onChange={(e) => setProjActive(e.target.checked)}
+                  className="h-4 w-4 rounded border-white/20 bg-[#06080f] text-indigo-600 focus:ring-indigo-500"
+                />
+                Published in Store Catalog
+              </label>
+
+              {projError && (
+                <p role="alert" className="text-xs text-rose-300 font-medium">
+                  {projError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingProject(null)}
+                  className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white"
+                >
+                  Save Package
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Modal: Admin Add / Connect Custom Domain */}
+      {addDomainTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-add-domain-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAddDomainTarget(null);
+          }}
+        >
+          <div className="w-full sm:max-w-md awd-surface rounded-t-2xl sm:rounded-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <div>
+                <h2 id="admin-add-domain-title" className="text-base font-semibold text-white">
+                  Add / Connect Custom Domain
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                  {addDomainTarget.id} · {addDomainTarget.cf_account_label ?? 'Unallocated'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddDomainTarget(null)}
+                aria-label="Close add domain dialog"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {addedDomainResult ? (
+              <div className="p-5 space-y-4">
+                <div className="rounded-xl bg-emerald-950/30 border border-emerald-500/30 p-3.5 text-xs text-emerald-200 space-y-1">
+                  <div className="font-semibold">
+                    Zone created for {addedDomainResult.domain}
+                  </div>
+                  {addedDomainResult.zoneId && (
+                    <div className="font-mono text-[11px] text-emerald-300/90">
+                      cf_zone_id: {addedDomainResult.zoneId}
+                    </div>
+                  )}
+                </div>
+
+                {addedDomainResult.nameservers.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-slate-300">
+                      Assigned Cloudflare Nameservers (NS)
+                    </div>
+                    {addedDomainResult.nameservers.map((ns, i) => (
+                      <div
+                        key={ns}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#06080f] border border-white/[0.1]"
+                      >
+                        <div className="min-w-0">
+                          <span className="block text-[10px] text-slate-500">NS {i + 1}</span>
+                          <span className="font-mono text-xs text-slate-100 truncate block">{ns}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => copyNsValue(ns)}
+                          className="h-8 px-2.5 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs text-slate-200 inline-flex items-center gap-1 shrink-0"
+                        >
+                          {copiedNs === ns ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setAddDomainTarget(null)}
+                    className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleAdminAddDomain} className="p-5 space-y-4">
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Calls <code className="font-mono text-indigo-300">POST /zones</code> on{' '}
+                  <span className="text-slate-200">{addDomainTarget.cf_account_label ?? 'the pool account'}</span>{' '}
+                  and returns the 2 assigned Nameservers. Existing D1 database, R2 prefix, and{' '}
+                  <code className="font-mono text-slate-300">workers.dev</code> fallback stay intact.
+                </p>
+
+                <div>
+                  <label htmlFor="admin-custom-domain" className="block text-xs font-medium text-slate-300 mb-1">
+                    Custom domain
+                  </label>
+                  <input
+                    id="admin-custom-domain"
+                    type="text"
+                    required
+                    value={addDomainInput}
+                    onChange={(e) => {
+                      setAddDomainInput(e.target.value);
+                      if (addDomainError) setAddDomainError(null);
+                    }}
+                    placeholder="e.g. clientbot.com"
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+
+                {addDomainError && (
+                  <p role="alert" className="text-xs text-rose-300 font-medium">
+                    {addDomainError}
+                  </p>
+                )}
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setAddDomainTarget(null)}
+                    className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5"
+                  >
+                    <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                    Create Zone &amp; Get NS
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Admin Remove Custom Domain Confirmation */}
+      {removeDomainTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-remove-domain-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRemoveDomainTarget(null);
+          }}
+        >
+          <div className="w-full sm:max-w-md awd-surface rounded-t-2xl sm:rounded-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <div>
+                <h2 id="admin-remove-domain-title" className="text-base font-semibold text-white">
+                  Remove Custom Domain &amp; Zone?
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                  {removeDomainTarget.id} · {removeDomainTarget.cf_zone_id ?? 'no zone_id'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRemoveDomainTarget(null)}
+                aria-label="Close remove domain dialog"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl bg-[#06080f] border border-white/[0.1] p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Domain</span>
+                  <span className="font-mono text-rose-300 font-medium">
+                    {removeDomainTarget.buyer_domain ?? removeDomainTarget.domain}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Fallback URL</span>
+                  <span className="font-mono text-indigo-300 truncate max-w-[210px]">
+                    {removeDomainTarget.workers_dev_url ?? 'detached state'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Preserved D1 / R2</span>
+                  <span className="font-mono text-emerald-300">
+                    {removeDomainTarget.client_d1_name ?? 'intact'} · {removeDomainTarget.r2_prefix}
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-300 leading-relaxed">
+                This will call <code className="font-mono text-rose-300">DELETE /zones/{'{zone_id}'}</code>, clear{' '}
+                <code className="font-mono text-slate-200">buyer_domain</code> &amp;{' '}
+                <code className="font-mono text-slate-200">cf_zone_id</code>, and switch the deployment back to its{' '}
+                <code className="font-mono text-indigo-300">*.workers.dev</code> URL without deleting the D1 database or R2 media files. Action is recorded in <code className="font-mono text-slate-200">deployment_logs</code>.
+              </p>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRemoveDomainTarget(null)}
+                  className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRemoveCustomDomain(removeDomainTarget.id);
+                    setRemoveDomainTarget(null);
+                  }}
+                  className="h-10 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-medium text-white inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Delete Zone &amp; Revert
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

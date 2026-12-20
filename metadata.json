@@ -1,0 +1,6 @@
+{
+  "name": "Auto Web Delivery",
+  "description": "Payment-gated auto-provisioning SaaS control panel designed for Cloudflare Workers (Hono v5), D1, Centralized Master R2, and Best-Fit account packing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
