@@ -17,7 +17,7 @@ not_found_handling = "single-page-application"
 [[d1_databases]]
 binding = "DB"
 database_name = "zx-studio"
-database_id = "03f618ba-098e-4dac-af1a-b4e5a7a1a2fb"
+database_id = "5e5a4eea-5e1f-485e-b3a3-7c2f002fedf7"
 migrations_dir = "migrations"
 
 # R2 bucket for uploaded branding assets & centralized site media prefixes
