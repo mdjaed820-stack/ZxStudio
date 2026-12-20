@@ -1,0 +1,46 @@
+# Cloudflare Workers Configuration — Auto Web Delivery (zxstudio)
+# Deploy via Cloudflare Workers Git Integration or `wrangler deploy`.
+# Never commit secrets here; configure them in Cloudflare Dashboard or via `wrangler secret put <NAME>`.
+
+name = "zxstudio"
+main = "worker/index.ts"
+compatibility_date = "2025-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Vite SPA static assets served alongside the Hono API Worker
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+# D1 database (apply schema with `wrangler d1 migrations apply zxstudio-db --remote`)
+[[d1_databases]]
+binding = "DB"
+database_name = "zxstudio-db"
+database_id = "YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# R2 bucket for uploaded branding assets & centralized site media prefixes
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "zxstudio-assets"
+
+# Non-secret environment variables
+[vars]
+NS_DEADLINE_HOURS = "72"
+PAYMENT_GATEWAY_URL = "https://pay.takapulse.app"
+
+# Cron Trigger: Runs every 6 hours to clean up abandoned pending zones
+# and auto-suspend expired subscriptions.
+[triggers]
+crons = ["0 */6 * * *"]
+
+# Required Worker Secrets (set via Cloudflare Dashboard or `wrangler secret put`):
+# - MASTER_ENCRYPTION_KEY          (32-byte base64 key for AES-256-GCM encryption at rest)
+# - GITHUB_DISPATCH_TOKEN          (fine-grained token scoped to actions:write on template repos)
+# - ADMIN_API_SECRET               (server-side admin API authorization secret)
+# - SESSION_SECRET                 (random 32-byte HMAC-SHA256 signing key for sessions)
+# - PAYMENT_GATEWAY_API_KEY        (TakaPulse X-API-Key for checkout creation)
+# - PAYMENT_GATEWAY_WEBHOOK_SECRET (HMAC-SHA256 secret for verifying payment webhooks)
+# - GOOGLE_CLIENT_ID               (optional env fallback; can also be configured in Admin Settings)
+# - GOOGLE_CLIENT_SECRET           (optional env fallback; can also be encrypted in Admin Settings)

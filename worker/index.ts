@@ -3229,9 +3229,44 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
   return { cleanedZones, suspendedExpired };
 }
 
+// ===========================================================================
+// API 404 GUARD & STATIC ASSETS SPA FALLBACK
+// Non-/api/* requests fall back to Cloudflare Static Assets (./dist)
+// ===========================================================================
+
+app.all('/api/*', (c: AppContext) => {
+  return c.json({ error: 'API route not found.' }, 404);
+});
+
+app.all('*', async (c: AppContext) => {
+  if (c.env.ASSETS) {
+    const assetResponse = await c.env.ASSETS.fetch(c.req.raw);
+    return new Response(assetResponse.body, assetResponse);
+  }
+  return c.text('Static assets binding (ASSETS) is not configured.', 404);
+});
+
+function normalizeEnvBindings(env: HonoAppEnv['Bindings']): HonoAppEnv['Bindings'] {
+  return {
+    ...env,
+    MASTER_DB: env.MASTER_DB ?? env.DB!,
+    MASTER_R2: env.MASTER_R2 ?? env.R2!,
+  };
+}
+
 export default {
-  fetch: app.fetch,
-  async scheduled(_controller: unknown, env: HonoAppEnv['Bindings'], ctx: { waitUntil(p: Promise<unknown>): void }) {
-    ctx.waitUntil(runMaintenanceCron(env));
+  async fetch(
+    request: Request,
+    env: HonoAppEnv['Bindings'],
+    ctx?: Parameters<typeof app.fetch>[2]
+  ) {
+    return app.fetch(request, normalizeEnvBindings(env), ctx);
+  },
+  async scheduled(
+    _controller: unknown,
+    env: HonoAppEnv['Bindings'],
+    ctx: { waitUntil(p: Promise<unknown>): void }
+  ) {
+    ctx.waitUntil(runMaintenanceCron(normalizeEnvBindings(env)));
   },
 };

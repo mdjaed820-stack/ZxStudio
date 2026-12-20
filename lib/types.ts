@@ -274,7 +274,14 @@ export interface R2BucketLike {
   } | null>;
 }
 
+export interface FetcherLike {
+  fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>;
+}
+
 export interface WorkerBindings {
+  ASSETS?: FetcherLike;
+  DB?: D1DatabaseLike;
+  R2?: R2BucketLike;
   MASTER_DB: D1DatabaseLike;
   MASTER_R2: R2BucketLike;
   MASTER_ENCRYPTION_KEY: string; // Base64-encoded 32-byte AES-GCM master key
