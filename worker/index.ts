@@ -50,6 +50,8 @@ import {
   type CfAccountPurpose,
   type CfAccountRecord,
   type CfAccountStatus,
+  type D1DatabaseLike,
+  type D1PreparedLike,
   type DomainMode,
   type HonoAppEnv,
   type LogLevel,
@@ -159,8 +161,90 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return out;
 }
 
-let schemaEnsured = false;
-let schemaEnsurePromise: Promise<void> | null = null;
+let schemaReady = false;
+
+const RAW_DB_BY_WRAPPED = new WeakMap<object, D1DatabaseLike>();
+const RAW_STMT_BY_WRAPPED = new WeakMap<object, D1PreparedLike>();
+
+function unwrapD1(db: D1DatabaseLike): D1DatabaseLike {
+  return RAW_DB_BY_WRAPPED.get(db) ?? db;
+}
+
+function isSchemaMismatchError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return msg.includes('no such table') || msg.includes('no such column');
+}
+
+async function runWithSchemaRetry<T>(
+  rawDb: D1DatabaseLike,
+  attempt: () => Promise<T>,
+  retryAttempt: () => Promise<T> = attempt
+): Promise<T> {
+  try {
+    return await attempt();
+  } catch (err) {
+    if (!isSchemaMismatchError(err)) {
+      throw err;
+    }
+    schemaReady = false;
+    await ensureSchema(rawDb, true);
+    return await retryAttempt();
+  }
+}
+
+function wrapPreparedStatement(
+  rawDb: D1DatabaseLike,
+  nativeStmt: D1PreparedLike,
+  rebuildNative: () => D1PreparedLike
+): D1PreparedLike {
+  const wrapped: D1PreparedLike = {
+    bind(...values: unknown[]) {
+      const boundNative = nativeStmt.bind(...values);
+      return wrapPreparedStatement(rawDb, boundNative, () => rebuildNative().bind(...values));
+    },
+    first<T = Record<string, unknown>>(colName?: string) {
+      return runWithSchemaRetry(
+        rawDb,
+        () => (colName !== undefined ? nativeStmt.first<T>(colName) : nativeStmt.first<T>()),
+        () => (colName !== undefined ? rebuildNative().first<T>(colName) : rebuildNative().first<T>())
+      );
+    },
+    all<T = Record<string, unknown>>() {
+      return runWithSchemaRetry(
+        rawDb,
+        () => nativeStmt.all<T>(),
+        () => rebuildNative().all<T>()
+      );
+    },
+    run() {
+      return runWithSchemaRetry(
+        rawDb,
+        () => nativeStmt.run(),
+        () => rebuildNative().run()
+      );
+    },
+  };
+  RAW_STMT_BY_WRAPPED.set(wrapped, nativeStmt);
+  return wrapped;
+}
+
+function wrapD1WithSchemaRetry(db: D1DatabaseLike): D1DatabaseLike {
+  if (RAW_DB_BY_WRAPPED.has(db)) {
+    return db;
+  }
+  const wrapped: D1DatabaseLike = {
+    prepare(query: string) {
+      const nativeStmt = db.prepare(query);
+      return wrapPreparedStatement(db, nativeStmt, () => db.prepare(query));
+    },
+    batch(statements: D1PreparedLike[]) {
+      const nativeStatements = statements.map((stmt) => RAW_STMT_BY_WRAPPED.get(stmt) ?? stmt);
+      return runWithSchemaRetry(db, () => db.batch(nativeStatements));
+    },
+  };
+  RAW_DB_BY_WRAPPED.set(wrapped, db);
+  return wrapped;
+}
 
 const ALLOWED_SCHEMA_TABLES = new Set([
   'settings',
@@ -216,17 +300,18 @@ async function safeCreateIndex(
  * Master Control Panel exists without ever running DROP TABLE, DELETE, or seed INSERTs.
  */
 async function ensureSchema(
-  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+  dbInput: HonoAppEnv['Bindings']['MASTER_DB'] | undefined,
+  force = false
 ): Promise<void> {
-  if (!db) {
+  if (!dbInput) {
     throw new Error(
       'D1 database binding (DB / MASTER_DB) is not configured in Cloudflare Workers.'
     );
   }
-  if (schemaEnsured) return;
-  if (schemaEnsurePromise) return schemaEnsurePromise;
+  if (schemaReady && !force) return;
 
-  schemaEnsurePromise = (async () => {
+  const db = unwrapD1(dbInput);
+  try {
     // 1. Create all core tables (exact schema, CREATE TABLE IF NOT EXISTS only)
     await db
       .prepare(
@@ -554,13 +639,11 @@ async function ensureSchema(
       await safeCreateIndex(db, sql);
     }
 
-    schemaEnsured = true;
-  })().catch((err) => {
-    schemaEnsurePromise = null;
+    schemaReady = true;
+  } catch (err) {
+    schemaReady = false;
     throw err;
-  });
-
-  return schemaEnsurePromise;
+  }
 }
 
 async function ensureSettingsTable(
@@ -6326,9 +6409,10 @@ app.all('*', async (c: AppContext) => {
 });
 
 function normalizeEnvBindings(env: HonoAppEnv['Bindings']): HonoAppEnv['Bindings'] {
+  const rawDb = env.MASTER_DB ?? env.DB;
   return {
     ...env,
-    MASTER_DB: env.MASTER_DB ?? env.DB!,
+    MASTER_DB: (rawDb ? wrapD1WithSchemaRetry(rawDb) : undefined) as HonoAppEnv['Bindings']['MASTER_DB'],
     MASTER_R2: env.MASTER_R2 ?? env.R2!,
   };
 }
