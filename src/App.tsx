@@ -4,7 +4,7 @@
  */
 
 import { ShieldAlert } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { isSafeBrandAssetUrl, type CatalogProject, type DeploymentRecord } from '../lib/types';
 import { AdminLoginView } from './components/AdminLoginView';
 import { AdminView, type AdminModule } from './components/AdminView';
@@ -43,7 +43,9 @@ export default function App() {
   const [isAdminSession, setIsAdminSession] = useState<boolean>(false);
   const [adminSessionChecked, setAdminSessionChecked] = useState<boolean>(false);
   const [adminSetupRequired, setAdminSetupRequired] = useState<boolean>(false);
+  const [adminSessionError, setAdminSessionError] = useState<string | null>(null);
   const [isLiveBackend, setIsLiveBackend] = useState<boolean>(false);
+  const adminAuthenticatedRef = useRef<boolean>(false);
   const [orderModalProject, setOrderModalProject] = useState<CatalogProject | null>(null);
   const [orderModalOpen, setOrderModalOpen] = useState(false);
   const [supportModalOpen, setSupportModalOpen] = useState(false);
@@ -62,15 +64,26 @@ export default function App() {
     let active = true;
     fetch('/api/admin/session', { credentials: 'include' })
       .then(async (res) => {
-        const ct = res.headers.get('content-type') ?? '';
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
         if (!ct.includes('application/json')) return null;
-        return (await res.json()) as { authenticated?: boolean; setup_required?: boolean };
+        return (await res.json()) as {
+          authenticated?: boolean;
+          setup_required?: boolean;
+          error?: string;
+        };
       })
       .then((data) => {
         if (!active || !data) return;
         setIsLiveBackend(true);
-        setIsAdminSession(Boolean(data.authenticated));
+        // Never allow an in-flight initial check to overwrite a just-completed claim/login
+        if (adminAuthenticatedRef.current) return;
+        const authed = Boolean(data.authenticated);
+        if (authed) {
+          adminAuthenticatedRef.current = true;
+        }
+        setIsAdminSession(authed);
         setAdminSetupRequired(Boolean(data.setup_required));
+        setAdminSessionError(data.error ?? null);
       })
       .catch(() => {
         // Static Vite preview without Worker backend stays fail-closed until AdminLoginView succeeds
@@ -116,13 +129,18 @@ export default function App() {
   };
 
   const handleAdminLoginSuccess = () => {
+    adminAuthenticatedRef.current = true;
     setIsAdminSession(true);
     setAdminSetupRequired(false);
+    setAdminSessionError(null);
+    setAdminSessionChecked(true);
     store.showNotice('success', 'Signed in to Admin Control Panel.');
   };
 
   const handleAdminLogout = () => {
+    adminAuthenticatedRef.current = false;
     setIsAdminSession(false);
+    setAdminSetupRequired(false);
     fetch('/api/admin/logout', {
       method: 'POST',
       credentials: 'include',
@@ -305,6 +323,7 @@ export default function App() {
             settings={store.settings}
             setupRequired={adminSetupRequired}
             isLiveBackend={isLiveBackend}
+            initialError={adminSessionError}
             onLoginSuccess={handleAdminLoginSuccess}
             onReturnStore={() => navigate('/')}
           />

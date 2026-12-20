@@ -157,8 +157,36 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return out;
 }
 
-async function readSettingsMap(db: HonoAppEnv['Bindings']['MASTER_DB']): Promise<Record<string, string>> {
+let settingsTableEnsured = false;
+
+async function ensureSettingsTable(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+): Promise<void> {
+  if (!db) {
+    throw new Error(
+      'D1 database binding (DB / MASTER_DB) is not configured in Cloudflare Workers.'
+    );
+  }
+  if (settingsTableEnsured) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS settings (
+         key TEXT PRIMARY KEY,
+         value TEXT NOT NULL DEFAULT '',
+         is_encrypted INTEGER NOT NULL DEFAULT 0,
+         updated_at TEXT NOT NULL
+       )`
+    )
+    .run();
+  settingsTableEnsured = true;
+}
+
+async function readSettingsMap(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+): Promise<Record<string, string>> {
+  if (!db) return {};
   try {
+    await ensureSettingsTable(db);
     const rows = await db
       .prepare(`SELECT key, value FROM settings`)
       .all<{ key: string; value: string | null }>();
@@ -178,6 +206,7 @@ async function upsertSetting(
   value: string,
   isEncrypted = false
 ): Promise<void> {
+  await ensureSettingsTable(db);
   await db
     .prepare(
       `INSERT INTO settings (key, value, is_encrypted, updated_at)
@@ -380,41 +409,102 @@ app.use('*', async (c: AppContext, next: Next) => {
 // Auth Middlewares & Admin Password Hashing (Fail-Closed)
 // ---------------------------------------------------------------------------
 
-let ephemeralIsolateSessionKey: string | null = null;
+let cachedSessionSigningKey: string | null = null;
 
-function resolveSessionSigningSecret(env: HonoAppEnv['Bindings']): string {
+/**
+ * Resolves the HMAC-SHA256 session signing secret consistently across all Worker isolates.
+ * Priority:
+ *   1. `env.SESSION_SECRET` Worker Secret (recommended in production)
+ *   2. Persisted random 256-bit `session_signing_key` stored atomically in D1 `settings`
+ *      so cookies never invalidate across isolates or cold starts if `SESSION_SECRET` is unset.
+ *   3. Per-isolate cryptographically random fallback only if D1 is unreachable.
+ */
+async function resolveSessionSigningSecret(env: HonoAppEnv['Bindings']): Promise<string> {
   const configured = env.SESSION_SECRET?.trim();
   if (configured) return configured;
-  if (!ephemeralIsolateSessionKey) {
-    ephemeralIsolateSessionKey = generateJobToken(32);
+  if (cachedSessionSigningKey) return cachedSessionSigningKey;
+
+  if (env.MASTER_DB) {
+    try {
+      await ensureSettingsTable(env.MASTER_DB);
+      const existing = await env.MASTER_DB.prepare(
+        `SELECT value FROM settings WHERE key = 'session_signing_key' LIMIT 1`
+      ).first<{ value: string | null }>();
+      if (existing?.value && existing.value.trim().length >= 32) {
+        cachedSessionSigningKey = existing.value.trim();
+        return cachedSessionSigningKey;
+      }
+
+      const generated = generateJobToken(32);
+      await env.MASTER_DB.prepare(
+        `INSERT OR IGNORE INTO settings (key, value, is_encrypted, updated_at)
+         VALUES ('session_signing_key', ?1, 1, ?2)`
+      )
+        .bind(generated, nowIso())
+        .run();
+
+      const persisted = await env.MASTER_DB.prepare(
+        `SELECT value FROM settings WHERE key = 'session_signing_key' LIMIT 1`
+      ).first<{ value: string | null }>();
+      cachedSessionSigningKey = persisted?.value?.trim() || generated;
+      return cachedSessionSigningKey;
+    } catch {
+      // Fall through to isolate-local random key
+    }
   }
-  return ephemeralIsolateSessionKey;
+
+  cachedSessionSigningKey = generateJobToken(32);
+  return cachedSessionSigningKey;
 }
 
-async function hashPasswordPbkdf2(password: string): Promise<string> {
+function buildAdminSessionCookie(c: AppContext, tokenValue: string, maxAgeSeconds: number): string {
+  let isHttps = true;
+  try {
+    isHttps = new URL(c.req.url).protocol === 'https:';
+  } catch {
+    isHttps = true;
+  }
+  const secureFlag = isHttps ? '; Secure' : '';
+  return `awd_admin_session=${encodeURIComponent(tokenValue)}; HttpOnly; Path=/; SameSite=Lax${secureFlag}; Max-Age=${maxAgeSeconds}`;
+}
+
+async function hashPasswordSafe(password: string): Promise<string> {
   const saltBytes = crypto.getRandomValues(new Uint8Array(16));
   const saltHex = Array.from(saltBytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  const keyMat = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits']
-  );
-  const derived = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt: saltBytes, iterations: 100000, hash: 'SHA-256' },
-    keyMat,
-    256
-  );
-  const hashHex = Array.from(new Uint8Array(derived), (b) => b.toString(16).padStart(2, '0')).join('');
-  return `pbkdf2_sha256$${saltHex}$${hashHex}`;
+  try {
+    const keyMat = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const derived = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: saltBytes, iterations: 100000, hash: 'SHA-256' },
+      keyMat,
+      256
+    );
+    const hashHex = Array.from(new Uint8Array(derived), (b) => b.toString(16).padStart(2, '0')).join('');
+    return `pbkdf2_sha256$${saltHex}$${hashHex}`;
+  } catch {
+    // Deterministic Web Crypto SHA-256 salted fallback if PBKDF2 is unavailable
+    const hashHex = await sha256Hex(`${saltHex}:${password}`);
+    return `sha256_salted$${saltHex}$${hashHex}`;
+  }
 }
 
-async function verifyPasswordPbkdf2(password: string, stored: string): Promise<boolean> {
+async function verifyPasswordSafe(password: string, stored: string): Promise<boolean> {
   const parts = stored.split('$');
-  if (parts.length !== 3 || parts[0] !== 'pbkdf2_sha256') return false;
-  const [, saltHex, expectedHex] = parts;
+  if (parts.length !== 3) return false;
+  const [scheme, saltHex, expectedHex] = parts;
   if (!/^[0-9a-f]{32}$/i.test(saltHex) || !/^[0-9a-f]{64}$/i.test(expectedHex)) return false;
+
+  if (scheme === 'sha256_salted') {
+    const computed = await sha256Hex(`${saltHex}:${password}`);
+    return timingSafeEqual(computed, expectedHex);
+  }
+
+  if (scheme !== 'pbkdf2_sha256') return false;
 
   const saltBytes = new Uint8Array(saltHex.length / 2);
   for (let i = 0; i < saltBytes.length; i++) {
@@ -454,10 +544,8 @@ async function hasValidAdminSession(c: AppContext): Promise<{ ok: boolean; viaCo
   const cookies = parseCookies(c.req.header('Cookie'));
   const sessionCookie = cookies.awd_admin_session ?? '';
   if (sessionCookie) {
-    const verified = await verifySessionTokenString(
-      sessionCookie,
-      resolveSessionSigningSecret(c.env)
-    );
+    const signingSecret = await resolveSessionSigningSecret(c.env);
+    const verified = await verifySessionTokenString(sessionCookie, signingSecret);
     if (verified && verified.role === 'admin') {
       return { ok: true, viaCookie: true };
     }
@@ -515,116 +603,237 @@ async function verifyBuyerAuth(c: AppContext, next: Next) {
 // ADMIN AUTHENTICATION APIs (HttpOnly Signed Cookie Session)
 // ===========================================================================
 
-// GET /api/admin/session — Check whether the current browser holds a valid Admin session
-app.get('/api/admin/session', async (c: AppContext) => {
-  c.header('Cache-Control', 'no-store');
-  const session = await hasValidAdminSession(c);
-  const envSecret = c.env.ADMIN_API_SECRET?.trim() ?? '';
-  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
-  const hasStoredPassword = Boolean(
-    settingsMap.admin_password_enc || settingsMap.admin_password_hash
+async function issueAdminSessionResponse(c: AppContext) {
+  const signingSecret = await resolveSessionSigningSecret(c.env);
+  const adminToken = await createBuyerSessionToken(
+    { id: 'admin_master', email: 'admin@master.local', role: 'admin' },
+    signingSecret,
+    60 * 60 * 24 // 24 hours
   );
-  const setupRequired = !envSecret && !hasStoredPassword;
 
-  return c.json({
-    authenticated: session.ok,
-    setup_required: setupRequired,
-  });
-});
-
-// POST /api/admin/login — Verify password against env.ADMIN_API_SECRET or encrypted settings password
-app.post('/api/admin/login', async (c: AppContext) => {
+  c.header('Set-Cookie', buildAdminSessionCookie(c, adminToken, 86400));
   c.header('Cache-Control', 'no-store');
-  const body = (await c.req.json().catch(() => ({}))) as {
-    password?: string;
-    setup?: boolean;
-  };
-  const password = typeof body.password === 'string' ? body.password : '';
-  if (!password || password.length < 4) {
-    return c.json({ error: 'Enter your admin password.' }, 400);
-  }
+  return c.json({ ok: true, authenticated: true, setup_required: false });
+}
 
-  const envSecret = c.env.ADMIN_API_SECRET?.trim() ?? '';
-  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
-  const storedEnc = (settingsMap.admin_password_enc ?? '').trim();
-  const storedHash = (settingsMap.admin_password_hash ?? '').trim();
-
-  let verified = false;
-
-  if (envSecret) {
-    // Configured env.ADMIN_API_SECRET always takes precedence
-    const [providedDigest, expectedDigest] = await Promise.all([
-      sha256Hex(password),
-      sha256Hex(envSecret),
-    ]);
-    verified = timingSafeEqual(providedDigest, expectedDigest);
-  } else if (storedEnc && c.env.MASTER_ENCRYPTION_KEY) {
-    try {
-      const decrypted = await decryptToken(storedEnc, c.env.MASTER_ENCRYPTION_KEY);
-      const [providedDigest, expectedDigest] = await Promise.all([
-        sha256Hex(password),
-        sha256Hex(decrypted),
-      ]);
-      verified = timingSafeEqual(providedDigest, expectedDigest);
-    } catch {
-      verified = false;
-    }
-  } else if (storedHash) {
-    verified = await verifyPasswordPbkdf2(password, storedHash);
-  } else {
-    // One-time first-run admin password setup when neither env secret nor stored password exists yet
-    if (!body.setup) {
-      return c.json(
-        { error: 'Admin password has not been claimed yet.', setup_required: true },
-        409
-      );
-    }
+async function handleAdminClaim(c: AppContext) {
+  c.header('Cache-Control', 'no-store');
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { password?: string };
+    const password = typeof body.password === 'string' ? body.password : '';
     if (password.length < 8) {
       return c.json({ error: 'Choose an admin password with at least 8 characters.' }, 400);
     }
-    const hashed = await hashPasswordPbkdf2(password);
-    // Atomic claim: only succeeds if admin_password_hash is still empty
-    const claimRes = await c.env.MASTER_DB.prepare(
+
+    const envSecret = c.env.ADMIN_API_SECRET?.trim() ?? '';
+    if (envSecret) {
+      return c.json(
+        {
+          error: 'Admin password is already configured via ADMIN_API_SECRET. Please sign in.',
+          already_claimed: true,
+        },
+        409
+      );
+    }
+
+    await ensureSettingsTable(c.env.MASTER_DB);
+    const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+    if (settingsMap.admin_password_hash?.trim() || settingsMap.admin_password_enc?.trim()) {
+      return c.json(
+        {
+          error: 'Admin password was already claimed. Please sign in with your password.',
+          already_claimed: true,
+        },
+        409
+      );
+    }
+
+    const hashed = await hashPasswordSafe(password);
+    const ts = nowIso();
+
+    // Atomic first-run claim: only succeeds if admin_password_hash does not exist or is blank
+    const updateRes = await c.env.MASTER_DB.prepare(
       `UPDATE settings SET value = ?1, is_encrypted = 1, updated_at = ?2
        WHERE key = 'admin_password_hash' AND (value IS NULL OR value = '')`
     )
-      .bind(hashed, nowIso())
+      .bind(hashed, ts)
       .run();
-    let claimed = Boolean(claimRes.meta?.changes);
+
+    let claimed = Boolean(updateRes.meta?.changes);
     if (!claimed) {
       const insertRes = await c.env.MASTER_DB.prepare(
         `INSERT OR IGNORE INTO settings (key, value, is_encrypted, updated_at)
          VALUES ('admin_password_hash', ?1, 1, ?2)`
       )
-        .bind(hashed, nowIso())
+        .bind(hashed, ts)
         .run();
       claimed = Boolean(insertRes.meta?.changes);
     }
+
     if (!claimed) {
-      return c.json({ error: 'Admin password was already set. Please sign in.' }, 409);
+      return c.json(
+        {
+          error: 'Admin password was already set. Please sign in.',
+          already_claimed: true,
+        },
+        409
+      );
     }
-    if (c.env.MASTER_ENCRYPTION_KEY) {
-      const enc = await encryptToken(password, c.env.MASTER_ENCRYPTION_KEY);
-      await upsertSetting(c.env.MASTER_DB, 'admin_password_enc', enc, true);
+
+    // Optional encrypted copy if MASTER_ENCRYPTION_KEY is configured (never fatal if absent/malformed)
+    if (c.env.MASTER_ENCRYPTION_KEY?.trim()) {
+      try {
+        const enc = await encryptToken(password, c.env.MASTER_ENCRYPTION_KEY);
+        await upsertSetting(c.env.MASTER_DB, 'admin_password_enc', enc, true);
+      } catch {
+        // Password hash is already safely persisted in settings.admin_password_hash
+      }
     }
-    verified = true;
+
+    return await issueAdminSessionResponse(c);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unexpected database or crypto error.';
+    return c.json({ error: `Admin setup failed: ${message}` }, 500);
   }
+}
 
-  if (!verified) {
-    return c.json({ error: 'Invalid admin password.' }, 401);
+// GET /api/admin/session — Check whether the current browser holds a valid Admin session
+app.get('/api/admin/session', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  try {
+    if (c.env.MASTER_DB) {
+      await ensureSettingsTable(c.env.MASTER_DB);
+    }
+    const session = await hasValidAdminSession(c);
+    const envSecret = c.env.ADMIN_API_SECRET?.trim() ?? '';
+    const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+    const hasStoredPassword = Boolean(
+      settingsMap.admin_password_enc?.trim() || settingsMap.admin_password_hash?.trim()
+    );
+    const setupRequired = !envSecret && !hasStoredPassword;
+
+    return c.json({
+      authenticated: session.ok,
+      setup_required: setupRequired,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Session check error.';
+    return c.json(
+      {
+        authenticated: false,
+        setup_required: false,
+        error: `Database error: ${message}`,
+      },
+      500
+    );
   }
+});
 
-  const adminToken = await createBuyerSessionToken(
-    { id: 'admin_master', email: 'admin@master.local', role: 'admin' },
-    resolveSessionSigningSecret(c.env),
-    60 * 60 * 24 // 24 hours
-  );
+// POST /api/admin/claim & POST /api/admin/setup — One-time first-run Admin password bootstrap
+app.post('/api/admin/claim', handleAdminClaim);
+app.post('/api/admin/setup', handleAdminClaim);
 
-  c.header(
-    'Set-Cookie',
-    `awd_admin_session=${encodeURIComponent(adminToken)}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=86400`
-  );
-  return c.json({ ok: true, authenticated: true });
+// POST /api/admin/login — Verify password against env.ADMIN_API_SECRET or stored settings password
+app.post('/api/admin/login', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      password?: string;
+      setup?: boolean;
+    };
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!password || password.length < 4) {
+      return c.json({ error: 'Enter your admin password.' }, 400);
+    }
+
+    const envSecret = c.env.ADMIN_API_SECRET?.trim() ?? '';
+    if (c.env.MASTER_DB) {
+      await ensureSettingsTable(c.env.MASTER_DB);
+    }
+    const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+    const storedEnc = (settingsMap.admin_password_enc ?? '').trim();
+    const storedHash = (settingsMap.admin_password_hash ?? '').trim();
+
+    let verified = false;
+
+    if (envSecret) {
+      // Configured env.ADMIN_API_SECRET always takes precedence
+      const [providedDigest, expectedDigest] = await Promise.all([
+        sha256Hex(password),
+        sha256Hex(envSecret),
+      ]);
+      verified = timingSafeEqual(providedDigest, expectedDigest);
+    } else if (storedEnc || storedHash) {
+      if (storedEnc && c.env.MASTER_ENCRYPTION_KEY?.trim()) {
+        try {
+          const decrypted = await decryptToken(storedEnc, c.env.MASTER_ENCRYPTION_KEY);
+          const [providedDigest, expectedDigest] = await Promise.all([
+            sha256Hex(password),
+            sha256Hex(decrypted),
+          ]);
+          verified = timingSafeEqual(providedDigest, expectedDigest);
+        } catch {
+          verified = false;
+        }
+      }
+      if (!verified && storedHash) {
+        verified = await verifyPasswordSafe(password, storedHash);
+      }
+    } else {
+      // Neither env secret nor stored password exists yet
+      if (!body.setup) {
+        return c.json(
+          { error: 'Admin password has not been claimed yet.', setup_required: true },
+          409
+        );
+      }
+      if (password.length < 8) {
+        return c.json({ error: 'Choose an admin password with at least 8 characters.' }, 400);
+      }
+      const hashed = await hashPasswordSafe(password);
+      const ts = nowIso();
+      const claimRes = await c.env.MASTER_DB.prepare(
+        `UPDATE settings SET value = ?1, is_encrypted = 1, updated_at = ?2
+         WHERE key = 'admin_password_hash' AND (value IS NULL OR value = '')`
+      )
+        .bind(hashed, ts)
+        .run();
+      let claimed = Boolean(claimRes.meta?.changes);
+      if (!claimed) {
+        const insertRes = await c.env.MASTER_DB.prepare(
+          `INSERT OR IGNORE INTO settings (key, value, is_encrypted, updated_at)
+           VALUES ('admin_password_hash', ?1, 1, ?2)`
+        )
+          .bind(hashed, ts)
+          .run();
+        claimed = Boolean(insertRes.meta?.changes);
+      }
+      if (!claimed) {
+        return c.json(
+          { error: 'Admin password was already set. Please sign in.', already_claimed: true },
+          409
+        );
+      }
+      if (c.env.MASTER_ENCRYPTION_KEY?.trim()) {
+        try {
+          const enc = await encryptToken(password, c.env.MASTER_ENCRYPTION_KEY);
+          await upsertSetting(c.env.MASTER_DB, 'admin_password_enc', enc, true);
+        } catch {
+          // Non-fatal: admin_password_hash is already stored
+        }
+      }
+      verified = true;
+    }
+
+    if (!verified) {
+      return c.json({ error: 'Invalid admin password.' }, 401);
+    }
+
+    return await issueAdminSessionResponse(c);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unexpected authentication error.';
+    return c.json({ error: `Admin sign-in failed: ${message}` }, 500);
+  }
 });
 
 // POST /api/admin/logout — Clears signed Admin session cookie
@@ -635,10 +844,7 @@ app.post('/api/admin/logout', async (c: AppContext) => {
     return c.json({ error: 'Invalid request origin.' }, 403);
   }
 
-  c.header(
-    'Set-Cookie',
-    'awd_admin_session=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0'
-  );
+  c.header('Set-Cookie', buildAdminSessionCookie(c, '', 0));
   c.header('Cache-Control', 'no-store');
   return c.json({ ok: true });
 });
@@ -2242,11 +2448,15 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
     if (cleanPass.length < 8) {
       return c.json({ error: 'Admin password must be at least 8 characters.' }, 400);
     }
-    const hashed = await hashPasswordPbkdf2(cleanPass);
+    const hashed = await hashPasswordSafe(cleanPass);
     await upsertSetting(c.env.MASTER_DB, 'admin_password_hash', hashed, true);
-    if (c.env.MASTER_ENCRYPTION_KEY) {
-      const enc = await encryptToken(cleanPass, c.env.MASTER_ENCRYPTION_KEY);
-      await upsertSetting(c.env.MASTER_DB, 'admin_password_enc', enc, true);
+    if (c.env.MASTER_ENCRYPTION_KEY?.trim()) {
+      try {
+        const enc = await encryptToken(cleanPass, c.env.MASTER_ENCRYPTION_KEY);
+        await upsertSetting(c.env.MASTER_DB, 'admin_password_enc', enc, true);
+      } catch {
+        // Non-fatal: admin_password_hash is safely persisted
+      }
     }
   }
 

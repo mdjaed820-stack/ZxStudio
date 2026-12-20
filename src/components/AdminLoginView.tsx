@@ -1,11 +1,12 @@
 import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { isSafeBrandAssetUrl, type SystemSettings } from '../../lib/types';
 
 interface AdminLoginViewProps {
   settings: SystemSettings;
   setupRequired: boolean;
   isLiveBackend: boolean;
+  initialError?: string | null;
   onLoginSuccess: () => void;
   onReturnStore: () => void;
 }
@@ -51,6 +52,7 @@ export function AdminLoginView({
   settings,
   setupRequired,
   isLiveBackend,
+  initialError = null,
   onLoginSuccess,
   onReturnStore,
 }: AdminLoginViewProps) {
@@ -58,7 +60,7 @@ export function AdminLoginView({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError);
   const [isSetupMode, setIsSetupMode] = useState<boolean>(() => {
     if (isLiveBackend) return setupRequired;
     if (setupRequired) return true;
@@ -68,6 +70,18 @@ export function AdminLoginView({
       return false;
     }
   });
+
+  useEffect(() => {
+    if (isLiveBackend) {
+      setIsSetupMode(setupRequired);
+    }
+  }, [isLiveBackend, setupRequired]);
+
+  useEffect(() => {
+    if (initialError) {
+      setError(initialError);
+    }
+  }, [initialError]);
 
   const brandName = settings.site_name || 'Auto Web Delivery';
   const safeLogo = isSafeBrandAssetUrl(settings.logo_url) ? settings.logo_url : null;
@@ -94,7 +108,8 @@ export function AdminLoginView({
 
     setBusy(true);
     try {
-      const res = await fetch('/api/admin/login', {
+      const endpoint = isSetupMode ? '/api/admin/claim' : '/api/admin/login';
+      const res = await fetch(endpoint, {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -107,29 +122,52 @@ export function AdminLoginView({
         }),
       });
 
-      const contentType = res.headers.get('content-type') ?? '';
+      const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
       if (contentType.includes('application/json')) {
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
+          authenticated?: boolean;
           error?: string;
           setup_required?: boolean;
+          already_claimed?: boolean;
         };
-        if (res.ok && data.ok) {
+        if (res.ok && (data.ok || data.authenticated)) {
           setPassword('');
           setConfirmPassword('');
           onLoginSuccess();
           return;
         }
-        if (data.setup_required) {
-          setIsSetupMode(true);
-          setError('First-time setup: create your admin password to lock and access this panel.');
+        if (data.already_claimed) {
+          setIsSetupMode(false);
+          setConfirmPassword('');
+          setError(data.error ?? 'Admin password was already claimed. Please sign in.');
           return;
         }
-        setError(data.error ?? 'Invalid admin password.');
+        if (data.setup_required) {
+          setIsSetupMode(true);
+          setError(
+            data.error ?? 'First-time setup: create your admin password to lock and access this panel.'
+          );
+          return;
+        }
+        setError(data.error ?? `Authentication failed (HTTP ${res.status}).`);
         return;
       }
 
-      // Local browser-only Vite preview fallback (when no Cloudflare Worker backend is attached)
+      // If connected to a live Worker backend or the server threw a 5xx/4xx error,
+      // surface the exact server error instead of silently falling back or looping.
+      if (isLiveBackend || res.status >= 500 || (res.status >= 400 && res.status !== 404)) {
+        const rawText = (await res.text().catch(() => '')).trim();
+        const snippet = rawText ? rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 220) : '';
+        setError(
+          snippet
+            ? `Server error (${res.status}): ${snippet}`
+            : `Server error (${res.status}). Check Cloudflare Worker & D1 logs.`
+        );
+        return;
+      }
+
+      // Local browser-only static Vite preview fallback (only when no Worker backend is attached)
       let storedHash: string | null = null;
       try {
         storedHash = localStorage.getItem(PREVIEW_ADMIN_HASH_KEY);
@@ -163,8 +201,9 @@ export function AdminLoginView({
       setPassword('');
       setConfirmPassword('');
       onLoginSuccess();
-    } catch {
-      setError('Unable to reach authentication service. Please try again.');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Network error.';
+      setError(`Unable to reach authentication service: ${detail}`);
     } finally {
       setBusy(false);
     }
