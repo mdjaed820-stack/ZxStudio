@@ -5693,7 +5693,8 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
     };
 
     const deploymentId = typeof body.deployment_id === 'string' ? body.deployment_id.trim() : '';
-    const jobToken = typeof body.job_token === 'string' ? body.job_token.trim() : '';
+    const headerToken = (c.req.header('X-Job-Token') ?? '').trim();
+    const jobToken = (typeof body.job_token === 'string' ? body.job_token.trim() : '') || headerToken;
 
     if (!deploymentId || !jobToken) {
       return c.json({ error: 'deployment_id and job_token are required.' }, 400);
@@ -5720,6 +5721,7 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       job_token_used_at: string | null;
       legacy_worker_name?: string | null;
       legacy_demo_url?: string | null;
+      legacy_custom_domain?: string | null;
       project_slug: string | null;
       bundle_version: string | null;
       cf_account_row_id: string | null;
@@ -5760,18 +5762,22 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       const legacyDemoUrlSelect = demoCols.has('demo_url')
         ? 'dd.demo_url AS legacy_demo_url,'
         : 'NULL AS legacy_demo_url,';
+      const legacyCustomDomainSelect = demoCols.has('custom_domain')
+        ? 'dd.custom_domain AS legacy_custom_domain,'
+        : 'NULL AS legacy_custom_domain,';
 
       return c.env.MASTER_DB.prepare(
         `SELECT dd.id, dd.project_id, dd.client_worker_name, dd.client_d1_id, dd.client_d1_name,
                 dd.workers_dev_url, dd.r2_prefix, dd.job_token_hash, dd.job_token_expires, dd.job_token_used_at,
                 ${legacyWorkerSelect}
                 ${legacyDemoUrlSelect}
+                ${legacyCustomDomainSelect}
                 p.slug AS project_slug, p.bundle_version,
                 a.id AS cf_account_row_id, a.cf_account_id, a.api_token_enc,
                 a.account_subdomain, a.label AS account_label
          FROM demo_deployments dd
          LEFT JOIN catalog_projects p ON p.id = dd.project_id
-         LEFT JOIN cf_accounts a ON a.id = dd.cf_account_id
+         LEFT JOIN cf_accounts a ON (a.id = dd.cf_account_id OR a.cf_account_id = dd.cf_account_id)
          WHERE dd.id = ?1 LIMIT 1`
       )
         .bind(deploymentId)
@@ -5911,9 +5917,10 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
         (demoJob.legacy_demo_url ?? '').trim() ||
         buildWorkersDevUrl(workerName, demoJob.account_subdomain || demoJob.account_label || 'edge-pool');
       workersDevUrl = rawDemoUrl.includes('://') ? rawDemoUrl : `https://${toHostname(rawDemoUrl)}`;
-      customDomain = toHostname(workersDevUrl);
-      domainMode = 'free_subdomain';
-      buyerDomain = null;
+      const explicitDemoDomain = toHostname(demoJob.legacy_custom_domain);
+      customDomain = explicitDemoDomain || toHostname(workersDevUrl);
+      domainMode = explicitDemoDomain ? 'custom_domain' : 'free_subdomain';
+      buyerDomain = explicitDemoDomain || null;
       workersDev = true;
       cloudflareZoneId = null;
     } else if (regularJob) {
