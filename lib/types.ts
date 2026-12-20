@@ -33,12 +33,33 @@ export type LogStage =
   | 'lifecycle';
 
 export interface ReleaseEntry {
+  id?: string;
+  project_id?: string;
+  project_slug?: string;
+  project_name?: string;
   version: string;
   released_at: string;
+  updated_at?: string;
   title: string;
+  release_notes?: string;
   highlights: string[];
   d1_migration_required: boolean;
   breaking: boolean;
+}
+
+export interface TrackedReleaseRecord {
+  id: string;
+  project_id: string;
+  project_slug?: string;
+  project_name?: string;
+  version: string;
+  title: string;
+  release_notes: string;
+  highlights: string[];
+  d1_migration_required: boolean;
+  breaking: boolean;
+  released_at: string;
+  updated_at?: string;
 }
 
 export interface CatalogProject {
@@ -53,6 +74,7 @@ export interface CatalogProject {
   renewal_bdt: number;
   billing_days: number;
   demo_url: string | null;
+  thumbnail_url?: string | null;
   github_repo: string;
   github_workflow: string;
   github_ref: string;
@@ -195,6 +217,9 @@ export interface SystemSettings {
   master_r2_bucket: string;
   master_panel_url: string;
   github_org: string;
+  github_default_workflow: string;
+  github_token_configured?: boolean;
+  github_token_hint?: string | null;
   auto_suspend_expired: boolean;
 }
 

@@ -252,6 +252,7 @@ export function CatalogView({
                         slug={project.slug}
                         name={project.name}
                         version={project.bundle_version}
+                        thumbnailUrl={project.thumbnail_url}
                         variant="card"
                       />
                     </div>

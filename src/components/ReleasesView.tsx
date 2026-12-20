@@ -8,10 +8,12 @@ import {
   ExternalLink,
   FileText,
   Loader2,
+  Pencil,
   Plus,
   Rocket,
   Search,
   Terminal,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
@@ -24,6 +26,7 @@ import {
   type DeploymentRecord,
   type FleetRolloutSiteState,
   type SystemSettings,
+  type TrackedReleaseRecord,
 } from '../../lib/types';
 import type { ActionResult } from '../lib/controlStore';
 import {
@@ -38,6 +41,7 @@ import { DeploymentStatusText, formatRelativeDate } from './StatusText';
 
 interface ReleasesViewProps {
   projects: CatalogProject[];
+  trackedReleases?: TrackedReleaseRecord[];
   deployments: DeploymentRecord[];
   settings?: SystemSettings;
   fleetRollout?: FleetRolloutSiteState[];
@@ -51,13 +55,25 @@ interface ReleasesViewProps {
     highlights: string[];
     d1MigrationRequired: boolean;
     breaking: boolean;
-  }) => ActionResult;
+  }) => Promise<ActionResult> | ActionResult;
+  onUpdateRelease?: (
+    releaseId: string,
+    input: {
+      version: string;
+      title: string;
+      release_notes: string;
+      d1_migration_required: boolean;
+      breaking: boolean;
+    }
+  ) => Promise<ActionResult>;
+  onDeleteRelease?: (releaseId: string) => Promise<ActionResult>;
   onOpenLogs: (deployment: DeploymentRecord) => void;
   embedded?: boolean;
 }
 
 export function ReleasesView({
   projects,
+  trackedReleases,
   deployments,
   settings,
   fleetRollout = [],
@@ -65,6 +81,8 @@ export function ReleasesView({
   onUpgradeDeployment,
   onUpgradeAllOutdated,
   onPublishRelease,
+  onUpdateRelease,
+  onDeleteRelease,
   onOpenLogs,
   embedded = false,
 }: ReleasesViewProps) {
@@ -80,6 +98,23 @@ export function ReleasesView({
   const [relMigration, setRelMigration] = useState(true);
   const [relBreaking, setRelBreaking] = useState(false);
   const [relError, setRelError] = useState<string | null>(null);
+  const [relPublishing, setRelPublishing] = useState(false);
+
+  // Edit release modal state (Admin embedded only)
+  const [editingRelease, setEditingRelease] = useState<TrackedReleaseRecord | null>(null);
+  const [editVersion, setEditVersion] = useState('');
+  const [editTitle, setEditTitle] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [editMigration, setEditMigration] = useState(false);
+  const [editBreaking, setEditBreaking] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+
+  // Delete release confirmation modal state (Admin embedded only)
+  const [deleteReleaseTarget, setDeleteReleaseTarget] = useState<TrackedReleaseRecord | null>(null);
+  const [deleteReleaseBusy, setDeleteReleaseBusy] = useState(false);
+  const [deleteReleaseError, setDeleteReleaseError] = useState<string | null>(null);
+
   const [copiedApiKey, setCopiedApiKey] = useState<string | null>(null);
 
   const copyApiSnippet = (key: string, text: string) => {
@@ -115,8 +150,37 @@ export function ReleasesView({
       : false;
   }).length;
 
-  const totalReleaseCount = projects.reduce((sum, p) => sum + p.releases.length, 0);
+  const flattenedFallback: TrackedReleaseRecord[] = projects.flatMap((p) =>
+    p.releases.map((r) => ({
+      ...r,
+      id: r.id ?? `${p.id}-${r.version}`,
+      project_id: r.project_id ?? p.id,
+      project_slug: r.project_slug ?? p.slug,
+      project_name: r.project_name ?? p.name,
+      release_notes: r.release_notes ?? r.highlights.join('\n'),
+    }))
+  );
+
+  const allTrackedReleases: TrackedReleaseRecord[] =
+    trackedReleases && trackedReleases.length > 0 ? trackedReleases : flattenedFallback;
+
+  const totalReleaseCount = embedded
+    ? allTrackedReleases.length
+    : projects.reduce((sum, p) => sum + p.releases.length, 0);
   const queryClean = releaseSearch.trim().toLowerCase();
+
+  const visibleTrackedReleases = allTrackedReleases.filter((r) => {
+    if (selectedProjectId !== 'all' && r.project_id !== selectedProjectId) return false;
+    if (!queryClean) return true;
+    const pName = (r.project_name ?? projectMap.get(r.project_id)?.name ?? '').toLowerCase();
+    return (
+      pName.includes(queryClean) ||
+      r.version.toLowerCase().includes(queryClean) ||
+      r.title.toLowerCase().includes(queryClean) ||
+      (r.release_notes ?? '').toLowerCase().includes(queryClean) ||
+      r.highlights.some((h) => h.toLowerCase().includes(queryClean))
+    );
+  });
 
   const visibleProjects = (
     selectedProjectId === 'all'
@@ -136,7 +200,60 @@ export function ReleasesView({
     );
   });
 
-  const handlePublish = (e: FormEvent) => {
+  const openEditReleaseModal = (rel: TrackedReleaseRecord) => {
+    setEditError(null);
+    setEditingRelease(rel);
+    setEditVersion(rel.version);
+    setEditTitle(rel.title);
+    setEditNotes(
+      rel.release_notes && rel.release_notes.trim().length > 0
+        ? rel.release_notes
+        : rel.highlights.join('\n')
+    );
+    setEditMigration(Boolean(rel.d1_migration_required));
+    setEditBreaking(Boolean(rel.breaking));
+  };
+
+  const handleSaveEditRelease = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingRelease || !onUpdateRelease) return;
+    setEditError(null);
+    setEditSaving(true);
+    try {
+      const res = await onUpdateRelease(editingRelease.id, {
+        version: editVersion,
+        title: editTitle,
+        release_notes: editNotes,
+        d1_migration_required: editMigration,
+        breaking: editBreaking,
+      });
+      if (!res.ok) {
+        setEditError(res.message);
+        return;
+      }
+      setEditingRelease(null);
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleConfirmDeleteRelease = async () => {
+    if (!deleteReleaseTarget || !onDeleteRelease) return;
+    setDeleteReleaseError(null);
+    setDeleteReleaseBusy(true);
+    try {
+      const res = await onDeleteRelease(deleteReleaseTarget.id);
+      if (!res.ok) {
+        setDeleteReleaseError(res.message);
+        return;
+      }
+      setDeleteReleaseTarget(null);
+    } finally {
+      setDeleteReleaseBusy(false);
+    }
+  };
+
+  const handlePublish = async (e: FormEvent) => {
     e.preventDefault();
     setRelError(null);
     const highlights = relHighlights
@@ -144,24 +261,29 @@ export function ReleasesView({
       .map((line) => line.trim())
       .filter(Boolean);
 
-    const res = onPublishRelease({
-      projectId: relProjectId,
-      version: relVersion,
-      title: relTitle,
-      highlights,
-      d1MigrationRequired: relMigration,
-      breaking: relBreaking,
-    });
+    setRelPublishing(true);
+    try {
+      const res = await onPublishRelease({
+        projectId: relProjectId,
+        version: relVersion,
+        title: relTitle,
+        highlights,
+        d1MigrationRequired: relMigration,
+        breaking: relBreaking,
+      });
 
-    if (!res.ok) {
-      setRelError(res.message);
-      return;
+      if (!res.ok) {
+        setRelError(res.message);
+        return;
+      }
+
+      setShowPublishModal(false);
+      setRelVersion('');
+      setRelTitle('');
+      setRelHighlights('');
+    } finally {
+      setRelPublishing(false);
     }
-
-    setShowPublishModal(false);
-    setRelVersion('');
-    setRelTitle('');
-    setRelHighlights('');
   };
 
   return (
@@ -554,6 +676,141 @@ export function ReleasesView({
         </ScrollReveal>
       )}
 
+      {/* Admin-Only Tracked Releases Management Table (Saved in D1) */}
+      {embedded && (
+        <ScrollReveal immediate delayMs={110}>
+          <section className="space-y-3" aria-labelledby="tracked-releases-heading">
+            <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
+              <div>
+                <h2 id="tracked-releases-heading" className="text-lg font-bold text-white">
+                  Tracked Releases ({allTrackedReleases.length})
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  All saved package releases stored in D1. Edit version metadata or permanently delete outdated entries.
+                </p>
+              </div>
+              {selectedProjectId !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedProjectId('all')}
+                  className="text-xs text-indigo-300 hover:text-indigo-200 self-start sm:self-auto"
+                >
+                  Show all packages ({allTrackedReleases.length})
+                </button>
+              )}
+            </div>
+
+            <div className="awd-surface rounded-2xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-white/[0.08] bg-white/[0.02] text-xs font-medium text-slate-400">
+                      <th className="py-3.5 px-4 whitespace-nowrap">Package</th>
+                      <th className="py-3.5 px-4 whitespace-nowrap">Version</th>
+                      <th className="py-3.5 px-4">Title &amp; Release Notes</th>
+                      <th className="py-3.5 px-4 whitespace-nowrap">Migration / Flags</th>
+                      <th className="py-3.5 px-4 whitespace-nowrap">Released</th>
+                      <th className="py-3.5 px-4 whitespace-nowrap text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06] text-sm">
+                    {visibleTrackedReleases.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-8 px-4 text-center text-sm text-slate-400">
+                          {allTrackedReleases.length === 0
+                            ? 'No tracked releases saved yet. Click "Publish Release" to create your first release.'
+                            : 'No tracked releases match the current filter.'}
+                        </td>
+                      </tr>
+                    ) : (
+                      visibleTrackedReleases.map((rel) => {
+                        const proj = projectMap.get(rel.project_id);
+                        const packageLabel = rel.project_name ?? proj?.name ?? rel.project_id;
+                        const summaryNotes =
+                          rel.release_notes?.trim() || rel.highlights.join(' · ');
+                        return (
+                          <tr key={rel.id} className="hover:bg-white/[0.025] transition-colors">
+                            <td className="py-3.5 px-4 whitespace-nowrap">
+                              <div className="font-medium text-white text-xs sm:text-sm">
+                                {packageLabel}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500">
+                                {rel.project_slug ?? proj?.slug ?? rel.project_id}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 whitespace-nowrap">
+                              <span className="font-mono text-xs font-semibold text-indigo-300 bg-indigo-500/12 border border-indigo-500/25 rounded-md px-2 py-0.5">
+                                v{rel.version}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 max-w-md">
+                              <div className="text-xs sm:text-sm font-medium text-slate-100 truncate">
+                                {rel.title}
+                              </div>
+                              {summaryNotes && (
+                                <div className="text-xs text-slate-400 line-clamp-2 mt-0.5 leading-relaxed">
+                                  {summaryNotes}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 whitespace-nowrap text-xs">
+                              <div className="flex flex-col gap-1">
+                                <span
+                                  className={
+                                    rel.d1_migration_required ? 'text-amber-300' : 'text-emerald-400'
+                                  }
+                                >
+                                  {rel.d1_migration_required ? 'D1 Migration' : 'Bundle Only'}
+                                </span>
+                                {rel.breaking && (
+                                  <span className="text-rose-400 font-medium">Breaking</span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 whitespace-nowrap text-xs text-slate-400 tabular-nums">
+                              {formatRelativeDate(rel.released_at)}
+                            </td>
+                            <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                {onUpdateRelease && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditReleaseModal(rel)}
+                                    aria-label={`Edit release ${packageLabel} v${rel.version}`}
+                                    className="h-8 px-2.5 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200 inline-flex items-center gap-1 transition-colors"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                    Edit
+                                  </button>
+                                )}
+                                {onDeleteRelease && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeleteReleaseError(null);
+                                      setDeleteReleaseTarget(rel);
+                                    }}
+                                    aria-label={`Delete release ${packageLabel} v${rel.version}`}
+                                    className="h-8 px-2.5 rounded-lg border border-white/[0.1] bg-white/[0.03] hover:bg-rose-500/15 hover:border-rose-500/35 hover:text-rose-300 text-xs font-medium text-slate-400 inline-flex items-center gap-1 transition-colors"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    Delete
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </ScrollReveal>
+      )}
+
       {/* Release Notes & Changelogs by Package with Architectural Timeline */}
       <section className="space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -643,6 +900,7 @@ export function ReleasesView({
                           slug={project.slug}
                           name={project.name}
                           version={project.bundle_version}
+                          thumbnailUrl={project.thumbnail_url}
                           variant="thumb"
                         />
                       </div>
@@ -700,10 +958,52 @@ export function ReleasesView({
                               <HighlightText text={rel.title} query={releaseSearch} />
                             </span>
                           </div>
-                          <span className="text-xs text-slate-500 tabular-nums">
-                            {rIdx === 0 ? 'Current · ' : ''}
-                            {formatRelativeDate(rel.released_at)}
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-slate-500 tabular-nums">
+                              {rIdx === 0 ? 'Current · ' : ''}
+                              {formatRelativeDate(rel.released_at)}
+                            </span>
+                            {embedded && rel.id && onUpdateRelease && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openEditReleaseModal({
+                                    ...rel,
+                                    id: rel.id!,
+                                    project_id: rel.project_id ?? project.id,
+                                    project_slug: rel.project_slug ?? project.slug,
+                                    project_name: rel.project_name ?? project.name,
+                                    release_notes: rel.release_notes ?? rel.highlights.join('\n'),
+                                  })
+                                }
+                                aria-label={`Edit v${rel.version}`}
+                                className="h-7 px-2 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-white/[0.08] text-[11px] text-slate-300 inline-flex items-center gap-1"
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                                Edit
+                              </button>
+                            )}
+                            {embedded && rel.id && onDeleteRelease && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeleteReleaseError(null);
+                                  setDeleteReleaseTarget({
+                                    ...rel,
+                                    id: rel.id!,
+                                    project_id: rel.project_id ?? project.id,
+                                    project_slug: rel.project_slug ?? project.slug,
+                                    project_name: rel.project_name ?? project.name,
+                                    release_notes: rel.release_notes ?? rel.highlights.join('\n'),
+                                  });
+                                }}
+                                aria-label={`Delete v${rel.version}`}
+                                className="h-7 px-2 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-rose-500/15 hover:border-rose-500/35 hover:text-rose-300 text-[11px] text-slate-400 inline-flex items-center gap-1"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {embedded ? (
@@ -868,12 +1168,226 @@ export function ReleasesView({
                 </button>
                 <button
                   type="submit"
-                  className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white"
+                  disabled={relPublishing}
+                  className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 disabled:opacity-60"
                 >
-                  Publish Release
+                  {relPublishing && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  {relPublishing ? 'Publishing…' : 'Publish Release'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Admin-Only Modal: Edit Release */}
+      {embedded && editingRelease && (
+        <div
+          className="awd-backdrop-enter fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-release-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !editSaving) setEditingRelease(null);
+          }}
+        >
+          <div className="awd-modal-enter w-full sm:max-w-lg awd-surface rounded-t-2xl sm:rounded-2xl max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <div>
+                <h2 id="edit-release-title" className="text-base font-semibold text-white">
+                  Edit Release
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                  {editingRelease.project_name ?? editingRelease.project_id} · {editingRelease.id}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => setEditingRelease(null)}
+                aria-label="Close edit release dialog"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditRelease} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="edit-rel-version" className="block text-xs font-medium text-slate-300 mb-1">
+                    Version (semver)
+                  </label>
+                  <input
+                    id="edit-rel-version"
+                    required
+                    value={editVersion}
+                    onChange={(e) => setEditVersion(e.target.value)}
+                    placeholder="e.g. 2.5.0"
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-rel-title" className="block text-xs font-medium text-slate-300 mb-1">
+                    Release title
+                  </label>
+                  <input
+                    id="edit-rel-title"
+                    required
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="edit-rel-notes" className="block text-xs font-medium text-slate-300 mb-1">
+                  Release notes &amp; highlights (one bullet per line)
+                </label>
+                <textarea
+                  id="edit-rel-notes"
+                  rows={5}
+                  value={editNotes}
+                  onChange={(e) => setEditNotes(e.target.value)}
+                  className="w-full p-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center gap-4 text-xs text-slate-300">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editMigration}
+                    onChange={(e) => setEditMigration(e.target.checked)}
+                    className="h-4 w-4 rounded border-white/20 bg-[#06080f] text-indigo-600 focus:ring-indigo-500"
+                  />
+                  Includes remote D1 migration
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editBreaking}
+                    onChange={(e) => setEditBreaking(e.target.checked)}
+                    className="h-4 w-4 rounded border-white/20 bg-[#06080f] text-indigo-600 focus:ring-indigo-500"
+                  />
+                  Breaking change notice
+                </label>
+              </div>
+
+              {editError && (
+                <p role="alert" className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/30 rounded-lg px-3 py-2">
+                  {editError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={editSaving}
+                  onClick={() => setEditingRelease(null)}
+                  className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editSaving}
+                  className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  {editSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  {editSaving ? 'Saving…' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Admin-Only Modal: Delete Release Confirmation */}
+      {embedded && deleteReleaseTarget && (
+        <div
+          className="awd-backdrop-enter fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-release-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deleteReleaseBusy) setDeleteReleaseTarget(null);
+          }}
+        >
+          <div className="awd-modal-enter w-full sm:max-w-md awd-surface rounded-t-2xl sm:rounded-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <div>
+                <h2 id="delete-release-title" className="text-base font-semibold text-white">
+                  Delete Release?
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                  {deleteReleaseTarget.project_name ?? deleteReleaseTarget.project_id} · v{deleteReleaseTarget.version}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={deleteReleaseBusy}
+                onClick={() => setDeleteReleaseTarget(null)}
+                aria-label="Close delete release dialog"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl bg-[#06080f] border border-white/[0.1] p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Package</span>
+                  <span className="font-medium text-white">
+                    {deleteReleaseTarget.project_name ?? deleteReleaseTarget.project_id}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Version</span>
+                  <span className="font-mono text-indigo-300">v{deleteReleaseTarget.version}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Title</span>
+                  <span className="text-slate-200 truncate max-w-[220px]">{deleteReleaseTarget.title}</span>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-300 leading-relaxed">
+                This permanently removes this release entry from D1 and refreshes the catalog&apos;s latest version metadata. Existing live client sites will not be modified.
+              </p>
+
+              {deleteReleaseError && (
+                <p role="alert" className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/30 rounded-lg px-3 py-2">
+                  {deleteReleaseError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deleteReleaseBusy}
+                  onClick={() => setDeleteReleaseTarget(null)}
+                  className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deleteReleaseBusy}
+                  onClick={handleConfirmDeleteRelease}
+                  className="h-10 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-xs font-medium text-white inline-flex items-center gap-1.5"
+                >
+                  {deleteReleaseBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {deleteReleaseBusy ? 'Deleting…' : 'Delete Release'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

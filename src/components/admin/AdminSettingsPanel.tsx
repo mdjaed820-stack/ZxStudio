@@ -1,11 +1,15 @@
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Chrome,
   Copy,
+  GitBranch,
   Globe,
   Image as ImageIcon,
   KeyRound,
   LifeBuoy,
+  Loader2,
   Lock,
   Mail,
   MessageCircle,
@@ -28,7 +32,7 @@ import {
   type LogStage,
   type SystemSettings,
 } from '../../../lib/types';
-import type { ActionResult, SaveSettingsInput } from '../../lib/controlStore';
+import type { ActionResult, GithubTestResult, SaveSettingsInput } from '../../lib/controlStore';
 import { formatRelativeDate } from '../StatusText';
 
 interface AdminSettingsPanelProps {
@@ -38,6 +42,9 @@ interface AdminSettingsPanelProps {
   logs: DeploymentLog[];
   deployments: DeploymentRecord[];
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
+  onUploadBrandAsset?: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
+  onRemoveBrandAsset?: (target: 'logo' | 'favicon') => Promise<ActionResult>;
+  onTestGithubConnection?: (inlineToken?: string) => Promise<GithubTestResult>;
   onRunCron: () => void;
 }
 
@@ -66,11 +73,22 @@ export function AdminSettingsPanel({
   logs,
   deployments,
   onSaveSettings,
+  onUploadBrandAsset,
+  onRemoveBrandAsset,
+  onTestGithubConnection,
   onRunCron,
 }: AdminSettingsPanelProps) {
   const [form, setForm] = useState<SystemSettings>(settings);
   const [googleSecretInput, setGoogleSecretInput] = useState('');
   const [clearGoogleSecret, setClearGoogleSecret] = useState(false);
+  const [githubTokenInput, setGithubTokenInput] = useState('');
+  const [clearGithubToken, setClearGithubToken] = useState(false);
+  const [githubTesting, setGithubTesting] = useState(false);
+  const [githubTestStatus, setGithubTestStatus] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [uploadingTarget, setUploadingTarget] = useState<'logo' | 'favicon' | null>(null);
   const [adminPasswordInput, setAdminPasswordInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -86,6 +104,8 @@ export function AdminSettingsPanel({
     setForm(settings);
     setGoogleSecretInput('');
     setClearGoogleSecret(false);
+    setGithubTokenInput('');
+    setClearGithubToken(false);
     setAdminPasswordInput('');
   }, [settings]);
 
@@ -173,18 +193,84 @@ export function AdminSettingsPanel({
         }
       }
 
-      setForm((prev) => ({
-        ...prev,
-        [target === 'logo' ? 'logo_url' : 'favicon_url']: dataUrl,
-      }));
-      setUploadNotice(
-        `${target === 'logo' ? 'Site Logo' : 'Favicon'} loaded (${Math.max(1, Math.round(file.size / 1024))} KB). Click Save Settings to publish.`
-      );
+      setUploadingTarget(target);
+      void (async () => {
+        try {
+          if (onUploadBrandAsset) {
+            const res = await onUploadBrandAsset(target, dataUrl);
+            if (!res.ok) {
+              setFormError(res.message);
+              return;
+            }
+            setForm((prev) => ({
+              ...prev,
+              [target === 'logo' ? 'logo_url' : 'favicon_url']: res.url ?? dataUrl,
+            }));
+            setUploadNotice(
+              `${target === 'logo' ? 'Site Logo' : 'Favicon'} saved (${Math.max(1, Math.round(file.size / 1024))} KB) and applied live.`
+            );
+          } else {
+            setForm((prev) => ({
+              ...prev,
+              [target === 'logo' ? 'logo_url' : 'favicon_url']: dataUrl,
+            }));
+            setUploadNotice(
+              `${target === 'logo' ? 'Site Logo' : 'Favicon'} loaded (${Math.max(1, Math.round(file.size / 1024))} KB). Click Save Settings to publish.`
+            );
+          }
+        } finally {
+          setUploadingTarget(null);
+        }
+      })();
     };
     reader.onerror = () => {
       setFormError('Failed to read the selected image file.');
     };
     reader.readAsDataURL(file);
+  };
+
+  const handleRemoveBrandImage = async (target: 'logo' | 'favicon') => {
+    setFormError(null);
+    setUploadNotice(null);
+    setUploadingTarget(target);
+    try {
+      if (onRemoveBrandAsset) {
+        const res = await onRemoveBrandAsset(target);
+        if (!res.ok) {
+          setFormError(res.message);
+          return;
+        }
+      }
+      setForm((prev) => ({
+        ...prev,
+        [target === 'logo' ? 'logo_url' : 'favicon_url']: null,
+      }));
+      setUploadNotice(`${target === 'logo' ? 'Site Logo' : 'Browser Favicon'} removed.`);
+    } finally {
+      setUploadingTarget(null);
+    }
+  };
+
+  const handleTestGithub = async () => {
+    if (!onTestGithubConnection) return;
+    setGithubTestStatus(null);
+    setGithubTesting(true);
+    try {
+      const res = await onTestGithubConnection(githubTokenInput.trim() || undefined);
+      if (res.ok && res.username) {
+        setGithubTestStatus({
+          kind: 'success',
+          text: `Connected as @${res.username}${res.name ? ` (${res.name})` : ''}`,
+        });
+      } else {
+        setGithubTestStatus({
+          kind: 'error',
+          text: res.error ?? 'GitHub connection test failed.',
+        });
+      }
+    } finally {
+      setGithubTesting(false);
+    }
   };
 
   const handleSave = async (e: FormEvent) => {
@@ -197,6 +283,8 @@ export function AdminSettingsPanel({
         ...form,
         google_client_secret_raw: googleSecretInput.trim() || undefined,
         clear_google_secret: clearGoogleSecret,
+        github_dispatch_token_raw: githubTokenInput.trim() || undefined,
+        clear_github_token: clearGithubToken,
         admin_password_raw: adminPasswordInput.trim() || undefined,
       });
       if (!res.ok) {
@@ -205,6 +293,8 @@ export function AdminSettingsPanel({
       }
       setGoogleSecretInput('');
       setClearGoogleSecret(false);
+      setGithubTokenInput('');
+      setClearGithubToken(false);
       setAdminPasswordInput('');
     } finally {
       setSaving(false);
@@ -216,6 +306,8 @@ export function AdminSettingsPanel({
   const hasConfiguredSecret =
     !clearGoogleSecret &&
     Boolean(settings.google_client_secret_configured || settings.google_client_secret_enc);
+  const hasConfiguredGithubToken =
+    !clearGithubToken && Boolean(settings.github_token_configured);
 
   return (
     <div className="space-y-6">
@@ -294,20 +386,27 @@ export function AdminSettingsPanel({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={uploadingTarget === 'logo'}
                     onClick={() => logoInputRef.current?.click()}
-                    className="h-8 px-3 rounded-lg border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 whitespace-nowrap"
+                    className="h-8 px-3 rounded-lg border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-60 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
-                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                    Upload
+                    {uploadingTarget === 'logo' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {safeLogoPreview ? 'Change' : 'Upload'}
                   </button>
                   {safeLogoPreview && (
                     <button
                       type="button"
-                      onClick={() => setForm({ ...form, logo_url: null })}
+                      disabled={uploadingTarget === 'logo'}
+                      onClick={() => void handleRemoveBrandImage('logo')}
                       aria-label="Remove site logo"
-                      className="h-8 px-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs text-rose-300 inline-flex items-center"
+                      className="h-8 px-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-60 text-xs text-rose-300 inline-flex items-center gap-1"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      Remove
                     </button>
                   )}
                 </div>
@@ -348,20 +447,27 @@ export function AdminSettingsPanel({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={uploadingTarget === 'favicon'}
                     onClick={() => faviconInputRef.current?.click()}
-                    className="h-8 px-3 rounded-lg border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 whitespace-nowrap"
+                    className="h-8 px-3 rounded-lg border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-60 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
-                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                    Upload
+                    {uploadingTarget === 'favicon' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {safeFaviconPreview ? 'Change' : 'Upload'}
                   </button>
                   {safeFaviconPreview && (
                     <button
                       type="button"
-                      onClick={() => setForm({ ...form, favicon_url: null })}
+                      disabled={uploadingTarget === 'favicon'}
+                      onClick={() => void handleRemoveBrandImage('favicon')}
                       aria-label="Remove favicon"
-                      className="h-8 px-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs text-rose-300 inline-flex items-center"
+                      className="h-8 px-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-60 text-xs text-rose-300 inline-flex items-center gap-1"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      Remove
                     </button>
                   )}
                 </div>
@@ -418,6 +524,152 @@ export function AdminSettingsPanel({
             <p role="status" className="text-xs text-emerald-300 bg-emerald-950/50 border border-emerald-500/30 rounded-lg px-3 py-2">
               {uploadNotice}
             </p>
+          )}
+        </section>
+
+        {/* SECTION 1B: GITHUB INTEGRATION (ENCRYPTED DISPATCH TOKEN + CONNECTION TEST) */}
+        <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <GitBranch className="h-4 w-4 text-indigo-400 shrink-0" aria-hidden="true" />
+                GitHub Integration
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Configure your GitHub organization, encrypted workflow dispatch token (<code className="font-mono text-indigo-300">actions:write</code>), and default provisioning workflow.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              <button
+                type="button"
+                disabled={githubTesting}
+                onClick={() => void handleTestGithub()}
+                className="h-10 px-3.5 rounded-lg border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-60 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                {githubTesting ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    Testing…
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    Test GitHub Connection
+                  </>
+                )}
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+              >
+                <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                {saving ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label htmlFor="set-github-owner" className="block text-xs font-medium text-slate-300 mb-1">
+                GitHub Owner / Org
+              </label>
+              <input
+                id="set-github-owner"
+                value={form.github_org}
+                onChange={(e) => setForm({ ...form, github_org: e.target.value })}
+                placeholder="ZxStudio"
+                autoComplete="off"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor="set-github-dispatch-token"
+                  className="text-xs font-medium text-slate-300 inline-flex items-center gap-1.5"
+                >
+                  <KeyRound className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                  GitHub Dispatch Token
+                </label>
+                {hasConfiguredGithubToken && (
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-300">
+                      <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                      Configured ••••••
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearGithubToken(true);
+                        setGithubTokenInput('');
+                      }}
+                      className="text-[11px] text-rose-300 hover:text-rose-200 underline"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+              </div>
+              <input
+                id="set-github-dispatch-token"
+                type="password"
+                value={githubTokenInput}
+                onChange={(e) => {
+                  setGithubTokenInput(e.target.value);
+                  if (clearGithubToken) setClearGithubToken(false);
+                }}
+                placeholder={
+                  hasConfiguredGithubToken
+                    ? 'Configured •••••• (paste new token to replace)'
+                    : 'github_pat_... or ghp_...'
+                }
+                autoComplete="new-password"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              {clearGithubToken && (
+                <p className="text-[11px] text-amber-300 mt-1">
+                  Saved token will be cleared when you click Save.
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label htmlFor="set-github-workflow" className="block text-xs font-medium text-slate-300 mb-1">
+                Default Workflow File
+              </label>
+              <input
+                id="set-github-workflow"
+                value={form.github_default_workflow ?? 'provision.yml'}
+                onChange={(e) => setForm({ ...form, github_default_workflow: e.target.value })}
+                placeholder="provision.yml"
+                autoComplete="off"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+          </div>
+
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            Stored encrypted with AES-256-GCM in D1 <code className="font-mono text-indigo-300">settings</code> and never sent back to browsers. Workflow dispatch reads this encrypted token first and falls back to <code className="font-mono text-indigo-300">env.GITHUB_DISPATCH_TOKEN</code>.
+          </p>
+
+          {githubTestStatus && (
+            <div
+              role="status"
+              className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-center gap-2 ${
+                githubTestStatus.kind === 'success'
+                  ? 'bg-emerald-950/50 border-emerald-500/35 text-emerald-200'
+                  : 'bg-rose-950/50 border-rose-500/35 text-rose-200'
+              }`}
+            >
+              {githubTestStatus.kind === 'success' ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" aria-hidden="true" />
+              )}
+              <span className="font-medium">{githubTestStatus.text}</span>
+            </div>
           )}
         </section>
 
@@ -757,14 +1009,14 @@ export function AdminSettingsPanel({
             </div>
             <div>
               <label htmlFor="set-gh-org" className="block text-xs font-medium text-slate-300 mb-1">
-                GitHub Template Org / Owner
+                GitHub Template Org / Owner (Synced)
               </label>
               <input
                 id="set-gh-org"
-                required
                 value={form.github_org}
                 onChange={(e) => setForm({ ...form, github_org: e.target.value })}
-                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                placeholder="ZxStudio"
+                className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
           </div>

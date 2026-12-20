@@ -346,6 +346,7 @@ export default function App() {
             initialModule={adminInitialModule}
             onModuleChange={handleAdminModuleChange}
             projects={store.projects}
+            trackedReleases={store.trackedReleases}
             accounts={store.accounts}
             buyers={store.buyers}
             deployments={store.deployments}
@@ -372,11 +373,18 @@ export default function App() {
             onUpdateCfStatus={store.updateCfAccountStatus}
             onDeleteCfAccount={store.deleteCfAccount}
             onSaveProject={store.saveProject}
+            onUploadProjectThumbnail={store.uploadProjectThumbnail}
+            onRemoveProjectThumbnail={store.removeProjectThumbnail}
             onToggleProjectActive={store.toggleProjectActive}
             onDeleteProject={store.deleteProject}
             onPublishRelease={store.publishRelease}
+            onUpdateRelease={store.updateRelease}
+            onDeleteRelease={store.deleteRelease}
             onAddBuyer={store.addBuyer}
             onToggleBuyerActive={store.toggleBuyerActive}
+            onUploadBrandAsset={store.uploadBrandAsset}
+            onRemoveBrandAsset={store.removeBrandAsset}
+            onTestGithubConnection={store.testGithubConnection}
             onSaveSettings={store.saveSettings}
             onRunCron={store.runCronMaintenance}
             onExitAdmin={handleAdminLogout}

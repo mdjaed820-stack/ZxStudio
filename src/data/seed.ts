@@ -30,6 +30,9 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   master_r2_bucket: 'zxstudio-assets',
   master_panel_url: '',
   github_org: '',
+  github_default_workflow: 'provision.yml',
+  github_token_configured: false,
+  github_token_hint: null,
   auto_suspend_expired: true,
 };
 

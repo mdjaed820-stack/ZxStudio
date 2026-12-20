@@ -322,7 +322,10 @@ const ALLOWED_BRAND_MIME_EXT: Record<string, string> = {
   'image/svg+xml': 'svg',
 };
 
-function validateBrandUploadDataUrl(dataUrl: string): {
+function validateBrandUploadDataUrl(
+  dataUrl: string,
+  maxBytes = 512 * 1024
+): {
   ok: true;
   mime: string;
   ext: string;
@@ -346,8 +349,9 @@ function validateBrandUploadDataUrl(dataUrl: string): {
     return { ok: false, error: 'Corrupted image encoding.' };
   }
 
-  if (binary.length === 0 || binary.length > 512 * 1024) {
-    return { ok: false, error: 'Image must be smaller than 512 KB.' };
+  if (binary.length === 0 || binary.length > maxBytes) {
+    const limitLabel = maxBytes >= 1024 * 1024 ? `${(maxBytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.round(maxBytes / 1024)} KB`;
+    return { ok: false, error: `Image must be smaller than ${limitLabel}.` };
   }
 
   if (mime === 'image/svg+xml') {
@@ -372,6 +376,311 @@ function validateBrandUploadDataUrl(dataUrl: string): {
   return { ok: true, mime, ext, bytes };
 }
 
+let cachedInternalAesKey: string | null = null;
+
+/**
+ * Resolves the AES-256-GCM encryption key for secrets stored in D1 `settings`.
+ * Priority: `env.MASTER_ENCRYPTION_KEY`, then a persisted 32-byte base64 key in D1 `settings`.
+ */
+async function resolveEncryptionSecret(env: HonoAppEnv['Bindings']): Promise<string> {
+  const configured = env.MASTER_ENCRYPTION_KEY?.trim();
+  if (configured) return configured;
+  if (cachedInternalAesKey) return cachedInternalAesKey;
+
+  if (env.MASTER_DB) {
+    try {
+      await ensureSettingsTable(env.MASTER_DB);
+      const existing = await env.MASTER_DB.prepare(
+        `SELECT value FROM settings WHERE key = 'internal_aes_key' LIMIT 1`
+      ).first<{ value: string | null }>();
+      if (existing?.value && existing.value.trim().length >= 32) {
+        cachedInternalAesKey = existing.value.trim();
+        return cachedInternalAesKey;
+      }
+
+      const rawBytes = crypto.getRandomValues(new Uint8Array(32));
+      let bin = '';
+      for (const b of rawBytes) bin += String.fromCharCode(b);
+      const generatedB64 = btoa(bin);
+
+      await env.MASTER_DB.prepare(
+        `INSERT OR IGNORE INTO settings (key, value, is_encrypted, updated_at)
+         VALUES ('internal_aes_key', ?1, 1, ?2)`
+      )
+        .bind(generatedB64, nowIso())
+        .run();
+
+      const persisted = await env.MASTER_DB.prepare(
+        `SELECT value FROM settings WHERE key = 'internal_aes_key' LIMIT 1`
+      ).first<{ value: string | null }>();
+      cachedInternalAesKey = persisted?.value?.trim() || generatedB64;
+      return cachedInternalAesKey;
+    } catch {
+      // Fallback below
+    }
+  }
+
+  const fallbackBytes = crypto.getRandomValues(new Uint8Array(32));
+  let bin = '';
+  for (const b of fallbackBytes) bin += String.fromCharCode(b);
+  cachedInternalAesKey = btoa(bin);
+  return cachedInternalAesKey;
+}
+
+/**
+ * Reads the GitHub Actions dispatch token from encrypted D1 `settings` first,
+ * falling back to `env.GITHUB_DISPATCH_TOKEN`.
+ */
+async function resolveGithubDispatchToken(
+  env: HonoAppEnv['Bindings'],
+  preloadedSettings?: Record<string, string>
+): Promise<string> {
+  const settingsMap = preloadedSettings ?? (await readSettingsMap(env.MASTER_DB));
+  const enc = (settingsMap.github_dispatch_token_enc ?? '').trim();
+  if (enc) {
+    try {
+      const secretKey = await resolveEncryptionSecret(env);
+      const decrypted = await decryptToken(enc, secretKey);
+      if (decrypted.trim()) return decrypted.trim();
+    } catch {
+      // Fall back to env secret if key rotated or ciphertext unreadable
+    }
+  }
+  return (env.GITHUB_DISPATCH_TOKEN ?? '').trim();
+}
+
+let catalogThumbnailEnsured = false;
+
+async function ensureCatalogThumbnailColumn(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+): Promise<void> {
+  if (!db || catalogThumbnailEnsured) return;
+  try {
+    await db.prepare(`ALTER TABLE catalog_projects ADD COLUMN thumbnail_url TEXT`).run();
+  } catch {
+    // Column already exists or table not yet created
+  }
+  catalogThumbnailEnsured = true;
+}
+
+let releasesTableEnsured = false;
+
+async function ensureReleasesTable(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+): Promise<void> {
+  if (!db) {
+    throw new Error('D1 database binding (DB / MASTER_DB) is not configured.');
+  }
+  if (releasesTableEnsured) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS releases (
+         id                    TEXT PRIMARY KEY,
+         project_id            TEXT NOT NULL,
+         version               TEXT NOT NULL,
+         title                 TEXT NOT NULL DEFAULT '',
+         release_notes         TEXT NOT NULL DEFAULT '',
+         highlights_json       TEXT NOT NULL DEFAULT '[]',
+         d1_migration_required INTEGER NOT NULL DEFAULT 0 CHECK (d1_migration_required IN (0, 1)),
+         breaking              INTEGER NOT NULL DEFAULT 0 CHECK (breaking IN (0, 1)),
+         released_at           TEXT NOT NULL,
+         updated_at            TEXT NOT NULL
+       )`
+    )
+    .run();
+  releasesTableEnsured = true;
+}
+
+interface ReleaseDbRow {
+  id: string;
+  project_id: string;
+  project_slug?: string | null;
+  project_name?: string | null;
+  version: string;
+  title: string;
+  release_notes: string;
+  highlights_json: string;
+  d1_migration_required: number;
+  breaking: number;
+  released_at: string;
+  updated_at: string;
+}
+
+function mapReleaseDbRow(row: ReleaseDbRow) {
+  const highlights = parseJsonStringArray(row.highlights_json);
+  const notesText =
+    row.release_notes && row.release_notes.trim().length > 0
+      ? row.release_notes
+      : highlights.join('\n');
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    project_slug: row.project_slug ?? undefined,
+    project_name: row.project_name ?? undefined,
+    version: row.version,
+    title: row.title || `Release v${row.version}`,
+    release_notes: notesText,
+    highlights: highlights.length > 0 ? highlights : notesText ? notesText.split('\n').map((s) => s.trim()).filter(Boolean) : [],
+    d1_migration_required: row.d1_migration_required === 1,
+    breaking: row.breaking === 1,
+    released_at: row.released_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function parseLegacyReleaseNotesJson(raw: unknown, projectId: string): Array<ReturnType<typeof mapReleaseDbRow>> {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null && typeof x.version === 'string')
+      .map((item, idx) => {
+        const highlights = Array.isArray(item.highlights)
+          ? item.highlights.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+          : [];
+        const notes =
+          typeof item.release_notes === 'string' && item.release_notes.trim().length > 0
+            ? item.release_notes
+            : highlights.join('\n');
+        const releasedAt =
+          typeof item.released_at === 'string' && item.released_at
+            ? item.released_at
+            : nowIso();
+        return {
+          id: typeof item.id === 'string' && item.id ? item.id : `rel_${projectId}_${idx}_${String(item.version).replace(/[^a-z0-9]/gi, '')}`,
+          project_id: projectId,
+          project_slug: undefined,
+          project_name: undefined,
+          version: String(item.version).replace(/^v/i, ''),
+          title: typeof item.title === 'string' && item.title ? item.title : `Release v${item.version}`,
+          release_notes: notes,
+          highlights,
+          d1_migration_required: Boolean(item.d1_migration_required),
+          breaking: Boolean(item.breaking),
+          released_at: releasedAt,
+          updated_at: releasedAt,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function backfillLegacyReleasesIfNeeded(db: HonoAppEnv['Bindings']['MASTER_DB']): Promise<void> {
+  try {
+    await ensureReleasesTable(db);
+    const countRow = await db.prepare(`SELECT COUNT(*) AS cnt FROM releases`).first<{ cnt: number }>();
+    if ((countRow?.cnt ?? 0) > 0) return;
+
+    const projects = await db
+      .prepare(`SELECT id, release_notes_json FROM catalog_projects`)
+      .all<{ id: string; release_notes_json: string | null }>();
+
+    for (const proj of projects.results) {
+      const legacyList = parseLegacyReleaseNotesJson(proj.release_notes_json, proj.id);
+      for (const item of legacyList) {
+        const id = newId('rel');
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO releases (
+               id, project_id, version, title, release_notes, highlights_json,
+               d1_migration_required, breaking, released_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`
+          )
+          .bind(
+            id,
+            proj.id,
+            item.version,
+            item.title,
+            item.release_notes,
+            JSON.stringify(item.highlights),
+            item.d1_migration_required ? 1 : 0,
+            item.breaking ? 1 : 0,
+            item.released_at,
+            item.updated_at
+          )
+          .run();
+      }
+    }
+  } catch {
+    // Non-fatal backfill guard
+  }
+}
+
+async function syncProjectReleasesCache(
+  db: HonoAppEnv['Bindings']['MASTER_DB'],
+  projectId: string
+): Promise<void> {
+  await ensureReleasesTable(db);
+  const rows = await db
+    .prepare(
+      `SELECT id, project_id, version, title, release_notes, highlights_json,
+              d1_migration_required, breaking, released_at, updated_at
+       FROM releases
+       WHERE project_id = ?1
+       ORDER BY released_at DESC`
+    )
+    .bind(projectId)
+    .all<ReleaseDbRow>();
+
+  const mapped = rows.results.map(mapReleaseDbRow);
+  const latestVersion = mapped[0]?.version ?? null;
+  const ts = nowIso();
+
+  if (latestVersion) {
+    await db
+      .prepare(
+        `UPDATE catalog_projects
+         SET bundle_version = ?1,
+             release_notes_json = ?2,
+             updated_at = ?3
+         WHERE id = ?4`
+      )
+      .bind(latestVersion, JSON.stringify(mapped), ts, projectId)
+      .run();
+  } else {
+    await db
+      .prepare(
+        `UPDATE catalog_projects
+         SET release_notes_json = '[]',
+             updated_at = ?1
+         WHERE id = ?2`
+      )
+      .bind(ts, projectId)
+      .run();
+  }
+}
+
+async function loadReleasesByProjectMap(
+  db: HonoAppEnv['Bindings']['MASTER_DB']
+): Promise<Map<string, Array<ReturnType<typeof mapReleaseDbRow>>>> {
+  const map = new Map<string, Array<ReturnType<typeof mapReleaseDbRow>>>();
+  try {
+    await backfillLegacyReleasesIfNeeded(db);
+    const rows = await db
+      .prepare(
+        `SELECT r.id, r.project_id, p.slug AS project_slug, p.name AS project_name,
+                r.version, r.title, r.release_notes, r.highlights_json,
+                r.d1_migration_required, r.breaking, r.released_at, r.updated_at
+         FROM releases r
+         LEFT JOIN catalog_projects p ON p.id = r.project_id
+         ORDER BY r.released_at DESC`
+      )
+      .all<ReleaseDbRow>();
+
+    for (const row of rows.results) {
+      const entry = mapReleaseDbRow(row);
+      const list = map.get(row.project_id) ?? [];
+      list.push(entry);
+      map.set(row.project_id, list);
+    }
+  } catch {
+    // Fallback to empty map
+  }
+  return map;
+}
+
 // ---------------------------------------------------------------------------
 // Global Security Headers & Strict Allowlist CORS
 // ---------------------------------------------------------------------------
@@ -389,7 +698,7 @@ app.use('*', async (c: AppContext, next: Next) => {
   if (origin && allowlist.includes(origin)) {
     c.header('Access-Control-Allow-Origin', origin);
     c.header('Vary', 'Origin');
-    c.header('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Job-Token, X-Requested-With');
     c.header('Access-Control-Allow-Credentials', 'true');
   }
@@ -1082,9 +1391,10 @@ async function handleGoogleOAuthCallback(c: AppContext) {
   const settingsMap = await readSettingsMap(c.env.MASTER_DB);
   const clientId = (settingsMap.google_client_id || c.env.GOOGLE_CLIENT_ID || '').trim();
   let clientSecret = (c.env.GOOGLE_CLIENT_SECRET || '').trim();
-  if (settingsMap.google_client_secret_enc && c.env.MASTER_ENCRYPTION_KEY) {
+  if (settingsMap.google_client_secret_enc) {
     try {
-      clientSecret = await decryptToken(settingsMap.google_client_secret_enc, c.env.MASTER_ENCRYPTION_KEY);
+      const aesSecret = await resolveEncryptionSecret(c.env);
+      clientSecret = await decryptToken(settingsMap.google_client_secret_enc, aesSecret);
     } catch {
       return c.json({ error: 'Unable to decrypt Google OAuth credentials.' }, 500);
     }
@@ -1430,20 +1740,33 @@ app.post('/api/auth/logout', async (c: AppContext) => {
 // GET /api/catalog — List active catalog projects (zero internal weights or repo paths exposed)
 app.get('/api/catalog', async (c: AppContext) => {
   try {
-    const rows = await c.env.MASTER_DB.prepare(
-      `SELECT id, slug, name, tagline, description, tier_name,
-              price_bdt, renewal_bdt, billing_days, demo_url, bundle_version,
-              domain_mode, features_json, release_notes_json, is_active, created_at, updated_at
-       FROM catalog_projects
-       WHERE is_active = 1
-       ORDER BY capacity_weight DESC, price_bdt DESC`
-    ).all<Record<string, unknown>>();
+    await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
+    const [rows, releasesMap] = await Promise.all([
+      c.env.MASTER_DB.prepare(
+        `SELECT id, slug, name, tagline, description, tier_name,
+                price_bdt, renewal_bdt, billing_days, demo_url, thumbnail_url, bundle_version,
+                domain_mode, features_json, release_notes_json, is_active, created_at, updated_at
+         FROM catalog_projects
+         WHERE is_active = 1
+         ORDER BY capacity_weight DESC, price_bdt DESC`
+      ).all<Record<string, unknown>>(),
+      loadReleasesByProjectMap(c.env.MASTER_DB),
+    ]);
 
-    const projects = rows.results.map((r: Record<string, unknown>) => ({
-      ...r,
-      is_active: r.is_active === 1,
-      features: parseJsonStringArray(r.features_json),
-    }));
+    const projects = rows.results.map((r: Record<string, unknown>) => {
+      const pid = String(r.id ?? '');
+      const rels = releasesMap.get(pid) ?? parseLegacyReleaseNotesJson(r.release_notes_json, pid);
+      return {
+        ...r,
+        thumbnail_url:
+          typeof r.thumbnail_url === 'string' && isSafeBrandAssetUrl(r.thumbnail_url)
+            ? r.thumbnail_url
+            : null,
+        is_active: r.is_active === 1,
+        features: parseJsonStringArray(r.features_json),
+        releases: rels,
+      };
+    });
 
     return c.json({ projects });
   } catch {
@@ -2438,21 +2761,35 @@ app.post('/api/buyer/tickets', verifyBuyerAuth, async (c: AppContext) => {
 
 // GET /api/admin/projects
 app.get('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
-  const rows = await c.env.MASTER_DB.prepare(
-    `SELECT * FROM catalog_projects ORDER BY capacity_weight DESC, created_at DESC`
-  ).all<Record<string, unknown>>();
+  await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
+  const [rows, releasesMap] = await Promise.all([
+    c.env.MASTER_DB.prepare(
+      `SELECT * FROM catalog_projects ORDER BY capacity_weight DESC, created_at DESC`
+    ).all<Record<string, unknown>>(),
+    loadReleasesByProjectMap(c.env.MASTER_DB),
+  ]);
 
   return c.json({
-    projects: rows.results.map((r: Record<string, unknown>) => ({
-      ...r,
-      is_active: r.is_active === 1,
-      features: parseJsonStringArray(r.features_json),
-    })),
+    projects: rows.results.map((r: Record<string, unknown>) => {
+      const pid = String(r.id ?? '');
+      const rels = releasesMap.get(pid) ?? parseLegacyReleaseNotesJson(r.release_notes_json, pid);
+      return {
+        ...r,
+        thumbnail_url:
+          typeof r.thumbnail_url === 'string' && isSafeBrandAssetUrl(r.thumbnail_url)
+            ? r.thumbnail_url
+            : null,
+        is_active: r.is_active === 1,
+        features: parseJsonStringArray(r.features_json),
+        releases: rels,
+      };
+    }),
   });
 });
 
 // POST /api/admin/projects — Create catalog project template
 app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
+  await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
   const body = (await c.req.json().catch(() => ({}))) as {
     slug?: string;
     name?: string;
@@ -2463,12 +2800,14 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
     price_bdt?: number;
     renewal_bdt?: number;
     billing_days?: number;
-    demo_url?: string;
+    demo_url?: string | null;
+    thumbnail_url?: string | null;
     github_repo?: string;
     github_workflow?: string;
     bundle_version?: string;
     domain_mode?: DomainMode;
     features?: string[];
+    is_active?: boolean;
   };
 
   if (!body.name || !body.slug || !body.github_repo) {
@@ -2486,6 +2825,14 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
     return c.json({ error: 'demo_url must be a valid http(s) URL.' }, 400);
   }
 
+  let verifiedThumb: string | null = null;
+  if (body.thumbnail_url && body.thumbnail_url.trim() !== '') {
+    if (!isSafeBrandAssetUrl(body.thumbnail_url)) {
+      return c.json({ error: 'Invalid thumbnail image URL.' }, 400);
+    }
+    verifiedThumb = body.thumbnail_url.trim();
+  }
+
   const tierName: TierName =
     body.capacity_weight === 100 ? 'dedicated' : body.capacity_weight === 50 ? 'shared_medium' : 'shared_light';
   const domainMode: DomainMode = body.domain_mode ?? 'custom_domain';
@@ -2495,9 +2842,9 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
   await c.env.MASTER_DB.prepare(
     `INSERT INTO catalog_projects (
        id, slug, name, tagline, description, tier_name, capacity_weight,
-       price_bdt, renewal_bdt, billing_days, demo_url, github_repo, github_workflow,
+       price_bdt, renewal_bdt, billing_days, demo_url, thumbnail_url, github_repo, github_workflow,
        github_ref, bundle_version, domain_mode, features_json, is_active, created_at, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'main', ?14, ?15, ?16, 1, ?17, ?17)`
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'main', ?15, ?16, ?17, ?18, ?19, ?19)`
   )
     .bind(
       id,
@@ -2511,11 +2858,13 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
       Math.max(0, Math.round(body.renewal_bdt ?? 0)),
       Math.max(1, Math.round(body.billing_days ?? 30)),
       verifiedDemoUrl,
+      verifiedThumb,
       body.github_repo.trim(),
       (body.github_workflow ?? 'provision.yml').trim(),
       (body.bundle_version ?? '1.0.0').trim(),
       domainMode,
       JSON.stringify(Array.isArray(body.features) ? body.features : []),
+      body.is_active === false ? 0 : 1,
       ts
     )
     .run();
@@ -2523,15 +2872,18 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
   return c.json({ ok: true, id }, 201);
 });
 
-// PATCH /api/admin/projects/:id — Update weight, pricing, demo link, repo, version, domain_mode, or active state
+// PATCH /api/admin/projects/:id — Update weight, pricing, demo link, thumbnail, repo, version, domain_mode, or active state
 app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
+  await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
   const id = c.req.param('id');
   const body = (await c.req.json().catch(() => ({}))) as {
     name?: string;
+    tagline?: string;
     capacity_weight?: number;
     price_bdt?: number;
     renewal_bdt?: number;
     demo_url?: string | null;
+    thumbnail_url?: string | null;
     github_repo?: string;
     github_workflow?: string;
     bundle_version?: string;
@@ -2540,9 +2892,9 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
     is_active?: boolean;
   };
 
-  const existing = await c.env.MASTER_DB.prepare(`SELECT id FROM catalog_projects WHERE id = ?1`)
+  const existing = await c.env.MASTER_DB.prepare(`SELECT id, demo_url, thumbnail_url FROM catalog_projects WHERE id = ?1`)
     .bind(id)
-    .first<{ id: string }>();
+    .first<{ id: string; demo_url: string | null; thumbnail_url: string | null }>();
   if (!existing) return c.json({ error: 'Project not found.' }, 404);
 
   if (body.capacity_weight !== undefined && !isValidWeight(body.capacity_weight)) {
@@ -2552,11 +2904,28 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
     return c.json({ error: 'domain_mode must be custom_domain or free_subdomain.' }, 400);
   }
 
-  let verifiedDemoUrl: string | null = null;
-  if (body.demo_url !== undefined && body.demo_url !== null && body.demo_url.trim() !== '') {
-    verifiedDemoUrl = safeHttpsUrl(body.demo_url);
-    if (!verifiedDemoUrl) {
-      return c.json({ error: 'demo_url must be a valid http(s) URL.' }, 400);
+  let nextDemoUrl: string | null = existing.demo_url;
+  if (body.demo_url !== undefined) {
+    if (body.demo_url === null || body.demo_url.trim() === '') {
+      nextDemoUrl = null;
+    } else {
+      const verified = safeHttpsUrl(body.demo_url);
+      if (!verified) {
+        return c.json({ error: 'demo_url must be a valid http(s) URL.' }, 400);
+      }
+      nextDemoUrl = verified;
+    }
+  }
+
+  let nextThumbUrl: string | null = existing.thumbnail_url;
+  if (body.thumbnail_url !== undefined) {
+    if (body.thumbnail_url === null || body.thumbnail_url.trim() === '') {
+      nextThumbUrl = null;
+    } else {
+      if (!isSafeBrandAssetUrl(body.thumbnail_url)) {
+        return c.json({ error: 'Invalid thumbnail image URL.' }, 400);
+      }
+      nextThumbUrl = body.thumbnail_url.trim();
     }
   }
 
@@ -2572,27 +2941,31 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
   await c.env.MASTER_DB.prepare(
     `UPDATE catalog_projects
      SET name = COALESCE(?1, name),
-         capacity_weight = COALESCE(?2, capacity_weight),
-         tier_name = COALESCE(?3, tier_name),
-         price_bdt = COALESCE(?4, price_bdt),
-         renewal_bdt = COALESCE(?5, renewal_bdt),
-         demo_url = COALESCE(?6, demo_url),
-         github_repo = COALESCE(?7, github_repo),
-         github_workflow = COALESCE(?8, github_workflow),
-         bundle_version = COALESCE(?9, bundle_version),
-         domain_mode = COALESCE(?10, domain_mode),
-         release_notes_json = COALESCE(?11, release_notes_json),
-         is_active = COALESCE(?12, is_active),
-         updated_at = ?13
-     WHERE id = ?14`
+         tagline = COALESCE(?2, tagline),
+         capacity_weight = COALESCE(?3, capacity_weight),
+         tier_name = COALESCE(?4, tier_name),
+         price_bdt = COALESCE(?5, price_bdt),
+         renewal_bdt = COALESCE(?6, renewal_bdt),
+         demo_url = ?7,
+         thumbnail_url = ?8,
+         github_repo = COALESCE(?9, github_repo),
+         github_workflow = COALESCE(?10, github_workflow),
+         bundle_version = COALESCE(?11, bundle_version),
+         domain_mode = COALESCE(?12, domain_mode),
+         release_notes_json = COALESCE(?13, release_notes_json),
+         is_active = COALESCE(?14, is_active),
+         updated_at = ?15
+     WHERE id = ?16`
   )
     .bind(
       body.name ?? null,
+      body.tagline ?? null,
       body.capacity_weight ?? null,
       tierName,
       body.price_bdt !== undefined ? Math.max(0, Math.round(body.price_bdt)) : null,
       body.renewal_bdt !== undefined ? Math.max(0, Math.round(body.renewal_bdt)) : null,
-      verifiedDemoUrl,
+      nextDemoUrl,
+      nextThumbUrl,
       body.github_repo ?? null,
       body.github_workflow ?? null,
       body.bundle_version ?? null,
@@ -2628,7 +3001,362 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
     }
   }
 
-  return c.json({ ok: true, flagged_updates: flaggedUpdates });
+  return c.json({ ok: true, flagged_updates: flaggedUpdates, thumbnail_url: nextThumbUrl });
+});
+
+// DELETE /api/admin/projects/:id — Delete an unused catalog project
+app.delete('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Project ID is required.' }, 400);
+
+  const inUse = await c.env.MASTER_DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM deployments WHERE project_id = ?1 AND status != 'cancelled_ns_expired'`
+  )
+    .bind(id)
+    .first<{ cnt: number }>();
+
+  if ((inUse?.cnt ?? 0) > 0) {
+    return c.json({ error: 'Cannot delete package while active or pending orders reference it. Hide it instead.' }, 409);
+  }
+
+  await ensureReleasesTable(c.env.MASTER_DB);
+  await c.env.MASTER_DB.prepare(`DELETE FROM releases WHERE project_id = ?1`).bind(id).run();
+  await c.env.MASTER_DB.prepare(`DELETE FROM catalog_projects WHERE id = ?1`).bind(id).run();
+  return c.json({ ok: true, deleted_id: id });
+});
+
+// POST /api/admin/projects/:id/thumbnail — Upload/replace package cover photo to R2 (or data-URI fallback) & persist in D1
+app.post('/api/admin/projects/:id/thumbnail', verifyAdminAuth, async (c: AppContext) => {
+  await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Project ID is required.' }, 400);
+
+  const existing = await c.env.MASTER_DB.prepare(`SELECT id FROM catalog_projects WHERE id = ?1 LIMIT 1`)
+    .bind(id)
+    .first<{ id: string }>();
+  if (!existing) return c.json({ error: 'Package not found in database.' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as { data_url?: string };
+  const parsed = validateBrandUploadDataUrl(body.data_url ?? '', 1536 * 1024); // Up to 1.5 MB for package cover photos
+  if (!parsed.ok) {
+    return c.json({ error: parsed.error }, 400);
+  }
+
+  let savedUrl = (body.data_url ?? '').trim();
+  const bucket = c.env.MASTER_R2 ?? c.env.R2;
+  if (bucket?.put) {
+    try {
+      const rawPrefix = (c.env.R2_MEDIA_PREFIX ?? 'branding/').replace(/^\/+/, '');
+      const prefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
+      const safeProjectKey = id.replace(/[^a-z0-9_-]/gi, '').slice(0, 32) || 'pkg';
+      const filename = `pkg_${safeProjectKey}_${Date.now()}_${newId('').slice(1)}.${parsed.ext}`;
+      await bucket.put(`${prefix}${filename}`, parsed.bytes, {
+        httpMetadata: {
+          contentType: parsed.mime,
+          cacheControl: 'public, max-age=3600',
+        },
+      });
+      savedUrl = `/api/public/media/${filename}`;
+    } catch {
+      // Safe data-URI fallback if R2 binding fails at runtime
+    }
+  }
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE catalog_projects SET thumbnail_url = ?1, updated_at = ?2 WHERE id = ?3`
+  )
+    .bind(savedUrl, nowIso(), id)
+    .run();
+
+  return c.json({ ok: true, id, thumbnail_url: savedUrl }, 201);
+});
+
+// DELETE /api/admin/projects/:id/thumbnail — Remove package cover photo and revert to default preview
+app.delete('/api/admin/projects/:id/thumbnail', verifyAdminAuth, async (c: AppContext) => {
+  await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Project ID is required.' }, 400);
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE catalog_projects SET thumbnail_url = NULL, updated_at = ?1 WHERE id = ?2`
+  )
+    .bind(nowIso(), id)
+    .run();
+
+  return c.json({ ok: true, id, thumbnail_url: null });
+});
+
+// ===========================================================================
+// ADMIN RELEASES CRUD (D1 `releases` table + catalog_projects sync)
+// ===========================================================================
+
+// GET /api/admin/releases — Full list of saved releases from D1
+app.get('/api/admin/releases', verifyAdminAuth, async (c: AppContext) => {
+  try {
+    await backfillLegacyReleasesIfNeeded(c.env.MASTER_DB);
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT r.id, r.project_id, p.slug AS project_slug, p.name AS project_name,
+              r.version, r.title, r.release_notes, r.highlights_json,
+              r.d1_migration_required, r.breaking, r.released_at, r.updated_at
+       FROM releases r
+       LEFT JOIN catalog_projects p ON p.id = r.project_id
+       ORDER BY r.released_at DESC`
+    ).all<ReleaseDbRow>();
+
+    return c.json({ releases: rows.results.map(mapReleaseDbRow) });
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : 'Failed to load releases.', releases: [] },
+      500
+    );
+  }
+});
+
+// POST /api/admin/releases — Create & publish a new release in D1
+app.post('/api/admin/releases', verifyAdminAuth, async (c: AppContext) => {
+  await ensureReleasesTable(c.env.MASTER_DB);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    project_id?: string;
+    version?: string;
+    title?: string;
+    release_notes?: string;
+    highlights?: string[];
+    d1_migration_required?: boolean;
+    breaking?: boolean;
+  };
+
+  const projectId = (body.project_id ?? '').trim();
+  const cleanVer = (body.version ?? '').trim().replace(/^v/i, '');
+  if (!projectId) return c.json({ error: 'project_id is required.' }, 400);
+  if (!/^\d+\.\d+\.\d+$/.test(cleanVer)) {
+    return c.json({ error: 'Version must follow semantic format like 2.5.0.' }, 400);
+  }
+
+  const project = await c.env.MASTER_DB.prepare(
+    `SELECT id, slug, name FROM catalog_projects WHERE id = ?1 LIMIT 1`
+  )
+    .bind(projectId)
+    .first<{ id: string; slug: string; name: string }>();
+
+  const title = (body.title ?? '').trim() || `Release v${cleanVer}`;
+  const highlightsFromBody = Array.isArray(body.highlights)
+    ? body.highlights.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+  const rawNotes = (body.release_notes ?? '').trim();
+  const highlights =
+    highlightsFromBody.length > 0
+      ? highlightsFromBody
+      : rawNotes
+        ? rawNotes.split('\n').map((s) => s.trim()).filter(Boolean)
+        : ['Updated edge Worker bundle and dependency patches.'];
+  const releaseNotes = rawNotes || highlights.join('\n');
+
+  const id = newId('rel');
+  const ts = nowIso();
+  const migrationFlag = body.d1_migration_required ? 1 : 0;
+  const breakingFlag = body.breaking ? 1 : 0;
+
+  await c.env.MASTER_DB.prepare(
+    `INSERT INTO releases (
+       id, project_id, version, title, release_notes, highlights_json,
+       d1_migration_required, breaking, released_at, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`
+  )
+    .bind(
+      id,
+      projectId,
+      cleanVer,
+      title.slice(0, 160),
+      releaseNotes.slice(0, 4000),
+      JSON.stringify(highlights),
+      migrationFlag,
+      breakingFlag,
+      ts
+    )
+    .run();
+
+  let flaggedUpdates = 0;
+  if (project) {
+    await syncProjectReleasesCache(c.env.MASTER_DB, projectId);
+    const activeDeps = await c.env.MASTER_DB.prepare(
+      `SELECT id, deployed_version
+       FROM deployments
+       WHERE project_id = ?1 AND status = 'live' AND deployed_version IS NOT NULL`
+    )
+      .bind(projectId)
+      .all<{ id: string; deployed_version: string | null }>();
+
+    for (const dep of activeDeps.results) {
+      if (isUpgradeAvailable(dep.deployed_version, cleanVer)) {
+        await c.env.MASTER_DB.prepare(
+          `UPDATE deployments SET update_available = 1, updated_at = ?1 WHERE id = ?2`
+        )
+          .bind(ts, dep.id)
+          .run();
+        await writeLog(
+          c,
+          dep.id,
+          'info',
+          'lifecycle',
+          `New release ${project.name} v${cleanVer} published. Deployment flagged as Update Available.`
+        );
+        flaggedUpdates++;
+      }
+    }
+  }
+
+  return c.json(
+    {
+      ok: true,
+      flagged_updates: flaggedUpdates,
+      release: {
+        id,
+        project_id: projectId,
+        project_slug: project?.slug,
+        project_name: project?.name,
+        version: cleanVer,
+        title: title.slice(0, 160),
+        release_notes: releaseNotes.slice(0, 4000),
+        highlights,
+        d1_migration_required: migrationFlag === 1,
+        breaking: breakingFlag === 1,
+        released_at: ts,
+        updated_at: ts,
+      },
+    },
+    201
+  );
+});
+
+// PUT /api/admin/releases/:id — Update version, title, release_notes, or migration flag in D1
+app.put('/api/admin/releases/:id', verifyAdminAuth, async (c: AppContext) => {
+  await ensureReleasesTable(c.env.MASTER_DB);
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Release ID is required.' }, 400);
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT r.id, r.project_id, p.slug AS project_slug, p.name AS project_name,
+            r.version, r.title, r.release_notes, r.highlights_json,
+            r.d1_migration_required, r.breaking, r.released_at, r.updated_at
+     FROM releases r
+     LEFT JOIN catalog_projects p ON p.id = r.project_id
+     WHERE r.id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<ReleaseDbRow>();
+
+  if (!existing) {
+    return c.json({ error: 'Release not found.' }, 404);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    version?: string;
+    title?: string;
+    release_notes?: string;
+    highlights?: string[];
+    d1_migration_required?: boolean;
+    breaking?: boolean;
+  };
+
+  const nextVersion =
+    body.version !== undefined ? body.version.trim().replace(/^v/i, '') : existing.version;
+  if (!/^\d+\.\d+\.\d+$/.test(nextVersion)) {
+    return c.json({ error: 'Version must follow semantic format like 2.5.0.' }, 400);
+  }
+
+  const nextTitle =
+    body.title !== undefined ? body.title.trim().slice(0, 160) : existing.title;
+  if (!nextTitle) {
+    return c.json({ error: 'Release title cannot be empty.' }, 400);
+  }
+
+  let nextHighlights = parseJsonStringArray(existing.highlights_json);
+  let nextNotes = existing.release_notes;
+  if (body.release_notes !== undefined) {
+    nextNotes = body.release_notes.trim().slice(0, 4000);
+    nextHighlights = nextNotes
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } else if (Array.isArray(body.highlights)) {
+    nextHighlights = body.highlights.map((h) => String(h).trim()).filter(Boolean);
+    nextNotes = nextHighlights.join('\n').slice(0, 4000);
+  }
+
+  const nextMigration =
+    body.d1_migration_required !== undefined
+      ? body.d1_migration_required
+        ? 1
+        : 0
+      : existing.d1_migration_required;
+  const nextBreaking =
+    body.breaking !== undefined ? (body.breaking ? 1 : 0) : existing.breaking;
+  const ts = nowIso();
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE releases
+     SET version = ?1,
+         title = ?2,
+         release_notes = ?3,
+         highlights_json = ?4,
+         d1_migration_required = ?5,
+         breaking = ?6,
+         updated_at = ?7
+     WHERE id = ?8`
+  )
+    .bind(
+      nextVersion,
+      nextTitle,
+      nextNotes,
+      JSON.stringify(nextHighlights),
+      nextMigration,
+      nextBreaking,
+      ts,
+      id
+    )
+    .run();
+
+  await syncProjectReleasesCache(c.env.MASTER_DB, existing.project_id);
+
+  return c.json({
+    ok: true,
+    release: {
+      id,
+      project_id: existing.project_id,
+      project_slug: existing.project_slug ?? undefined,
+      project_name: existing.project_name ?? undefined,
+      version: nextVersion,
+      title: nextTitle,
+      release_notes: nextNotes,
+      highlights: nextHighlights,
+      d1_migration_required: nextMigration === 1,
+      breaking: nextBreaking === 1,
+      released_at: existing.released_at,
+      updated_at: ts,
+    },
+  });
+});
+
+// DELETE /api/admin/releases/:id — Permanently delete a release row from D1 & sync catalog cache
+app.delete('/api/admin/releases/:id', verifyAdminAuth, async (c: AppContext) => {
+  await ensureReleasesTable(c.env.MASTER_DB);
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Release ID is required.' }, 400);
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, project_id, version FROM releases WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{ id: string; project_id: string; version: string }>();
+
+  if (!existing) {
+    return c.json({ error: 'Release not found.' }, 404);
+  }
+
+  await c.env.MASTER_DB.prepare(`DELETE FROM releases WHERE id = ?1`).bind(id).run();
+  await syncProjectReleasesCache(c.env.MASTER_DB, existing.project_id);
+
+  return c.json({ ok: true, deleted_id: id, project_id: existing.project_id });
 });
 
 // GET /api/admin/docs/context — Admin-only provisioning contract metadata with dynamic origin
@@ -2651,7 +3379,7 @@ app.get('/api/admin/docs/context', verifyAdminAuth, async (c: AppContext) => {
   });
 });
 
-// GET /api/admin/settings — White-label branding, support links, auto-detected endpoints & Google OAuth status (never exposes secrets)
+// GET /api/admin/settings — White-label branding, GitHub integration, support links, auto-detected endpoints & Google OAuth status (never exposes secrets)
 app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
   const settingsMap = await readSettingsMap(c.env.MASTER_DB);
   const origin = await resolveRequestOrigin(c, settingsMap);
@@ -2672,6 +3400,21 @@ app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
       support_telegram: settingsMap.support_telegram || '',
       support_whatsapp: settingsMap.support_whatsapp || '',
       support_email: settingsMap.support_email || '',
+      bkash_number: settingsMap.bkash_number || '',
+      nagad_number: settingsMap.nagad_number || '',
+      rocket_number: settingsMap.rocket_number || '',
+      takapulse_gateway_url: settingsMap.takapulse_gateway_url || 'https://pay.takapulse.app',
+      takapulse_enabled: settingsMap.takapulse_enabled !== 'false',
+      ns_deadline_hours: Number(settingsMap.ns_deadline_hours) || 72,
+      default_billing_days: Number(settingsMap.default_billing_days) || 30,
+      master_r2_bucket: settingsMap.master_r2_bucket || 'zxstudio-assets',
+      github_org: settingsMap.github_org || '',
+      github_default_workflow: settingsMap.github_default_workflow || 'provision.yml',
+      github_token_configured: Boolean(
+        settingsMap.github_dispatch_token_enc || c.env.GITHUB_DISPATCH_TOKEN
+      ),
+      github_token_hint: settingsMap.github_dispatch_token_hint || null,
+      auto_suspend_expired: settingsMap.auto_suspend_expired !== 'false',
     },
     detected_origin: origin,
     webhook_url: `${origin}/api/webhooks/takapulse`,
@@ -2679,7 +3422,7 @@ app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
   });
 });
 
-// PATCH /api/admin/settings — Save Site Branding, Support Links, optional site_url override & encrypted credentials
+// PATCH /api/admin/settings — Save Site Branding, GitHub Integration, Support Links, optional site_url override & encrypted credentials
 app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     site_name?: string;
@@ -2695,6 +3438,19 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
     support_whatsapp?: string;
     support_email?: string;
     admin_password?: string;
+    bkash_number?: string;
+    nagad_number?: string;
+    rocket_number?: string;
+    takapulse_gateway_url?: string;
+    takapulse_enabled?: boolean;
+    ns_deadline_hours?: number;
+    default_billing_days?: number;
+    master_r2_bucket?: string;
+    auto_suspend_expired?: boolean;
+    github_org?: string;
+    github_default_workflow?: string;
+    github_dispatch_token?: string;
+    clear_github_token?: boolean;
   };
 
   if (body.site_url !== undefined) {
@@ -2757,6 +3513,73 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
     await upsertSetting(c.env.MASTER_DB, 'support_email', raw.slice(0, 160));
   }
 
+  if (body.bkash_number !== undefined) {
+    await upsertSetting(c.env.MASTER_DB, 'bkash_number', body.bkash_number.trim().slice(0, 40));
+  }
+  if (body.nagad_number !== undefined) {
+    await upsertSetting(c.env.MASTER_DB, 'nagad_number', body.nagad_number.trim().slice(0, 40));
+  }
+  if (body.rocket_number !== undefined) {
+    await upsertSetting(c.env.MASTER_DB, 'rocket_number', body.rocket_number.trim().slice(0, 40));
+  }
+  if (body.takapulse_gateway_url !== undefined) {
+    const rawGw = body.takapulse_gateway_url.trim();
+    if (rawGw && !safeHttpsUrl(rawGw)) {
+      return c.json({ error: 'TakaPulse Gateway URL must be a valid https:// URL.' }, 400);
+    }
+    await upsertSetting(c.env.MASTER_DB, 'takapulse_gateway_url', rawGw.replace(/\/+$/, ''));
+  }
+  if (body.takapulse_enabled !== undefined) {
+    await upsertSetting(c.env.MASTER_DB, 'takapulse_enabled', body.takapulse_enabled ? 'true' : 'false');
+  }
+  if (body.ns_deadline_hours !== undefined) {
+    const hours = Math.max(24, Math.min(168, Math.round(Number(body.ns_deadline_hours) || 72)));
+    await upsertSetting(c.env.MASTER_DB, 'ns_deadline_hours', String(hours));
+  }
+  if (body.default_billing_days !== undefined) {
+    const days = Math.max(7, Math.min(365, Math.round(Number(body.default_billing_days) || 30)));
+    await upsertSetting(c.env.MASTER_DB, 'default_billing_days', String(days));
+  }
+  if (body.master_r2_bucket !== undefined) {
+    await upsertSetting(c.env.MASTER_DB, 'master_r2_bucket', body.master_r2_bucket.trim().slice(0, 100));
+  }
+  if (body.auto_suspend_expired !== undefined) {
+    await upsertSetting(
+      c.env.MASTER_DB,
+      'auto_suspend_expired',
+      body.auto_suspend_expired ? 'true' : 'false'
+    );
+  }
+
+  // GitHub Integration settings
+  if (body.github_org !== undefined) {
+    const cleanOrg = body.github_org.trim();
+    if (cleanOrg && !/^[A-Za-z0-9_.-]{1,100}$/.test(cleanOrg)) {
+      return c.json({ error: 'GitHub Owner / Org may only contain letters, numbers, dots, underscores, or hyphens.' }, 400);
+    }
+    await upsertSetting(c.env.MASTER_DB, 'github_org', cleanOrg);
+  }
+
+  if (body.github_default_workflow !== undefined) {
+    const cleanWorkflow = body.github_default_workflow.trim() || 'provision.yml';
+    if (!/^[A-Za-z0-9_.-]+\.ya?ml$/.test(cleanWorkflow)) {
+      return c.json({ error: 'Default Workflow File must end with .yml or .yaml (for example: provision.yml).' }, 400);
+    }
+    await upsertSetting(c.env.MASTER_DB, 'github_default_workflow', cleanWorkflow);
+  }
+
+  if (body.clear_github_token) {
+    await upsertSetting(c.env.MASTER_DB, 'github_dispatch_token_enc', '', true);
+    await upsertSetting(c.env.MASTER_DB, 'github_dispatch_token_hint', '', false);
+  } else if (body.github_dispatch_token && body.github_dispatch_token.trim().length > 0) {
+    const rawGhToken = body.github_dispatch_token.trim();
+    const aesSecret = await resolveEncryptionSecret(c.env);
+    const encrypted = await encryptToken(rawGhToken, aesSecret);
+    const hint = getTokenHint(rawGhToken);
+    await upsertSetting(c.env.MASTER_DB, 'github_dispatch_token_enc', encrypted, true);
+    await upsertSetting(c.env.MASTER_DB, 'github_dispatch_token_hint', hint, false);
+  }
+
   if (body.admin_password && body.admin_password.trim().length > 0) {
     const cleanPass = body.admin_password.trim();
     if (cleanPass.length < 8) {
@@ -2790,11 +3613,9 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
     await upsertSetting(c.env.MASTER_DB, 'google_client_secret_enc', '', true);
     await upsertSetting(c.env.MASTER_DB, 'google_client_secret_hint', '', false);
   } else if (body.google_client_secret && body.google_client_secret.trim().length > 0) {
-    if (!c.env.MASTER_ENCRYPTION_KEY) {
-      return c.json({ error: 'MASTER_ENCRYPTION_KEY secret is required to encrypt credentials.' }, 500);
-    }
     const rawSecret = body.google_client_secret.trim();
-    const encrypted = await encryptToken(rawSecret, c.env.MASTER_ENCRYPTION_KEY);
+    const aesSecret = await resolveEncryptionSecret(c.env);
+    const encrypted = await encryptToken(rawSecret, aesSecret);
     const hint = getTokenHint(rawSecret);
     await upsertSetting(c.env.MASTER_DB, 'google_client_secret_enc', encrypted, true);
     await upsertSetting(c.env.MASTER_DB, 'google_client_secret_hint', hint, false);
@@ -2810,7 +3631,70 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
       refreshed.google_client_secret_enc || c.env.GOOGLE_CLIENT_SECRET
     ),
     google_client_secret_hint: refreshed.google_client_secret_hint || null,
+    github_token_configured: Boolean(
+      refreshed.github_dispatch_token_enc || c.env.GITHUB_DISPATCH_TOKEN
+    ),
+    github_token_hint: refreshed.github_dispatch_token_hint || null,
   });
+});
+
+// POST /api/admin/github/test — Test saved (or newly entered) GitHub Dispatch Token via GET https://api.github.com/user
+app.post('/api/admin/github/test', verifyAdminAuth, async (c: AppContext) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    github_dispatch_token?: string;
+  };
+
+  const inlineToken = (body.github_dispatch_token ?? '').trim();
+  const token = inlineToken || (await resolveGithubDispatchToken(c.env));
+
+  if (!token) {
+    return c.json(
+      { ok: false, error: 'No GitHub dispatch token is configured. Paste a token and save first.' },
+      400
+    );
+  }
+
+  try {
+    const res = await fetch('https://api.github.com/user', {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${token}`,
+        'User-Agent': 'ZxStudio-ControlPanel/1.0',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    const payload = (await res.json().catch(() => ({}))) as {
+      login?: string;
+      name?: string | null;
+      message?: string;
+    };
+
+    if (!res.ok || !payload.login) {
+      const detail = payload.message || `HTTP ${res.status}`;
+      return c.json(
+        { ok: false, error: `GitHub rejected the token (${res.status}): ${detail}` },
+        400
+      );
+    }
+
+    return c.json({
+      ok: true,
+      username: payload.login,
+      name: payload.name ?? null,
+      scopes: res.headers.get('x-oauth-scopes') ?? '',
+    });
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reach GitHub API.',
+      },
+      502
+    );
+  }
 });
 
 // POST /api/admin/branding/upload — Secure Logo / Favicon upload to Master R2 (with safe data-URI fallback)
@@ -2824,23 +3708,28 @@ app.post('/api/admin/branding/upload', verifyAdminAuth, async (c: AppContext) =>
     return c.json({ error: 'target must be "logo" or "favicon".' }, 400);
   }
 
-  const parsed = validateBrandUploadDataUrl(body.data_url ?? '');
+  const parsed = validateBrandUploadDataUrl(body.data_url ?? '', 512 * 1024);
   if (!parsed.ok) {
     return c.json({ error: parsed.error }, 400);
   }
 
   let savedUrl = (body.data_url ?? '').trim();
-  if (c.env.MASTER_R2?.put) {
-    const rawPrefix = (c.env.R2_MEDIA_PREFIX ?? 'branding/').replace(/^\/+/, '');
-    const prefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
-    const filename = `${body.target}_${Date.now()}_${newId('').slice(1)}.${parsed.ext}`;
-    await c.env.MASTER_R2.put(`${prefix}${filename}`, parsed.bytes, {
-      httpMetadata: {
-        contentType: parsed.mime,
-        cacheControl: 'public, max-age=3600',
-      },
-    });
-    savedUrl = `/api/public/media/${filename}`;
+  const bucket = c.env.MASTER_R2 ?? c.env.R2;
+  if (bucket?.put) {
+    try {
+      const rawPrefix = (c.env.R2_MEDIA_PREFIX ?? 'branding/').replace(/^\/+/, '');
+      const prefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
+      const filename = `${body.target}_${Date.now()}_${newId('').slice(1)}.${parsed.ext}`;
+      await bucket.put(`${prefix}${filename}`, parsed.bytes, {
+        httpMetadata: {
+          contentType: parsed.mime,
+          cacheControl: 'public, max-age=3600',
+        },
+      });
+      savedUrl = `/api/public/media/${filename}`;
+    } catch {
+      // Safe data-URI fallback if R2 binding is unavailable
+    }
   }
 
   const settingKey = body.target === 'logo' ? 'logo_url' : 'favicon_url';
@@ -3766,11 +4655,23 @@ async function dispatchDeploymentJob(
     .bind(jobTokenHash, tokenExpiresAt, targetStatus, nowIso(), deploymentId)
     .run();
 
-  const callbackOrigin = await resolveRequestOrigin(c);
+  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const githubToken = await resolveGithubDispatchToken(c.env, settingsMap);
+  if (!githubToken) {
+    throw new Error(
+      'GitHub Dispatch Token is not configured. Save a token in Admin -> Settings -> GitHub Integration.'
+    );
+  }
+
+  const workflowFile =
+    (row.github_workflow && row.github_workflow.trim()) ||
+    settingsMap.github_default_workflow ||
+    'provision.yml';
+  const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
   await triggerProvisionWorkflow({
-    githubToken: c.env.GITHUB_DISPATCH_TOKEN,
+    githubToken,
     repo: row.github_repo,
-    workflowFile: row.github_workflow,
+    workflowFile,
     ref: row.github_ref || 'main',
     deploymentId,
     jobToken,
@@ -3783,7 +4684,7 @@ async function dispatchDeploymentJob(
     deploymentId,
     'info',
     'dispatch',
-    `${reason}: dispatched ${row.github_workflow} with 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''} (zero CF secrets passed).`
+    `${reason}: dispatched ${workflowFile} with 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''} (zero CF secrets passed).`
   );
   return { ok: true, status: targetStatus };
 }

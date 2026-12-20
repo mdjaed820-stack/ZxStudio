@@ -31,6 +31,7 @@ import {
   type SupportTicketRecord,
   type SystemSettings,
   type TierName,
+  type TrackedReleaseRecord,
 } from '../../lib/types';
 import { DEFAULT_CATALOG_PROJECTS, DEFAULT_SYSTEM_SETTINGS } from '../data/seed';
 
@@ -39,6 +40,7 @@ const CLIENT_PREVIEW_KEY_LABEL = 'awd-client-session-aes256-label';
 
 interface ControlPanelState {
   projects: CatalogProject[];
+  trackedReleases: TrackedReleaseRecord[];
   accounts: CfAccountRecord[];
   buyers: Buyer[];
   deployments: DeploymentRecord[];
@@ -70,6 +72,7 @@ function makeNameservers(seed: string): [string, string] {
 function createCleanInitialState(): ControlPanelState {
   return {
     projects: DEFAULT_CATALOG_PROJECTS,
+    trackedReleases: [],
     accounts: [],
     buyers: [],
     deployments: [],
@@ -88,11 +91,22 @@ export interface ActionResult {
   checkoutUrl?: string;
   nameservers?: string[];
   zoneId?: string | null;
+  url?: string | null;
+}
+
+export interface GithubTestResult {
+  ok: boolean;
+  username?: string;
+  name?: string | null;
+  scopes?: string;
+  error?: string;
 }
 
 export type SaveSettingsInput = SystemSettings & {
   google_client_secret_raw?: string;
   clear_google_secret?: boolean;
+  github_dispatch_token_raw?: string;
+  clear_github_token?: boolean;
   admin_password_raw?: string;
 };
 
@@ -235,8 +249,9 @@ export function useControlStore() {
 
   const refreshAdminData = useCallback(async () => {
     try {
-      const [projRes, acctRes, depRes, buyerRes, logRes, setRes] = await Promise.all([
+      const [projRes, relRes, acctRes, depRes, buyerRes, logRes, setRes] = await Promise.all([
         fetch('/api/admin/projects', { credentials: 'include' }),
+        fetch('/api/admin/releases', { credentials: 'include' }),
         fetch('/api/admin/cf-accounts', { credentials: 'include' }),
         fetch('/api/admin/deployments', { credentials: 'include' }),
         fetch('/api/admin/buyers', { credentials: 'include' }),
@@ -250,8 +265,9 @@ export function useControlStore() {
         return (await res.json().catch(() => null)) as T | null;
       };
 
-      const [projData, acctData, depData, buyerData, logData, setData] = await Promise.all([
+      const [projData, relData, acctData, depData, buyerData, logData, setData] = await Promise.all([
         readJson<{ projects?: CatalogProject[] }>(projRes),
+        readJson<{ releases?: TrackedReleaseRecord[] }>(relRes),
         readJson<{ accounts?: CfAccountRecord[] }>(acctRes),
         readJson<{ deployments?: DeploymentRecord[] }>(depRes),
         readJson<{ buyers?: Buyer[] }>(buyerRes),
@@ -261,29 +277,50 @@ export function useControlStore() {
         }>(setRes),
       ]);
 
-      setState((prev) => ({
-        ...prev,
-        projects:
+      setState((prev) => {
+        const nextReleases = Array.isArray(relData?.releases)
+          ? relData!.releases!
+          : prev.trackedReleases;
+
+        const relByProject = new Map<string, TrackedReleaseRecord[]>();
+        for (const r of nextReleases) {
+          const list = relByProject.get(r.project_id) ?? [];
+          list.push(r);
+          relByProject.set(r.project_id, list);
+        }
+
+        const baseProjects =
           projData?.projects && projData.projects.length > 0
             ? projData.projects.map((p) => ({
                 ...p,
                 features: Array.isArray(p.features) ? p.features : [],
-                releases: Array.isArray(p.releases) ? p.releases : [],
+                releases:
+                  relByProject.get(p.id) ??
+                  (Array.isArray(p.releases) ? p.releases : []),
               }))
-            : prev.projects,
-        accounts: Array.isArray(acctData?.accounts) ? acctData!.accounts! : prev.accounts,
-        deployments: Array.isArray(depData?.deployments)
-          ? depData!.deployments!.map((d) => ({
-              ...d,
-              cf_nameservers: Array.isArray(d.cf_nameservers) ? d.cf_nameservers : [],
-            }))
-          : prev.deployments,
-        buyers: Array.isArray(buyerData?.buyers) ? buyerData!.buyers! : prev.buyers,
-        logs: Array.isArray(logData?.logs) ? logData!.logs! : prev.logs,
-        settings: setData?.settings
-          ? { ...prev.settings, ...setData.settings }
-          : prev.settings,
-      }));
+            : prev.projects.map((p) => ({
+                ...p,
+                releases: relByProject.get(p.id) ?? p.releases,
+              }));
+
+        return {
+          ...prev,
+          projects: baseProjects,
+          trackedReleases: nextReleases,
+          accounts: Array.isArray(acctData?.accounts) ? acctData!.accounts! : prev.accounts,
+          deployments: Array.isArray(depData?.deployments)
+            ? depData!.deployments!.map((d) => ({
+                ...d,
+                cf_nameservers: Array.isArray(d.cf_nameservers) ? d.cf_nameservers : [],
+              }))
+            : prev.deployments,
+          buyers: Array.isArray(buyerData?.buyers) ? buyerData!.buyers! : prev.buyers,
+          logs: Array.isArray(logData?.logs) ? logData!.logs! : prev.logs,
+          settings: setData?.settings
+            ? { ...prev.settings, ...setData.settings }
+            : prev.settings,
+        };
+      });
     } catch {
       // Keep empty real D1 state on network failure (never seed fake records)
     }
@@ -1734,7 +1771,7 @@ export function useControlStore() {
   );
 
   const saveProject = useCallback(
-    (input: {
+    async (input: {
       id?: string;
       name: string;
       tagline: string;
@@ -1743,11 +1780,12 @@ export function useControlStore() {
       price_bdt: number;
       renewal_bdt: number;
       demo_url: string;
+      thumbnail_url?: string | null;
       github_repo: string;
       github_workflow: string;
       bundle_version: string;
       is_active: boolean;
-    }): ActionResult => {
+    }): Promise<ActionResult> => {
       if (!input.name.trim() || !input.github_repo.trim()) {
         return { ok: false, message: 'Project name and GitHub repo are required.' };
       }
@@ -1756,6 +1794,10 @@ export function useControlStore() {
       const validatedDemo = trimmedDemo ? safeHttpsUrl(trimmedDemo) : null;
       if (trimmedDemo && !validatedDemo) {
         return { ok: false, message: 'Demo link must start with https:// or http://.' };
+      }
+
+      if (input.thumbnail_url && !isSafeBrandAssetUrl(input.thumbnail_url)) {
+        return { ok: false, message: 'Invalid package thumbnail image.' };
       }
 
       const tierName: TierName =
@@ -1767,6 +1809,47 @@ export function useControlStore() {
       const now = new Date().toISOString();
 
       if (input.id) {
+        let persistedThumb: string | null | undefined = input.thumbnail_url;
+        try {
+          const res = await fetch(`/api/admin/projects/${encodeURIComponent(input.id)}`, {
+            method: 'PATCH',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({
+              name: input.name.trim(),
+              tagline: input.tagline.trim(),
+              capacity_weight: input.capacity_weight,
+              domain_mode: input.domain_mode,
+              price_bdt: Math.max(0, Math.round(input.price_bdt)),
+              renewal_bdt: Math.max(0, Math.round(input.renewal_bdt)),
+              demo_url: validatedDemo,
+              ...(input.thumbnail_url !== undefined ? { thumbnail_url: input.thumbnail_url } : {}),
+              github_repo: input.github_repo.trim(),
+              github_workflow: input.github_workflow.trim() || 'provision.yml',
+              bundle_version: input.bundle_version.trim() || '1.0.0',
+              is_active: input.is_active,
+            }),
+          });
+          const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+          if (ct.includes('application/json')) {
+            const data = (await res.json().catch(() => ({}))) as {
+              error?: string;
+              thumbnail_url?: string | null;
+            };
+            if (!res.ok && res.status !== 404) {
+              return { ok: false, message: data.error ?? 'Failed to update package.' };
+            }
+            if (data.thumbnail_url !== undefined) {
+              persistedThumb = data.thumbnail_url;
+            }
+          }
+        } catch {
+          // Allow local preview fallback
+        }
+
         setState((prev) => ({
           ...prev,
           projects: prev.projects.map((p) =>
@@ -1781,6 +1864,7 @@ export function useControlStore() {
                   price_bdt: Math.max(0, Math.round(input.price_bdt)),
                   renewal_bdt: Math.max(0, Math.round(input.renewal_bdt)),
                   demo_url: validatedDemo,
+                  thumbnail_url: persistedThumb !== undefined ? persistedThumb : p.thumbnail_url,
                   github_repo: input.github_repo.trim(),
                   github_workflow: input.github_workflow.trim() || 'provision.yml',
                   bundle_version: input.bundle_version.trim() || '1.0.0',
@@ -1794,47 +1878,82 @@ export function useControlStore() {
         return { ok: true, message: 'Project updated.' };
       }
 
-      const slug = input.name
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '');
+      const slug =
+        input.name
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || makeId('tpl');
       const version = input.bundle_version.trim() || '1.0.0';
+      const defaultFeatures = [
+        input.domain_mode === 'free_subdomain'
+          ? 'Free instant web address included'
+          : 'Custom domain with automatic SSL',
+        'Dedicated private workspace',
+        'Secure cloud media storage',
+        'Automatic managed updates',
+      ];
+
+      let createdId = makeId('proj');
+      try {
+        const res = await fetch('/api/admin/projects', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            slug,
+            name: input.name.trim(),
+            tagline: input.tagline.trim() || 'Managed edge web deployment',
+            description: 'Pre-built bundle deployed with isolated site data and automatic HTTPS protection.',
+            capacity_weight: input.capacity_weight,
+            domain_mode: input.domain_mode,
+            price_bdt: Math.max(0, Math.round(input.price_bdt)),
+            renewal_bdt: Math.max(0, Math.round(input.renewal_bdt)),
+            billing_days: 30,
+            demo_url: validatedDemo,
+            thumbnail_url: input.thumbnail_url ?? null,
+            github_repo: input.github_repo.trim(),
+            github_workflow: input.github_workflow.trim() || 'provision.yml',
+            bundle_version: version,
+            features: defaultFeatures,
+            is_active: input.is_active,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? 'Failed to add package.' };
+          }
+          if (data.id) createdId = data.id;
+        }
+      } catch {
+        // Offline preview fallback
+      }
+
       const project: CatalogProject = {
-        id: makeId('proj'),
-        slug: slug || makeId('tpl'),
+        id: createdId,
+        slug,
         name: input.name.trim(),
         tagline: input.tagline.trim() || 'Managed edge web deployment',
-        description: `Pre-built bundle deployed with isolated site data and automatic HTTPS protection.`,
+        description: 'Pre-built bundle deployed with isolated site data and automatic HTTPS protection.',
         tier_name: tierName,
         capacity_weight: input.capacity_weight,
         domain_mode: input.domain_mode,
         price_bdt: Math.max(0, Math.round(input.price_bdt)),
         renewal_bdt: Math.max(0, Math.round(input.renewal_bdt)),
         billing_days: 30,
-        demo_url: validatedDemo ?? `https://demo-${slug || 'site'}.autowebdelivery.app`,
+        demo_url: validatedDemo,
+        thumbnail_url: input.thumbnail_url ?? null,
         github_repo: input.github_repo.trim(),
         github_workflow: input.github_workflow.trim() || 'provision.yml',
         github_ref: 'main',
         bundle_version: version,
-        features: [
-          input.domain_mode === 'free_subdomain'
-            ? 'Free instant web address included'
-            : 'Custom domain with automatic SSL',
-          'Dedicated private workspace',
-          'Secure cloud media storage',
-          'Automatic managed updates',
-        ],
-        releases: [
-          {
-            version,
-            released_at: now,
-            title: 'Initial managed release',
-            highlights: ['Packaged pre-built edge Worker bundle and isolated D1 migrations.'],
-            d1_migration_required: true,
-            breaking: false,
-          },
-        ],
+        features: defaultFeatures,
+        releases: [],
         is_active: input.is_active,
         created_at: now,
         updated_at: now,
@@ -1850,15 +1969,91 @@ export function useControlStore() {
     [showNotice]
   );
 
+  const uploadProjectThumbnail = useCallback(
+    async (projectId: string, dataUrl: string): Promise<ActionResult> => {
+      if (!isSafeBrandAssetUrl(dataUrl)) {
+        return { ok: false, message: 'Invalid image format.' };
+      }
+
+      let savedUrl = dataUrl;
+      try {
+        const res = await fetch(`/api/admin/projects/${encodeURIComponent(projectId)}/thumbnail`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ data_url: dataUrl }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            thumbnail_url?: string | null;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? 'Failed to upload package photo.' };
+          }
+          if (data.thumbnail_url) savedUrl = data.thumbnail_url;
+        }
+      } catch {
+        // Local preview fallback
+      }
+
+      const now = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) =>
+          p.id === projectId ? { ...p, thumbnail_url: savedUrl, updated_at: now } : p
+        ),
+      }));
+      showNotice('success', 'Package cover photo updated.');
+      return { ok: true, message: 'Package photo updated.', url: savedUrl };
+    },
+    [showNotice]
+  );
+
+  const removeProjectThumbnail = useCallback(
+    async (projectId: string): Promise<ActionResult> => {
+      try {
+        const res = await fetch(`/api/admin/projects/${encodeURIComponent(projectId)}/thumbnail`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json') && !res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          return { ok: false, message: data.error ?? 'Failed to remove package photo.' };
+        }
+      } catch {
+        // Local preview fallback
+      }
+
+      const now = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) =>
+          p.id === projectId ? { ...p, thumbnail_url: null, updated_at: now } : p
+        ),
+      }));
+      showNotice('info', 'Package cover photo removed.');
+      return { ok: true, message: 'Package photo removed.', url: null };
+    },
+    [showNotice]
+  );
+
   const publishRelease = useCallback(
-    (input: {
+    async (input: {
       projectId: string;
       version: string;
       title: string;
       highlights: string[];
       d1MigrationRequired: boolean;
       breaking: boolean;
-    }): ActionResult => {
+    }): Promise<ActionResult> => {
       const cleanVer = input.version.trim().replace(/^v/i, '');
       if (!/^\d+\.\d+\.\d+$/.test(cleanVer)) {
         return { ok: false, message: 'Version must follow semantic format like 2.5.0.' };
@@ -1871,10 +2066,20 @@ export function useControlStore() {
       if (!project) return { ok: false, message: 'Project not found.' };
 
       const cleanHighlights = input.highlights.map((h) => h.trim()).filter(Boolean);
-      const entry: ReleaseEntry = {
+      const releaseNotesText =
+        cleanHighlights.length > 0
+          ? cleanHighlights.join('\n')
+          : 'Updated edge Worker bundle and dependency patches.';
+
+      let createdRelease: TrackedReleaseRecord = {
+        id: makeId('rel'),
+        project_id: input.projectId,
+        project_slug: project.slug,
+        project_name: project.name,
         version: cleanVer,
         released_at: new Date().toISOString(),
         title: input.title.trim(),
+        release_notes: releaseNotesText,
         highlights:
           cleanHighlights.length > 0
             ? cleanHighlights
@@ -1882,6 +2087,46 @@ export function useControlStore() {
         d1_migration_required: input.d1MigrationRequired,
         breaking: input.breaking,
       };
+
+      try {
+        const res = await fetch('/api/admin/releases', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            project_id: input.projectId,
+            version: cleanVer,
+            title: input.title.trim(),
+            release_notes: releaseNotesText,
+            highlights: createdRelease.highlights,
+            d1_migration_required: input.d1MigrationRequired,
+            breaking: input.breaking,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            release?: TrackedReleaseRecord;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? 'Failed to publish release.' };
+          }
+          if (data.release) {
+            createdRelease = {
+              ...data.release,
+              project_name: data.release.project_name ?? project.name,
+              project_slug: data.release.project_slug ?? project.slug,
+            };
+          }
+        }
+      } catch {
+        // Local preview fallback
+      }
 
       const flaggedIds: string[] = [];
       for (const dep of state.deployments) {
@@ -1909,19 +2154,20 @@ export function useControlStore() {
 
         return {
           ...prev,
+          trackedReleases: [createdRelease, ...prev.trackedReleases],
           projects: prev.projects.map((p) =>
             p.id === input.projectId
               ? {
                   ...p,
                   bundle_version: cleanVer,
-                  releases: [entry, ...p.releases],
-                  updated_at: entry.released_at,
+                  releases: [createdRelease, ...p.releases],
+                  updated_at: createdRelease.released_at,
                 }
               : p
           ),
           deployments: prev.deployments.map((d) =>
             flaggedIds.includes(d.id)
-              ? { ...d, update_available: true, updated_at: entry.released_at }
+              ? { ...d, update_available: true, updated_at: createdRelease.released_at }
               : d
           ),
           logs: nextLogs,
@@ -1937,6 +2183,161 @@ export function useControlStore() {
       return { ok: true, message: 'Release published.' };
     },
     [state.projects, state.deployments, showNotice]
+  );
+
+  const updateRelease = useCallback(
+    async (
+      releaseId: string,
+      input: {
+        version: string;
+        title: string;
+        release_notes: string;
+        d1_migration_required: boolean;
+        breaking: boolean;
+      }
+    ): Promise<ActionResult> => {
+      const cleanVer = input.version.trim().replace(/^v/i, '');
+      if (!/^\d+\.\d+\.\d+$/.test(cleanVer)) {
+        return { ok: false, message: 'Version must follow semantic format like 2.5.0.' };
+      }
+      if (!input.title.trim()) {
+        return { ok: false, message: 'Release title is required.' };
+      }
+
+      const highlights = input.release_notes
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+
+      let updated: TrackedReleaseRecord | null = null;
+      try {
+        const res = await fetch(`/api/admin/releases/${encodeURIComponent(releaseId)}`, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            version: cleanVer,
+            title: input.title.trim(),
+            release_notes: input.release_notes.trim(),
+            highlights,
+            d1_migration_required: input.d1_migration_required,
+            breaking: input.breaking,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            release?: TrackedReleaseRecord;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? 'Failed to update release.' };
+          }
+          updated = data.release ?? null;
+        }
+      } catch {
+        // Local preview fallback
+      }
+
+      const now = new Date().toISOString();
+      setState((prev) => {
+        const nextTracked = prev.trackedReleases.map((r) =>
+          r.id === releaseId
+            ? {
+                ...r,
+                ...(updated ?? {}),
+                version: cleanVer,
+                title: input.title.trim(),
+                release_notes: input.release_notes.trim(),
+                highlights,
+                d1_migration_required: input.d1_migration_required,
+                breaking: input.breaking,
+                updated_at: now,
+              }
+            : r
+        );
+
+        const nextProjects = prev.projects.map((p) => {
+          const matches = p.releases.some((r) => r.id === releaseId);
+          if (!matches) return p;
+          const nextProjRels = p.releases.map((r) =>
+            r.id === releaseId
+              ? {
+                  ...r,
+                  version: cleanVer,
+                  title: input.title.trim(),
+                  release_notes: input.release_notes.trim(),
+                  highlights,
+                  d1_migration_required: input.d1_migration_required,
+                  breaking: input.breaking,
+                  updated_at: now,
+                }
+              : r
+          );
+          return {
+            ...p,
+            bundle_version: nextProjRels[0]?.version ?? p.bundle_version,
+            releases: nextProjRels,
+            updated_at: now,
+          };
+        });
+
+        return {
+          ...prev,
+          trackedReleases: nextTracked,
+          projects: nextProjects,
+        };
+      });
+
+      showNotice('success', `Updated release v${cleanVer}.`);
+      return { ok: true, message: 'Release updated.' };
+    },
+    [showNotice]
+  );
+
+  const deleteRelease = useCallback(
+    async (releaseId: string): Promise<ActionResult> => {
+      try {
+        const res = await fetch(`/api/admin/releases/${encodeURIComponent(releaseId)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json') && !res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          return { ok: false, message: data.error ?? 'Failed to delete release.' };
+        }
+      } catch {
+        // Local preview fallback
+      }
+
+      setState((prev) => {
+        const nextTracked = prev.trackedReleases.filter((r) => r.id !== releaseId);
+        const nextProjects = prev.projects.map((p) => {
+          const filtered = p.releases.filter((r) => r.id !== releaseId);
+          if (filtered.length === p.releases.length) return p;
+          return {
+            ...p,
+            bundle_version: filtered[0]?.version ?? p.bundle_version,
+            releases: filtered,
+          };
+        });
+        return {
+          ...prev,
+          trackedReleases: nextTracked,
+          projects: nextProjects,
+        };
+      });
+
+      showNotice('info', 'Release permanently deleted.');
+      return { ok: true, message: 'Release deleted.' };
+    },
+    [showNotice]
   );
 
   const rejectPayment = useCallback(
@@ -2173,14 +2574,24 @@ export function useControlStore() {
     (projectId: string): void => {
       const target = state.projects.find((p) => p.id === projectId);
       if (!target) return;
+      const nextActive = !target.is_active;
       setState((prev) => ({
         ...prev,
         projects: prev.projects.map((p) =>
           p.id === projectId
-            ? { ...p, is_active: !p.is_active, updated_at: new Date().toISOString() }
+            ? { ...p, is_active: nextActive, updated_at: new Date().toISOString() }
             : p
         ),
       }));
+      fetch(`/api/admin/projects/${encodeURIComponent(projectId)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ is_active: nextActive }),
+      }).catch(() => {});
       showNotice(
         'info',
         `${target.name} ${target.is_active ? 'hidden from' : 'published to'} Store Catalog.`
@@ -2190,7 +2601,7 @@ export function useControlStore() {
   );
 
   const deleteProject = useCallback(
-    (projectId: string): ActionResult => {
+    async (projectId: string): Promise<ActionResult> => {
       const target = state.projects.find((p) => p.id === projectId);
       if (!target) return { ok: false, message: 'Package not found.' };
       const inUse = state.deployments.some(
@@ -2201,9 +2612,26 @@ export function useControlStore() {
         return { ok: false, message: 'Package is in use by existing deployments.' };
       }
 
+      try {
+        const res = await fetch(`/api/admin/projects/${encodeURIComponent(projectId)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json') && !res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          showNotice('error', data.error ?? 'Failed to delete package.');
+          return { ok: false, message: data.error ?? 'Failed to delete package.' };
+        }
+      } catch {
+        // Local preview fallback
+      }
+
       setState((prev) => ({
         ...prev,
         projects: prev.projects.filter((p) => p.id !== projectId),
+        trackedReleases: prev.trackedReleases.filter((r) => r.project_id !== projectId),
       }));
       showNotice('info', `Deleted package ${target.name}.`);
       return { ok: true, message: 'Package deleted.' };
@@ -2387,6 +2815,119 @@ export function useControlStore() {
     showNotice('info', 'You have been signed out.');
   }, [showNotice]);
 
+  const uploadBrandAsset = useCallback(
+    async (target: 'logo' | 'favicon', dataUrl: string): Promise<ActionResult> => {
+      if (!isSafeBrandAssetUrl(dataUrl)) {
+        return { ok: false, message: 'Invalid image format.' };
+      }
+      let savedUrl = dataUrl;
+      try {
+        const res = await fetch('/api/admin/branding/upload', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ target, data_url: dataUrl }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            url?: string;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? 'Failed to upload image.' };
+          }
+          if (data.url) savedUrl = data.url;
+        }
+      } catch {
+        // Safe data-URI fallback when Worker backend is unreachable
+      }
+
+      setState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          [target === 'logo' ? 'logo_url' : 'favicon_url']: savedUrl,
+        },
+      }));
+      showNotice('success', `${target === 'logo' ? 'Site Logo' : 'Browser Favicon'} uploaded and applied.`);
+      return { ok: true, message: 'Image uploaded.', url: savedUrl };
+    },
+    [showNotice]
+  );
+
+  const removeBrandAsset = useCallback(
+    async (target: 'logo' | 'favicon'): Promise<ActionResult> => {
+      const field = target === 'logo' ? 'logo_url' : 'favicon_url';
+      try {
+        const res = await fetch('/api/admin/settings', {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ [field]: null }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json') && !res.ok && res.status !== 401) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          return { ok: false, message: data.error ?? 'Failed to remove asset.' };
+        }
+      } catch {
+        // Offline preview fallback
+      }
+
+      setState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          [field]: null,
+        },
+      }));
+      showNotice('info', `${target === 'logo' ? 'Site Logo' : 'Browser Favicon'} removed.`);
+      return { ok: true, message: 'Asset removed.', url: null };
+    },
+    [showNotice]
+  );
+
+  const testGithubConnection = useCallback(
+    async (inlineToken?: string): Promise<GithubTestResult> => {
+      try {
+        const res = await fetch('/api/admin/github/test', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            github_dispatch_token: inlineToken?.trim() || undefined,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as GithubTestResult;
+          if (!res.ok || !data.ok) {
+            return { ok: false, error: data.error ?? `GitHub connection test failed (HTTP ${res.status}).` };
+          }
+          return data;
+        }
+        return { ok: false, error: `GitHub test endpoint unavailable (HTTP ${res.status}).` };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to reach GitHub test endpoint.',
+        };
+      }
+    },
+    []
+  );
+
   const saveSettings = useCallback(
     async (next: SaveSettingsInput): Promise<ActionResult> => {
       const siteName = next.site_name.trim();
@@ -2421,9 +2962,20 @@ export function useControlStore() {
         return { ok: false, message: 'Invalid Favicon asset.' };
       }
 
-      if (!next.master_r2_bucket.trim() || !next.github_org.trim()) {
-        return { ok: false, message: 'Master R2 bucket name and GitHub organization are required.' };
+      if (!next.master_r2_bucket.trim()) {
+        return { ok: false, message: 'Master R2 bucket name is required.' };
       }
+
+      const cleanGhOrg = (next.github_org ?? '').trim();
+      if (cleanGhOrg && !/^[A-Za-z0-9_.-]{1,100}$/.test(cleanGhOrg)) {
+        return { ok: false, message: 'GitHub Owner / Org contains invalid characters.' };
+      }
+
+      const cleanGhWorkflow = (next.github_default_workflow ?? 'provision.yml').trim() || 'provision.yml';
+      if (!/^[A-Za-z0-9_.-]+\.ya?ml$/.test(cleanGhWorkflow)) {
+        return { ok: false, message: 'Default Workflow File must end with .yml or .yaml.' };
+      }
+
       const nsHours = Math.max(24, Math.min(168, Math.round(Number(next.ns_deadline_hours) || 72)));
       const billingDays = Math.max(7, Math.min(365, Math.round(Number(next.default_billing_days) || 30)));
 
@@ -2447,6 +2999,17 @@ export function useControlStore() {
         secretEnc = await encryptToken(rawSecret, CLIENT_PREVIEW_KEY_LABEL);
         secretHint = getTokenHint(rawSecret);
         secretConfigured = true;
+      }
+
+      let ghTokenConfigured = Boolean(state.settings.github_token_configured);
+      let ghTokenHint = state.settings.github_token_hint ?? null;
+
+      if (next.clear_github_token) {
+        ghTokenConfigured = false;
+        ghTokenHint = null;
+      } else if (next.github_dispatch_token_raw && next.github_dispatch_token_raw.trim().length > 0) {
+        ghTokenConfigured = true;
+        ghTokenHint = getTokenHint(next.github_dispatch_token_raw.trim());
       }
 
       const rawSupportTg = (next.support_telegram ?? '').trim();
@@ -2487,16 +3050,49 @@ export function useControlStore() {
             google_client_id: (next.google_client_id ?? '').trim(),
             google_client_secret: next.google_client_secret_raw?.trim() || undefined,
             clear_google_secret: Boolean(next.clear_google_secret),
+            github_org: cleanGhOrg,
+            github_default_workflow: cleanGhWorkflow,
+            github_dispatch_token: next.github_dispatch_token_raw?.trim() || undefined,
+            clear_github_token: Boolean(next.clear_github_token),
             support_telegram: rawSupportTg.slice(0, 160),
             support_whatsapp: rawSupportWa.slice(0, 160),
             support_email: rawSupportEmail.slice(0, 160),
+            bkash_number: next.bkash_number.trim(),
+            nagad_number: next.nagad_number.trim(),
+            rocket_number: next.rocket_number.trim(),
+            takapulse_gateway_url: validGateway ? validGateway.replace(/\/+$/, '') : '',
+            takapulse_enabled: Boolean(next.takapulse_enabled),
+            ns_deadline_hours: nsHours,
+            default_billing_days: billingDays,
+            master_r2_bucket: next.master_r2_bucket.trim(),
+            auto_suspend_expired: Boolean(next.auto_suspend_expired),
             admin_password: next.admin_password_raw?.trim() || undefined,
           }),
         });
         const ct = res.headers.get('content-type') ?? '';
-        if (ct.includes('application/json') && !res.ok && res.status !== 401) {
-          const data = (await res.json().catch(() => ({}))) as { error?: string };
-          return { ok: false, message: data.error ?? 'Failed to save settings.' };
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            error?: string;
+            github_token_configured?: boolean;
+            github_token_hint?: string | null;
+            google_client_secret_configured?: boolean;
+            google_client_secret_hint?: string | null;
+          };
+          if (!res.ok && res.status !== 401) {
+            return { ok: false, message: data.error ?? 'Failed to save settings.' };
+          }
+          if (typeof data.github_token_configured === 'boolean') {
+            ghTokenConfigured = data.github_token_configured;
+          }
+          if (data.github_token_hint !== undefined) {
+            ghTokenHint = data.github_token_hint;
+          }
+          if (typeof data.google_client_secret_configured === 'boolean') {
+            secretConfigured = data.google_client_secret_configured;
+          }
+          if (data.google_client_secret_hint !== undefined) {
+            secretHint = data.google_client_secret_hint;
+          }
         }
       } catch {
         // Offline / local Vite preview fallback
@@ -2527,17 +3123,22 @@ export function useControlStore() {
           default_billing_days: billingDays,
           master_r2_bucket: next.master_r2_bucket.trim(),
           master_panel_url: cleanPanelUrl || cleanSiteUrl,
-          github_org: next.github_org.trim(),
+          github_org: cleanGhOrg,
+          github_default_workflow: cleanGhWorkflow,
+          github_token_configured: ghTokenConfigured,
+          github_token_hint: ghTokenHint,
           auto_suspend_expired: Boolean(next.auto_suspend_expired),
         },
       }));
-      showNotice('success', 'Site branding, support links, auth & panel settings saved.');
+      showNotice('success', 'Site branding, GitHub integration, auth & panel settings saved.');
       return { ok: true, message: 'Settings saved.' };
     },
     [
       state.settings.google_client_secret_enc,
       state.settings.google_client_secret_hint,
       state.settings.google_client_secret_configured,
+      state.settings.github_token_configured,
+      state.settings.github_token_hint,
       showNotice,
     ]
   );
@@ -2668,11 +3269,18 @@ export function useControlStore() {
     updateCfAccountStatus,
     deleteCfAccount,
     saveProject,
+    uploadProjectThumbnail,
+    removeProjectThumbnail,
     toggleProjectActive,
     deleteProject,
     publishRelease,
+    updateRelease,
+    deleteRelease,
     addBuyer,
     toggleBuyerActive,
+    uploadBrandAsset,
+    removeBrandAsset,
+    testGithubConnection,
     saveSettings,
     runCronMaintenance,
   };

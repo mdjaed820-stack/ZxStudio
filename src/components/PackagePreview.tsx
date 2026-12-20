@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { isSafeBrandAssetUrl } from '../../lib/types';
 import { getPackagePreviewImage } from '../data/previews';
 
 interface PackagePreviewProps {
@@ -6,6 +7,7 @@ interface PackagePreviewProps {
   slug: string;
   name: string;
   version?: string;
+  thumbnailUrl?: string | null;
   variant?: 'card' | 'thumb';
   className?: string;
 }
@@ -15,11 +17,17 @@ export function PackagePreview({
   slug,
   name,
   version,
+  thumbnailUrl,
   variant = 'card',
   className = '',
 }: PackagePreviewProps) {
-  const src = getPackagePreviewImage(projectId, slug);
+  const customSrc = thumbnailUrl && isSafeBrandAssetUrl(thumbnailUrl) ? thumbnailUrl : null;
+  const src = customSrc ?? getPackagePreviewImage(projectId, slug);
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   const showImage = Boolean(src) && !failed;
 

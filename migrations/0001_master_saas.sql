@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS catalog_projects (
   renewal_bdt        INTEGER NOT NULL CHECK (renewal_bdt >= 0),
   billing_days       INTEGER NOT NULL DEFAULT 30 CHECK (billing_days > 0),
   demo_url           TEXT,
+  thumbnail_url      TEXT,
   github_repo        TEXT NOT NULL,
   github_workflow    TEXT NOT NULL DEFAULT 'provision.yml',
   github_ref         TEXT NOT NULL DEFAULT 'main',
@@ -36,6 +37,23 @@ CREATE TABLE IF NOT EXISTS catalog_projects (
   created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS releases (
+  id                    TEXT PRIMARY KEY,
+  project_id            TEXT NOT NULL,
+  version               TEXT NOT NULL,
+  title                 TEXT NOT NULL DEFAULT '',
+  release_notes         TEXT NOT NULL DEFAULT '',
+  highlights_json       TEXT NOT NULL DEFAULT '[]',
+  d1_migration_required INTEGER NOT NULL DEFAULT 0 CHECK (d1_migration_required IN (0, 1)),
+  breaking              INTEGER NOT NULL DEFAULT 0 CHECK (breaking IN (0, 1)),
+  released_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  FOREIGN KEY (project_id) REFERENCES catalog_projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_releases_project
+  ON releases (project_id, released_at DESC);
 
 -- ---------------------------------------------------------------------------
 -- 2. Cloudflare Free Account Pool (100 capacity units per free account)

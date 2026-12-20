@@ -2,6 +2,7 @@ import {
   Activity,
   BookOpen,
   CalendarPlus,
+  Camera,
   Check,
   Cloud,
   Code2,
@@ -13,6 +14,7 @@ import {
   GitBranch,
   Globe,
   LayoutGrid,
+  Loader2,
   LogOut,
   Package,
   Plus,
@@ -21,10 +23,11 @@ import {
   Settings,
   ShoppingBag,
   Trash2,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   computeAdminSummary,
   isSafeBrandAssetUrl,
@@ -41,14 +44,16 @@ import {
   type DomainMode,
   type FleetRolloutSiteState,
   type SystemSettings,
+  type TrackedReleaseRecord,
 } from '../../lib/types';
-import type { ActionResult, SaveSettingsInput } from '../lib/controlStore';
+import type { ActionResult, GithubTestResult, SaveSettingsInput } from '../lib/controlStore';
 import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
 import { AdminSettingsPanel } from './admin/AdminSettingsPanel';
 import { BlueprintsView } from './BlueprintsView';
 import { CfAccountManagerView } from './CfAccountManagerView';
 import { DocsView } from './DocsView';
 import { AnimatedCounter } from './MotionPrimitives';
+import { PackagePreview } from './PackagePreview';
 import { ReleasesView } from './ReleasesView';
 import { ScrollReveal } from './ScrollReveal';
 import { AccountStatusText, DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
@@ -68,6 +73,7 @@ interface AdminViewProps {
   initialModule?: AdminModule;
   onModuleChange?: (mod: AdminModule) => void;
   projects: CatalogProject[];
+  trackedReleases: TrackedReleaseRecord[];
   accounts: CfAccountRecord[];
   buyers: Buyer[];
   deployments: DeploymentRecord[];
@@ -111,13 +117,16 @@ interface AdminViewProps {
     price_bdt: number;
     renewal_bdt: number;
     demo_url: string;
+    thumbnail_url?: string | null;
     github_repo: string;
     github_workflow: string;
     bundle_version: string;
     is_active: boolean;
-  }) => ActionResult;
+  }) => Promise<ActionResult> | ActionResult;
+  onUploadProjectThumbnail: (projectId: string, dataUrl: string) => Promise<ActionResult>;
+  onRemoveProjectThumbnail: (projectId: string) => Promise<ActionResult>;
   onToggleProjectActive: (projectId: string) => void;
-  onDeleteProject: (projectId: string) => ActionResult;
+  onDeleteProject: (projectId: string) => Promise<ActionResult> | ActionResult;
   onPublishRelease: (input: {
     projectId: string;
     version: string;
@@ -125,9 +134,23 @@ interface AdminViewProps {
     highlights: string[];
     d1MigrationRequired: boolean;
     breaking: boolean;
-  }) => ActionResult;
+  }) => Promise<ActionResult> | ActionResult;
+  onUpdateRelease: (
+    releaseId: string,
+    input: {
+      version: string;
+      title: string;
+      release_notes: string;
+      d1_migration_required: boolean;
+      breaking: boolean;
+    }
+  ) => Promise<ActionResult>;
+  onDeleteRelease: (releaseId: string) => Promise<ActionResult>;
   onAddBuyer: (input: { full_name: string; email: string; phone: string }) => ActionResult;
   onToggleBuyerActive: (buyerId: string) => void;
+  onUploadBrandAsset: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
+  onRemoveBrandAsset: (target: 'logo' | 'favicon') => Promise<ActionResult>;
+  onTestGithubConnection: (inlineToken?: string) => Promise<GithubTestResult>;
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
   onRunCron: () => void;
   onExitAdmin?: () => void;
@@ -194,6 +217,7 @@ export function AdminView({
   initialModule = 'overview',
   onModuleChange,
   projects,
+  trackedReleases,
   accounts,
   buyers,
   deployments,
@@ -220,11 +244,18 @@ export function AdminView({
   onUpdateCfStatus,
   onDeleteCfAccount,
   onSaveProject,
+  onUploadProjectThumbnail,
+  onRemoveProjectThumbnail,
   onToggleProjectActive,
   onDeleteProject,
   onPublishRelease,
+  onUpdateRelease,
+  onDeleteRelease,
   onAddBuyer,
   onToggleBuyerActive,
+  onUploadBrandAsset,
+  onRemoveBrandAsset,
+  onTestGithubConnection,
   onSaveSettings,
   onRunCron,
   onExitAdmin,
@@ -246,11 +277,18 @@ export function AdminView({
   const [projPrice, setProjPrice] = useState('2500');
   const [projRenewal, setProjRenewal] = useState('500');
   const [projDemoUrl, setProjDemoUrl] = useState('');
+  const [projThumbUrl, setProjThumbUrl] = useState<string | null>(null);
   const [projRepo, setProjRepo] = useState('');
   const [projWorkflow, setProjWorkflow] = useState('provision.yml');
   const [projVersion, setProjVersion] = useState('1.0.0');
   const [projActive, setProjActive] = useState(true);
   const [projError, setProjError] = useState<string | null>(null);
+  const [projSaving, setProjSaving] = useState(false);
+
+  // Quick Package Photo Editor Modal State
+  const [photoProject, setPhotoProject] = useState<CatalogProject | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [photoError, setPhotoError] = useState<string | null>(null);
 
   // Admin Add / Remove Custom Domain Modals State
   const [addDomainTarget, setAddDomainTarget] = useState<DeploymentRecord | null>(null);
@@ -354,6 +392,119 @@ export function AdminView({
   const summary = computeAdminSummary(projects, accounts, deployments);
   const pendingApprovalList = deployments.filter((d) => d.status === 'payment_submitted');
 
+  const readSafePackagePhoto = (file: File): Promise<{ ok: true; dataUrl: string } | { ok: false; error: string }> => {
+    return new Promise((resolve) => {
+      const allowed = new Set([
+        'image/png',
+        'image/jpeg',
+        'image/jpg',
+        'image/webp',
+        'image/svg+xml',
+      ]);
+      if (!allowed.has(file.type.toLowerCase())) {
+        resolve({ ok: false, error: 'Supported formats: PNG, JPG, WebP, or SVG.' });
+        return;
+      }
+      if (file.size > 1500 * 1024) {
+        resolve({ ok: false, error: 'Image must be 1.5 MB or smaller.' });
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => resolve({ ok: false, error: 'Failed to read image file.' });
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        if (!isSafeBrandAssetUrl(result)) {
+          resolve({ ok: false, error: 'Invalid image data.' });
+          return;
+        }
+        if (file.type.toLowerCase() === 'image/svg+xml') {
+          try {
+            const decoded = atob(result.split(',')[1] ?? '');
+            if (/<script\b|on[a-z]+\s*=|javascript:|<foreignObject\b/i.test(decoded)) {
+              resolve({ ok: false, error: 'SVG contains disallowed scripting markup.' });
+              return;
+            }
+          } catch {
+            resolve({ ok: false, error: 'Could not validate SVG image.' });
+            return;
+          }
+        }
+        resolve({ ok: true, dataUrl: result });
+      };
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const handleQuickPhotoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !photoProject) return;
+    setPhotoError(null);
+    setPhotoBusy(true);
+    try {
+      const parsed = await readSafePackagePhoto(file);
+      if (!parsed.ok) {
+        setPhotoError(parsed.error);
+        return;
+      }
+      const res = await onUploadProjectThumbnail(photoProject.id, parsed.dataUrl);
+      if (!res.ok) {
+        setPhotoError(res.message);
+        return;
+      }
+      setPhotoProject((prev) =>
+        prev ? { ...prev, thumbnail_url: res.url ?? parsed.dataUrl } : null
+      );
+      showInlineToast('success', `Updated cover photo for ${photoProject.name}.`);
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
+  const handleQuickPhotoRemove = async () => {
+    if (!photoProject) return;
+    setPhotoError(null);
+    setPhotoBusy(true);
+    try {
+      const res = await onRemoveProjectThumbnail(photoProject.id);
+      if (!res.ok) {
+        setPhotoError(res.message);
+        return;
+      }
+      setPhotoProject((prev) => (prev ? { ...prev, thumbnail_url: null } : null));
+      showInlineToast('success', `Removed cover photo for ${photoProject.name}.`);
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
+  const handleEditorPhotoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setProjError(null);
+    const parsed = await readSafePackagePhoto(file);
+    if (!parsed.ok) {
+      setProjError(parsed.error);
+      return;
+    }
+    if (editingProject && editingProject !== 'new') {
+      setProjSaving(true);
+      try {
+        const res = await onUploadProjectThumbnail(editingProject.id, parsed.dataUrl);
+        if (!res.ok) {
+          setProjError(res.message);
+          return;
+        }
+        setProjThumbUrl(res.url ?? parsed.dataUrl);
+      } finally {
+        setProjSaving(false);
+      }
+    } else {
+      setProjThumbUrl(parsed.dataUrl);
+    }
+  };
+
   const openProjectEditor = (target: CatalogProject | 'new') => {
     setProjError(null);
     if (target === 'new') {
@@ -364,8 +515,9 @@ export function AdminView({
       setProjPrice('2500');
       setProjRenewal('500');
       setProjDemoUrl('https://demo-newsite.autowebdelivery.app');
-      setProjRepo(`${settings.github_org}/`);
-      setProjWorkflow('provision.yml');
+      setProjThumbUrl(null);
+      setProjRepo(`${settings.github_org || 'ZxStudio'}/`);
+      setProjWorkflow(settings.github_default_workflow || 'provision.yml');
       setProjVersion('1.0.0');
       setProjActive(true);
     } else {
@@ -376,6 +528,7 @@ export function AdminView({
       setProjPrice(String(target.price_bdt));
       setProjRenewal(String(target.renewal_bdt));
       setProjDemoUrl(target.demo_url ?? '');
+      setProjThumbUrl(target.thumbnail_url ?? null);
       setProjRepo(target.github_repo);
       setProjWorkflow(target.github_workflow);
       setProjVersion(target.bundle_version);
@@ -384,28 +537,34 @@ export function AdminView({
     setEditingProject(target);
   };
 
-  const handleSaveProject = (e: FormEvent) => {
+  const handleSaveProject = async (e: FormEvent) => {
     e.preventDefault();
     setProjError(null);
-    const res = onSaveProject({
-      id: editingProject && editingProject !== 'new' ? editingProject.id : undefined,
-      name: projName,
-      tagline: projTagline,
-      capacity_weight: projWeight,
-      domain_mode: projDomainMode,
-      price_bdt: Number(projPrice),
-      renewal_bdt: Number(projRenewal),
-      demo_url: projDemoUrl,
-      github_repo: projRepo,
-      github_workflow: projWorkflow,
-      bundle_version: projVersion,
-      is_active: projActive,
-    });
-    if (!res.ok) {
-      setProjError(res.message);
-      return;
+    setProjSaving(true);
+    try {
+      const res = await onSaveProject({
+        id: editingProject && editingProject !== 'new' ? editingProject.id : undefined,
+        name: projName,
+        tagline: projTagline,
+        capacity_weight: projWeight,
+        domain_mode: projDomainMode,
+        price_bdt: Number(projPrice),
+        renewal_bdt: Number(projRenewal),
+        demo_url: projDemoUrl,
+        thumbnail_url: projThumbUrl,
+        github_repo: projRepo,
+        github_workflow: projWorkflow,
+        bundle_version: projVersion,
+        is_active: projActive,
+      });
+      if (!res.ok) {
+        setProjError(res.message);
+        return;
+      }
+      setEditingProject(null);
+    } finally {
+      setProjSaving(false);
     }
-    setEditingProject(null);
   };
 
   const handleAdminAddDomain = (e: FormEvent) => {
@@ -1182,19 +1341,45 @@ export function AdminView({
                         return (
                           <tr key={p.id} className="hover:bg-white/[0.025]">
                             <td className="py-3.5 px-4">
-                              <div className="flex items-center gap-2 whitespace-nowrap">
-                                <span className="font-semibold text-white">{p.name}</span>
-                                <span
-                                  className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
-                                    p.domain_mode === 'free_subdomain'
-                                      ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25'
-                                      : 'text-indigo-300 bg-indigo-500/10 border-indigo-500/25'
-                                  }`}
+                              <div className="flex items-center gap-3">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPhotoError(null);
+                                    setPhotoProject(p);
+                                  }}
+                                  title={`Edit cover photo for ${p.name}`}
+                                  aria-label={`Edit cover photo for ${p.name}`}
+                                  className="group relative w-16 shrink-0 rounded-lg overflow-hidden border border-white/[0.12] hover:border-indigo-400/60 transition-colors"
                                 >
-                                  {p.domain_mode === 'free_subdomain' ? '*.workers.dev' : 'Custom Domain'}
-                                </span>
+                                  <PackagePreview
+                                    projectId={p.id}
+                                    slug={p.slug}
+                                    name={p.name}
+                                    version={p.bundle_version}
+                                    thumbnailUrl={p.thumbnail_url}
+                                    variant="thumb"
+                                  />
+                                  <span className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                    <Camera className="h-3.5 w-3.5 text-white" aria-hidden="true" />
+                                  </span>
+                                </button>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 whitespace-nowrap">
+                                    <span className="font-semibold text-white">{p.name}</span>
+                                    <span
+                                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                                        p.domain_mode === 'free_subdomain'
+                                          ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25'
+                                          : 'text-indigo-300 bg-indigo-500/10 border-indigo-500/25'
+                                      }`}
+                                    >
+                                      {p.domain_mode === 'free_subdomain' ? '*.workers.dev' : 'Custom Domain'}
+                                    </span>
+                                  </div>
+                                  <div className="font-mono text-[11px] text-slate-400">{p.github_repo}</div>
+                                </div>
                               </div>
-                              <div className="font-mono text-[11px] text-slate-400">{p.github_repo}</div>
                             </td>
                             <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums whitespace-nowrap">
                               {p.capacity_weight} / 100
@@ -1230,6 +1415,17 @@ export function AdminView({
                               <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
+                                  onClick={() => {
+                                    setPhotoError(null);
+                                    setPhotoProject(p);
+                                  }}
+                                  className="h-8 px-2.5 rounded-md border border-indigo-400/25 bg-indigo-500/10 hover:bg-indigo-500/20 text-xs font-medium text-indigo-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                                >
+                                  <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Edit Photo
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => openProjectEditor(p)}
                                   className="h-8 px-3 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200"
                                 >
@@ -1249,7 +1445,9 @@ export function AdminView({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => onDeleteProject(p.id)}
+                                  onClick={() => {
+                                    void onDeleteProject(p.id);
+                                  }}
                                   aria-label={`Delete ${p.name}`}
                                   className="h-8 px-2.5 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-rose-500/15 hover:text-rose-300 text-xs text-slate-400 inline-flex items-center"
                                 >
@@ -1272,6 +1470,7 @@ export function AdminView({
             <ReleasesView
               embedded
               projects={projects}
+              trackedReleases={trackedReleases}
               deployments={deployments}
               settings={settings}
               fleetRollout={fleetRollout}
@@ -1281,6 +1480,8 @@ export function AdminView({
               }
               onUpgradeAllOutdated={onUpgradeAllOutdated}
               onPublishRelease={onPublishRelease}
+              onUpdateRelease={onUpdateRelease}
+              onDeleteRelease={onDeleteRelease}
               onOpenLogs={onOpenLogs}
             />
           )}
@@ -1304,6 +1505,9 @@ export function AdminView({
               logs={logs}
               deployments={deployments}
               onSaveSettings={onSaveSettings}
+              onUploadBrandAsset={onUploadBrandAsset}
+              onRemoveBrandAsset={onRemoveBrandAsset}
+              onTestGithubConnection={onTestGithubConnection}
               onRunCron={onRunCron}
             />
           )}
@@ -1500,6 +1704,56 @@ export function AdminView({
                 </div>
               </div>
 
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Demo / Cover Photo (PNG, JPG, WebP, SVG · max 1.5 MB)
+                </label>
+                <div className="rounded-xl bg-[#06080f] border border-white/[0.1] p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+                  <div className="w-full sm:w-32 shrink-0 rounded-lg overflow-hidden border border-white/[0.1]">
+                    <PackagePreview
+                      projectId={editingProject !== 'new' ? editingProject.id : 'new'}
+                      slug={editingProject !== 'new' ? editingProject.slug : 'preview'}
+                      name={projName || 'Package Preview'}
+                      version={projVersion || '1.0.0'}
+                      thumbnailUrl={projThumbUrl}
+                      variant="thumb"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="h-9 px-3 rounded-lg border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 cursor-pointer transition-colors">
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      {projThumbUrl ? 'Change Photo' : 'Upload Photo'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                        onChange={handleEditorPhotoUpload}
+                        className="sr-only"
+                      />
+                    </label>
+                    {projThumbUrl && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (editingProject && editingProject !== 'new') {
+                            setProjSaving(true);
+                            try {
+                              await onRemoveProjectThumbnail(editingProject.id);
+                            } finally {
+                              setProjSaving(false);
+                            }
+                          }
+                          setProjThumbUrl(null);
+                        }}
+                        className="h-9 px-3 rounded-lg border border-white/[0.1] bg-white/[0.03] hover:bg-rose-500/15 hover:text-rose-300 text-xs font-medium text-slate-300 inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <label className="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1519,6 +1773,7 @@ export function AdminView({
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={projSaving}
                   onClick={() => setEditingProject(null)}
                   className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
                 >
@@ -1526,12 +1781,120 @@ export function AdminView({
                 </button>
                 <button
                   type="submit"
-                  className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white"
+                  disabled={projSaving}
+                  className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 disabled:opacity-60"
                 >
-                  Save Package
+                  {projSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  {projSaving ? 'Saving…' : 'Save Package'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Quick Edit Package Cover Photo / Demo Thumbnail */}
+      {photoProject && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-photo-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !photoBusy) setPhotoProject(null);
+          }}
+        >
+          <div className="w-full sm:max-w-lg awd-surface rounded-t-2xl sm:rounded-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <div>
+                <h2 id="edit-photo-modal-title" className="text-base font-semibold text-white">
+                  Edit Package Photo
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {photoProject.name} · v{photoProject.bundle_version}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={photoBusy}
+                onClick={() => setPhotoProject(null)}
+                aria-label="Close package photo editor"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl overflow-hidden border border-white/[0.12] bg-[#06080f]">
+                <PackagePreview
+                  projectId={photoProject.id}
+                  slug={photoProject.slug}
+                  name={photoProject.name}
+                  version={photoProject.bundle_version}
+                  thumbnailUrl={photoProject.thumbnail_url}
+                  variant="card"
+                />
+              </div>
+
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Upload a custom 16:9 demo cover image (PNG, JPG, WebP, or SVG · max 1.5 MB). Stored in R2 with automatic fallback and applied immediately across the Catalog and Release Notes.
+              </p>
+
+              {photoError && (
+                <p role="alert" className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/30 rounded-lg px-3 py-2">
+                  {photoError}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    className={`awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer ${
+                      photoBusy ? 'opacity-60 pointer-events-none' : ''
+                    }`}
+                  >
+                    {photoBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {photoBusy
+                      ? 'Uploading…'
+                      : photoProject.thumbnail_url
+                        ? 'Change Photo'
+                        : 'Upload Photo'}
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                      disabled={photoBusy}
+                      onChange={handleQuickPhotoUpload}
+                      className="sr-only"
+                    />
+                  </label>
+                  {photoProject.thumbnail_url && (
+                    <button
+                      type="button"
+                      disabled={photoBusy}
+                      onClick={handleQuickPhotoRemove}
+                      className="h-10 px-3.5 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-rose-500/15 hover:border-rose-500/35 hover:text-rose-300 text-xs font-medium text-slate-300 inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      Remove Photo
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={photoBusy}
+                  onClick={() => setPhotoProject(null)}
+                  className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
