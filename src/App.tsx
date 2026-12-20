@@ -368,11 +368,15 @@ export default function App() {
             onUpgradeAllOutdated={store.upgradeAllOutdated}
             onOpenLogs={(dep) => setLogsDeploymentId(dep.id)}
             onAddCfAccount={store.addCfAccount}
+            onUpdateCfAccount={store.updateCfAccount}
             onRotateCfToken={store.rotateCfAccountToken}
+            onTestCfAccount={store.testCfAccountConnection}
+            onTestCfCredentials={store.testUnsavedCfCredentials}
             onCheckCfHealth={store.checkCfAccountHealth}
             onUpdateCfStatus={store.updateCfAccountStatus}
             onDeleteCfAccount={store.deleteCfAccount}
             onSaveProject={store.saveProject}
+            onDeployProjectDemo={store.deployProjectDemo}
             onUploadProjectThumbnail={store.uploadProjectThumbnail}
             onRemoveProjectThumbnail={store.removeProjectThumbnail}
             onToggleProjectActive={store.toggleProjectActive}
@@ -385,6 +389,7 @@ export default function App() {
             onUploadBrandAsset={store.uploadBrandAsset}
             onRemoveBrandAsset={store.removeBrandAsset}
             onTestGithubConnection={store.testGithubConnection}
+            onLoadGithubRepos={store.loadGithubRepos}
             onSaveSettings={store.saveSettings}
             onRunCron={store.runCronMaintenance}
             onExitAdmin={handleAdminLogout}

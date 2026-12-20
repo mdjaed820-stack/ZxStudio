@@ -19,6 +19,7 @@ import {
   deleteCloudflareZone,
   deletePendingZone,
   fetchAccountWorkersSubdomain,
+  verifyCloudflareAccount,
 } from '../lib/cloudflare-api';
 import {
   decryptToken,
@@ -46,6 +47,7 @@ import {
   safeHttpsUrl,
   validateTrxId,
   type CapacityWeight,
+  type CfAccountPurpose,
   type CfAccountRecord,
   type CfAccountStatus,
   type DomainMode,
@@ -567,45 +569,48 @@ function parseLegacyReleaseNotesJson(raw: unknown, projectId: string): Array<Ret
   }
 }
 
-async function backfillLegacyReleasesIfNeeded(db: HonoAppEnv['Bindings']['MASTER_DB']): Promise<void> {
+function isValidAccountPurpose(val: unknown): val is CfAccountPurpose {
+  return val === 'production' || val === 'demo';
+}
+
+async function ensureCfAccountPurposeColumn(db: HonoAppEnv['Bindings']['MASTER_DB']): Promise<void> {
   try {
-    await ensureReleasesTable(db);
-    const countRow = await db.prepare(`SELECT COUNT(*) AS cnt FROM releases`).first<{ cnt: number }>();
-    if ((countRow?.cnt ?? 0) > 0) return;
-
-    const projects = await db
-      .prepare(`SELECT id, release_notes_json FROM catalog_projects`)
-      .all<{ id: string; release_notes_json: string | null }>();
-
-    for (const proj of projects.results) {
-      const legacyList = parseLegacyReleaseNotesJson(proj.release_notes_json, proj.id);
-      for (const item of legacyList) {
-        const id = newId('rel');
-        await db
-          .prepare(
-            `INSERT OR IGNORE INTO releases (
-               id, project_id, version, title, release_notes, highlights_json,
-               d1_migration_required, breaking, released_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`
-          )
-          .bind(
-            id,
-            proj.id,
-            item.version,
-            item.title,
-            item.release_notes,
-            JSON.stringify(item.highlights),
-            item.d1_migration_required ? 1 : 0,
-            item.breaking ? 1 : 0,
-            item.released_at,
-            item.updated_at
-          )
-          .run();
-      }
-    }
+    await db
+      .prepare(`ALTER TABLE cf_accounts ADD COLUMN purpose TEXT NOT NULL DEFAULT 'production'`)
+      .run();
   } catch {
-    // Non-fatal backfill guard
+    // Column already exists or table is up to date
   }
+}
+
+async function ensureDemoDeploymentsTable(db: HonoAppEnv['Bindings']['MASTER_DB']): Promise<void> {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS demo_deployments (
+         id TEXT PRIMARY KEY,
+         project_id TEXT NOT NULL,
+         cf_account_id TEXT NOT NULL,
+         worker_name TEXT NOT NULL,
+         demo_url TEXT NOT NULL,
+         status TEXT NOT NULL DEFAULT 'provisioning',
+         job_token_hash TEXT,
+         job_token_expires TEXT,
+         job_token_used_at TEXT,
+         github_run_url TEXT,
+         last_error TEXT,
+         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         FOREIGN KEY (project_id) REFERENCES catalog_projects(id) ON DELETE CASCADE,
+         FOREIGN KEY (cf_account_id) REFERENCES cf_accounts(id) ON DELETE CASCADE
+       )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_demo_deployments_project
+       ON demo_deployments (project_id, updated_at DESC)`
+    )
+    .run();
 }
 
 async function syncProjectReleasesCache(
@@ -657,7 +662,7 @@ async function loadReleasesByProjectMap(
 ): Promise<Map<string, Array<ReturnType<typeof mapReleaseDbRow>>>> {
   const map = new Map<string, Array<ReturnType<typeof mapReleaseDbRow>>>();
   try {
-    await backfillLegacyReleasesIfNeeded(db);
+    await ensureReleasesTable(db);
     const rows = await db
       .prepare(
         `SELECT r.id, r.project_id, p.slug AS project_slug, p.name AS project_name,
@@ -1755,7 +1760,7 @@ app.get('/api/catalog', async (c: AppContext) => {
 
     const projects = rows.results.map((r: Record<string, unknown>) => {
       const pid = String(r.id ?? '');
-      const rels = releasesMap.get(pid) ?? parseLegacyReleaseNotesJson(r.release_notes_json, pid);
+      const rels = releasesMap.get(pid) ?? [];
       return {
         ...r,
         thumbnail_url:
@@ -2341,7 +2346,8 @@ async function attachCustomDomainToDeployment(
       .first<CfAccountRecord>();
     if (account) {
       try {
-        const rawToken = await decryptToken(account.api_token_enc, c.env.MASTER_ENCRYPTION_KEY);
+        const encKey = await resolveEncryptionSecret(c.env);
+        const rawToken = await decryptToken(account.api_token_enc, encKey);
         const zone = await addCloudflareZone(rawToken, account.cf_account_id, domainCheck.normalized);
         zoneId = zone.zoneId;
         nameservers = zone.nameservers;
@@ -2439,7 +2445,8 @@ async function detachCustomDomainFromDeployment(
 
   if (removedZoneId && order.api_token_enc) {
     try {
-      const rawToken = await decryptToken(order.api_token_enc, c.env.MASTER_ENCRYPTION_KEY);
+      const encKey = await resolveEncryptionSecret(c.env);
+      const rawToken = await decryptToken(order.api_token_enc, encKey);
       await deleteCloudflareZone(rawToken, removedZoneId);
     } catch (err) {
       return c.json(
@@ -2772,7 +2779,7 @@ app.get('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
   return c.json({
     projects: rows.results.map((r: Record<string, unknown>) => {
       const pid = String(r.id ?? '');
-      const rels = releasesMap.get(pid) ?? parseLegacyReleaseNotesJson(r.release_notes_json, pid);
+      const rels = releasesMap.get(pid) ?? [];
       return {
         ...r,
         thumbnail_url:
@@ -3086,6 +3093,219 @@ app.delete('/api/admin/projects/:id/thumbnail', verifyAdminAuth, async (c: AppCo
   return c.json({ ok: true, id, thumbnail_url: null });
 });
 
+// POST /api/admin/projects/:id/deploy-demo — Deploy or refresh live demo onto the Dedicated Demo Cloudflare Account (*.workers.dev)
+app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppContext) => {
+  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
+  await ensureDemoDeploymentsTable(c.env.MASTER_DB);
+
+  const projectId = (c.req.param('id') ?? '').trim();
+  if (!projectId) return c.json({ error: 'Project ID is required.' }, 400);
+
+  const project = await c.env.MASTER_DB.prepare(
+    `SELECT id, slug, name, github_repo, github_workflow, github_ref, bundle_version, demo_url
+     FROM catalog_projects WHERE id = ?1 LIMIT 1`
+  )
+    .bind(projectId)
+    .first<{
+      id: string;
+      slug: string;
+      name: string;
+      github_repo: string;
+      github_workflow: string;
+      github_ref: string;
+      bundle_version: string;
+      demo_url: string | null;
+    }>();
+
+  if (!project) {
+    return c.json({ error: 'Catalog package not found.' }, 404);
+  }
+
+  const demoAccount = await c.env.MASTER_DB.prepare(
+    `SELECT * FROM cf_accounts
+     WHERE COALESCE(purpose, 'production') = 'demo' AND status = 'active'
+     ORDER BY updated_at DESC
+     LIMIT 1`
+  ).first<CfAccountRecord>();
+
+  if (!demoAccount) {
+    return c.json(
+      {
+        error:
+          'No active Dedicated Demo Cloudflare Account found. Open CF Pool Manager and mark an active account as "Use as Dedicated Demo Account" first.',
+      },
+      400
+    );
+  }
+
+  let rawCfToken: string;
+  try {
+    const encSecret = await resolveEncryptionSecret(c.env);
+    rawCfToken = await decryptToken(demoAccount.api_token_enc, encSecret);
+  } catch (err) {
+    return c.json(
+      {
+        error: `Could not decrypt Dedicated Demo Account token: ${
+          err instanceof Error ? err.message : 'decryption failed'
+        }`,
+      },
+      500
+    );
+  }
+
+  const verify = await verifyCloudflareAccount(rawCfToken, demoAccount.cf_account_id);
+  if (!verify.ok) {
+    return c.json(
+      {
+        error: `Dedicated Demo Account (${demoAccount.label}) connection failed: ${verify.error ?? 'Check API token.'}`,
+      },
+      502
+    );
+  }
+
+  const accountSub = verify.subdomain || demoAccount.account_subdomain || demoAccount.label;
+  const safeSlug =
+    project.slug
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || 'app';
+  const workerName = `demo-${safeSlug}`;
+  const d1Name = `awd_demo_${safeSlug.replace(/-/g, '_')}`;
+  const demoUrl = buildWorkersDevUrl(workerName, accountSub);
+  const ts = nowIso();
+
+  if (verify.subdomain && verify.subdomain !== demoAccount.account_subdomain) {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE cf_accounts SET account_subdomain = ?1, last_checked_at = ?2, updated_at = ?2 WHERE id = ?3`
+    )
+      .bind(verify.subdomain, ts, demoAccount.id)
+      .run();
+  }
+
+  // Persist generated live demo URL directly back to catalog_projects in D1
+  await c.env.MASTER_DB.prepare(
+    `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
+  )
+    .bind(demoUrl, ts, project.id)
+    .run();
+
+  const existingDemo = await c.env.MASTER_DB.prepare(
+    `SELECT id, client_d1_id FROM demo_deployments WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1`
+  )
+    .bind(project.id)
+    .first<{ id: string; client_d1_id: string | null }>();
+
+  const demoJobId = existingDemo?.id ?? newId('demo');
+  const existingD1Id = existingDemo?.client_d1_id ?? null;
+  const jobToken = generateJobToken(32);
+  const jobTokenHash = await sha256Hex(jobToken);
+  const tokenExpiresAt = addHoursIso(1);
+  const r2Prefix = makeR2Prefix(demoJobId);
+
+  if (existingDemo) {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE demo_deployments
+       SET cf_account_id = ?1,
+           client_worker_name = ?2,
+           client_d1_name = ?3,
+           workers_dev_url = ?4,
+           status = 'provisioning',
+           job_token_hash = ?5,
+           job_token_expires = ?6,
+           job_token_used_at = NULL,
+           last_error = NULL,
+           updated_at = ?7
+       WHERE id = ?8`
+    )
+      .bind(
+        demoAccount.id,
+        workerName,
+        d1Name,
+        demoUrl,
+        jobTokenHash,
+        tokenExpiresAt,
+        ts,
+        demoJobId
+      )
+      .run();
+  } else {
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO demo_deployments (
+         id, project_id, cf_account_id, client_worker_name, client_d1_id, client_d1_name,
+         workers_dev_url, r2_prefix, status, job_token_hash, job_token_expires, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, 'provisioning', ?8, ?9, ?10, ?10)`
+    )
+      .bind(
+        demoJobId,
+        project.id,
+        demoAccount.id,
+        workerName,
+        d1Name,
+        demoUrl,
+        r2Prefix,
+        jobTokenHash,
+        tokenExpiresAt,
+        ts
+      )
+      .run();
+  }
+
+  let githubDispatched = false;
+  let dispatchNote = '';
+  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const githubToken = await resolveGithubDispatchToken(c.env, settingsMap);
+  const workflowFile =
+    (project.github_workflow && project.github_workflow.trim()) ||
+    settingsMap.github_default_workflow ||
+    'provision.yml';
+
+  if (githubToken && project.github_repo) {
+    try {
+      const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
+      await triggerProvisionWorkflow({
+        githubToken,
+        repo: project.github_repo,
+        workflowFile,
+        ref: project.github_ref || 'main',
+        deploymentId: demoJobId,
+        jobToken,
+        callbackUrl: callbackOrigin,
+        d1DatabaseId: existingD1Id,
+      });
+      githubDispatched = true;
+      dispatchNote = `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}".`;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'GitHub workflow dispatch failed.';
+      dispatchNote = `Saved demo URL (${demoUrl}), but GitHub dispatch returned: ${errMsg}`;
+      await c.env.MASTER_DB.prepare(
+        `UPDATE demo_deployments SET last_error = ?1, updated_at = ?2 WHERE id = ?3`
+      )
+        .bind(errMsg.slice(0, 500), nowIso(), demoJobId)
+        .run();
+    }
+  } else {
+    dispatchNote = `Assigned live demo URL on Demo Account "${demoAccount.label}". Configure a GitHub Dispatch Token in Settings to trigger automatic bundle builds.`;
+    await c.env.MASTER_DB.prepare(
+      `UPDATE demo_deployments SET status = 'live', updated_at = ?1 WHERE id = ?2`
+    )
+      .bind(nowIso(), demoJobId)
+      .run();
+  }
+
+  return c.json({
+    ok: true,
+    project_id: project.id,
+    demo_url: demoUrl,
+    worker_name: workerName,
+    demo_account_label: demoAccount.label,
+    demo_account_name: verify.account_name ?? demoAccount.label,
+    github_dispatched: githubDispatched,
+    message: dispatchNote,
+  });
+});
+
 // ===========================================================================
 // ADMIN RELEASES CRUD (D1 `releases` table + catalog_projects sync)
 // ===========================================================================
@@ -3093,7 +3313,7 @@ app.delete('/api/admin/projects/:id/thumbnail', verifyAdminAuth, async (c: AppCo
 // GET /api/admin/releases — Full list of saved releases from D1
 app.get('/api/admin/releases', verifyAdminAuth, async (c: AppContext) => {
   try {
-    await backfillLegacyReleasesIfNeeded(c.env.MASTER_DB);
+    await ensureReleasesTable(c.env.MASTER_DB);
     const rows = await c.env.MASTER_DB.prepare(
       `SELECT r.id, r.project_id, p.slug AS project_slug, p.name AS project_name,
               r.version, r.title, r.release_notes, r.highlights_json,
@@ -3697,6 +3917,78 @@ app.post('/api/admin/github/test', verifyAdminAuth, async (c: AppContext) => {
   }
 });
 
+// GET /api/admin/github/repos — List accessible GitHub repositories for package repo dropdown
+app.get('/api/admin/github/repos', verifyAdminAuth, async (c: AppContext) => {
+  const token = await resolveGithubDispatchToken(c.env);
+  if (!token) {
+    return c.json(
+      {
+        ok: false,
+        error: 'GitHub Dispatch Token is not configured. Save your token in Settings -> GitHub Integration first.',
+        repos: [],
+      },
+      400
+    );
+  }
+
+  try {
+    const res = await fetch('https://api.github.com/user/repos?per_page=100&sort=updated', {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${token}`,
+        'User-Agent': 'ZxStudio-ControlPanel/1.0',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    const payload = (await res.json().catch(() => null)) as
+      | Array<{
+          id?: number;
+          full_name?: string;
+          name?: string;
+          owner?: { login?: string };
+          private?: boolean;
+          default_branch?: string;
+          updated_at?: string;
+        }>
+      | { message?: string }
+      | null;
+
+    if (!res.ok || !Array.isArray(payload)) {
+      const msg =
+        payload && !Array.isArray(payload) && payload.message
+          ? payload.message
+          : `GitHub API returned HTTP ${res.status}`;
+      return c.json({ ok: false, error: `Failed to load GitHub repositories: ${msg}`, repos: [] }, 400);
+    }
+
+    const repos = payload
+      .filter((r) => typeof r.full_name === 'string' && r.full_name.includes('/'))
+      .map((r) => ({
+        id: Number(r.id ?? 0),
+        full_name: r.full_name!,
+        name: r.name ?? r.full_name!.split('/')[1] ?? r.full_name!,
+        owner: r.owner?.login ?? r.full_name!.split('/')[0] ?? '',
+        private: Boolean(r.private),
+        default_branch: r.default_branch ?? 'main',
+        updated_at: r.updated_at ?? null,
+      }));
+
+    return c.json({ ok: true, repos });
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reach GitHub API.',
+        repos: [],
+      },
+      502
+    );
+  }
+});
+
 // POST /api/admin/branding/upload — Secure Logo / Favicon upload to Master R2 (with safe data-URI fallback)
 app.post('/api/admin/branding/upload', verifyAdminAuth, async (c: AppContext) => {
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -3738,25 +4030,150 @@ app.post('/api/admin/branding/upload', verifyAdminAuth, async (c: AppContext) =>
   return c.json({ ok: true, target: body.target, url: savedUrl }, 201);
 });
 
-// GET /api/admin/cf-accounts — View pool capacity (NEVER returns `api_token_enc` or plaintext)
+// GET /api/admin/cf-accounts — View pool capacity & purpose (NEVER returns `api_token_enc` or plaintext)
 app.get('/api/admin/cf-accounts', verifyAdminAuth, async (c: AppContext) => {
+  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
   const rows = await c.env.MASTER_DB.prepare(
-    `SELECT id, label, cf_email, cf_account_id, token_hint, max_capacity,
-            used_capacity, status, notes, last_checked_at, created_at, updated_at
+    `SELECT id, label, cf_email, cf_account_id, account_subdomain, token_hint, max_capacity,
+            used_capacity, status, COALESCE(purpose, 'production') AS purpose,
+            notes, last_checked_at, created_at, updated_at
      FROM cf_accounts
-     ORDER BY (max_capacity - used_capacity) ASC, created_at DESC`
+     ORDER BY CASE WHEN COALESCE(purpose, 'production') = 'demo' THEN 1 ELSE 0 END ASC,
+              (max_capacity - used_capacity) ASC,
+              created_at DESC`
   ).all<Record<string, unknown>>();
 
   return c.json({ accounts: rows.results });
 });
 
+// POST /api/admin/cf-accounts/test — Test unsaved Cloudflare Account ID + API token live before saving
+app.post('/api/admin/cf-accounts/test', verifyAdminAuth, async (c: AppContext) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    account_id?: string;
+    cf_account_id?: string;
+    api_token?: string;
+  };
+
+  let cfAccountId = (body.cf_account_id ?? '').trim();
+  let apiToken = (body.api_token ?? '').trim();
+
+  // If editing an existing account and leaving token blank, decrypt stored token server-side
+  if (body.account_id && (!apiToken || !cfAccountId)) {
+    const existing = await c.env.MASTER_DB.prepare(
+      `SELECT cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
+    )
+      .bind(body.account_id.trim())
+      .first<{ cf_account_id: string; api_token_enc: string }>();
+    if (!existing) {
+      return c.json({ ok: false, error: 'Cloudflare account not found.' }, 404);
+    }
+    if (!cfAccountId) cfAccountId = existing.cf_account_id;
+    if (!apiToken) {
+      try {
+        const encSecret = await resolveEncryptionSecret(c.env);
+        apiToken = await decryptToken(existing.api_token_enc, encSecret);
+      } catch (err) {
+        return c.json(
+          {
+            ok: false,
+            error: `Failed to decrypt saved token: ${err instanceof Error ? err.message : 'invalid key'}`,
+          },
+          500
+        );
+      }
+    }
+  }
+
+  if (!cfAccountId || !apiToken) {
+    return c.json({ ok: false, error: 'Cloudflare Account ID and API Token are required.' }, 400);
+  }
+
+  const result = await verifyCloudflareAccount(apiToken, cfAccountId);
+  if (!result.ok) {
+    return c.json({ ok: false, error: result.error ?? 'Cloudflare connection failed.' }, 400);
+  }
+
+  return c.json({
+    ok: true,
+    account_id: result.account_id,
+    account_name: result.account_name,
+    subdomain: result.subdomain ?? null,
+    checked_at: nowIso(),
+  });
+});
+
+// POST /api/admin/cf-accounts/:id/test — Live Cloudflare API verification for a saved pool account
+app.post('/api/admin/cf-accounts/:id/test', verifyAdminAuth, async (c: AppContext) => {
+  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ ok: false, error: 'Account ID is required.' }, 400);
+
+  const account = await c.env.MASTER_DB.prepare(
+    `SELECT id, label, cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{ id: string; label: string; cf_account_id: string; api_token_enc: string }>();
+
+  if (!account) {
+    return c.json({ ok: false, error: 'Cloudflare pool account not found.' }, 404);
+  }
+
+  let rawToken: string;
+  try {
+    const encSecret = await resolveEncryptionSecret(c.env);
+    rawToken = await decryptToken(account.api_token_enc, encSecret);
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error: `Could not decrypt saved API token: ${err instanceof Error ? err.message : 'key mismatch'}`,
+      },
+      500
+    );
+  }
+
+  const result = await verifyCloudflareAccount(rawToken, account.cf_account_id);
+  const checkedAt = nowIso();
+
+  if (!result.ok) {
+    return c.json(
+      {
+        ok: false,
+        error: result.error ?? 'Cloudflare API verification failed.',
+        checked_at: checkedAt,
+      },
+      400
+    );
+  }
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE cf_accounts
+     SET account_subdomain = COALESCE(?1, account_subdomain),
+         last_checked_at = ?2,
+         updated_at = ?2
+     WHERE id = ?3`
+  )
+    .bind(result.subdomain ?? null, checkedAt, account.id)
+    .run();
+
+  return c.json({
+    ok: true,
+    account_id: result.account_id,
+    account_name: result.account_name,
+    subdomain: result.subdomain ?? null,
+    checked_at: checkedAt,
+  });
+});
+
 // POST /api/admin/cf-accounts — Add free Cloudflare account with AES-GCM encrypted API token
 app.post('/api/admin/cf-accounts', verifyAdminAuth, async (c: AppContext) => {
+  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
   const body = (await c.req.json().catch(() => ({}))) as {
     label?: string;
     cf_email?: string;
     cf_account_id?: string;
     api_token?: string;
+    purpose?: CfAccountPurpose;
     notes?: string;
   };
 
@@ -3764,16 +4181,18 @@ app.post('/api/admin/cf-accounts', verifyAdminAuth, async (c: AppContext) => {
     return c.json({ error: 'label, cf_email, cf_account_id, and api_token are required.' }, 400);
   }
 
-  const encrypted = await encryptToken(body.api_token, c.env.MASTER_ENCRYPTION_KEY);
-  const hint = getTokenHint(body.api_token);
+  const purpose: CfAccountPurpose = isValidAccountPurpose(body.purpose) ? body.purpose : 'production';
+  const encSecret = await resolveEncryptionSecret(c.env);
+  const encrypted = await encryptToken(body.api_token.trim(), encSecret);
+  const hint = getTokenHint(body.api_token.trim());
   const id = newId('cfa');
   const ts = nowIso();
 
   await c.env.MASTER_DB.prepare(
     `INSERT INTO cf_accounts (
        id, label, cf_email, cf_account_id, api_token_enc, token_hint,
-       max_capacity, used_capacity, status, notes, created_at, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 100, 0, 'active', ?7, ?8, ?8)`
+       max_capacity, used_capacity, status, purpose, notes, created_at, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 100, 0, 'active', ?7, ?8, ?9, ?9)`
   )
     .bind(
       id,
@@ -3782,34 +4201,77 @@ app.post('/api/admin/cf-accounts', verifyAdminAuth, async (c: AppContext) => {
       body.cf_account_id.trim(),
       encrypted,
       hint,
+      purpose,
       (body.notes ?? '').trim() || null,
       ts
     )
     .run();
 
-  return c.json({ ok: true, id, token_hint: hint }, 201);
+  return c.json({ ok: true, id, token_hint: hint, purpose }, 201);
 });
 
-// PATCH /api/admin/cf-accounts/:id — Disable, flag, or reactivate pool account
+// PATCH /api/admin/cf-accounts/:id — Update label, email, account ID, purpose (production/demo), token, status, or notes
 app.patch('/api/admin/cf-accounts/:id', verifyAdminAuth, async (c: AppContext) => {
-  const id = c.req.param('id');
-  const body = (await c.req.json().catch(() => ({}))) as { status?: string; notes?: string };
+  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Account ID is required.' }, 400);
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    label?: string;
+    cf_email?: string;
+    cf_account_id?: string;
+    api_token?: string;
+    status?: string;
+    purpose?: string;
+    notes?: string;
+  };
 
   if (body.status !== undefined && !isValidAccountStatus(body.status)) {
     return c.json({ error: 'Invalid status. Use active, disabled, flagged, or full.' }, 400);
   }
+  if (body.purpose !== undefined && !isValidAccountPurpose(body.purpose)) {
+    return c.json({ error: 'Invalid purpose. Use production or demo.' }, 400);
+  }
+
+  let nextEncrypted: string | null = null;
+  let nextHint: string | null = null;
+  if (body.api_token && body.api_token.trim().length > 0) {
+    if (body.api_token.trim().length < 8) {
+      return c.json({ error: 'API token must be at least 8 characters.' }, 400);
+    }
+    const encSecret = await resolveEncryptionSecret(c.env);
+    nextEncrypted = await encryptToken(body.api_token.trim(), encSecret);
+    nextHint = getTokenHint(body.api_token.trim());
+  }
 
   await c.env.MASTER_DB.prepare(
     `UPDATE cf_accounts
-     SET status = COALESCE(?1, status),
-         notes = COALESCE(?2, notes),
-         updated_at = ?3
-     WHERE id = ?4`
+     SET label = COALESCE(?1, label),
+         cf_email = COALESCE(?2, cf_email),
+         cf_account_id = COALESCE(?3, cf_account_id),
+         api_token_enc = COALESCE(?4, api_token_enc),
+         token_hint = COALESCE(?5, token_hint),
+         status = COALESCE(?6, status),
+         purpose = COALESCE(?7, purpose),
+         notes = COALESCE(?8, notes),
+         updated_at = ?9
+     WHERE id = ?10`
   )
-    .bind(body.status ?? null, body.notes ?? null, nowIso(), id)
+    .bind(
+      body.label?.trim() || null,
+      body.cf_email?.trim().toLowerCase() || null,
+      body.cf_account_id?.trim() || null,
+      nextEncrypted,
+      nextHint,
+      body.status ?? null,
+      body.purpose ?? null,
+      body.notes !== undefined ? body.notes.trim() : null,
+      nowIso(),
+      id
+    )
     .run();
 
-  return c.json({ ok: true });
+  return c.json({ ok: true, token_hint: nextHint ?? undefined });
 });
 
 // DELETE /api/admin/cf-accounts/:id — Remove Cloudflare account from pool (warns/blocks unless force=true if deployments mapped)
@@ -4035,10 +4497,14 @@ async function allocateBestFitAndCreateZone(
   const deadlineHours = Math.min(72, Math.max(48, Number(c.env.NS_DEADLINE_HOURS ?? 72)));
   const isFreeSubdomain = deployment.domain_mode === 'free_subdomain';
 
-  // Best-Fit Packing query (uses idx_cf_accounts_best_fit)
+  await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
+
+  // Best-Fit Packing query — strictly excludes Dedicated Demo Accounts (purpose = 'demo')
   const account = await c.env.MASTER_DB.prepare(
     `SELECT * FROM cf_accounts
-     WHERE status = 'active' AND (max_capacity - used_capacity) >= ?1
+     WHERE status = 'active'
+       AND COALESCE(purpose, 'production') != 'demo'
+       AND (max_capacity - used_capacity) >= ?1
      ORDER BY (max_capacity - used_capacity) ASC
      LIMIT 1`
   )
@@ -4051,9 +4517,9 @@ async function allocateBestFitAndCreateZone(
       deployment.id,
       'error',
       'allocation',
-      `No active pool account has ${deployment.capacity_weight} free capacity units.`
+      `No active production pool account has ${deployment.capacity_weight} free capacity units.`
     );
-    return { ok: false, status: 503, error: 'No Cloudflare pool account has enough free capacity.' };
+    return { ok: false, status: 503, error: 'No Cloudflare production pool account has enough free capacity.' };
   }
 
   // Atomic capacity reservation preventing race conditions across concurrent approvals/webhooks
@@ -4062,7 +4528,10 @@ async function allocateBestFitAndCreateZone(
      SET used_capacity = used_capacity + ?1,
          status = CASE WHEN (used_capacity + ?1) >= max_capacity THEN 'full' ELSE 'active' END,
          updated_at = ?2
-     WHERE id = ?3 AND status = 'active' AND (max_capacity - used_capacity) >= ?1`
+     WHERE id = ?3
+       AND status = 'active'
+       AND COALESCE(purpose, 'production') != 'demo'
+       AND (max_capacity - used_capacity) >= ?1`
   )
     .bind(deployment.capacity_weight, nowIso(), account.id)
     .run();
@@ -4076,7 +4545,8 @@ async function allocateBestFitAndCreateZone(
   }
 
   try {
-    const rawToken = await decryptToken(account.api_token_enc, c.env.MASTER_ENCRYPTION_KEY);
+    const encSecret = await resolveEncryptionSecret(c.env);
+    const rawToken = await decryptToken(account.api_token_enc, encSecret);
     const safeSlug = deployment.id.replace(/[^a-z0-9]/gi, '').toLowerCase();
     const workerName = `site-${safeSlug}`;
     const d1Name = `awd_${safeSlug}`;
@@ -4704,7 +5174,8 @@ app.post('/api/admin/deployments/:id/verify-ns', verifyAdminAuth, async (c: AppC
 
   if (!row || !row.cf_zone_id) return c.json({ error: 'Zone has not been created yet.' }, 404);
 
-  const rawToken = await decryptToken(row.api_token_enc, c.env.MASTER_ENCRYPTION_KEY);
+  const encKey = await resolveEncryptionSecret(c.env);
+  const rawToken = await decryptToken(row.api_token_enc, encKey);
   const check = await checkZoneActiveStatus(rawToken, row.cf_zone_id);
 
   if (!check.active) {
@@ -4778,6 +5249,82 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
 
   const providedHash = await sha256Hex(body.job_token);
 
+  // Support isolated Dedicated Demo deployment jobs (`demo_*`) without mixing into buyer deployments
+  if (body.deployment_id.startsWith('demo_')) {
+    await ensureDemoDeploymentsTable(c.env.MASTER_DB);
+    const demoJob = await c.env.MASTER_DB.prepare(
+      `SELECT dd.id, dd.project_id, dd.client_worker_name, dd.client_d1_id, dd.client_d1_name,
+              dd.workers_dev_url, dd.r2_prefix, dd.job_token_hash, dd.job_token_expires, dd.job_token_used_at,
+              p.slug AS project_slug, p.bundle_version,
+              a.cf_account_id, a.api_token_enc
+       FROM demo_deployments dd
+       JOIN catalog_projects p ON p.id = dd.project_id
+       JOIN cf_accounts a ON a.id = dd.cf_account_id
+       WHERE dd.id = ?1 LIMIT 1`
+    )
+      .bind(body.deployment_id)
+      .first<{
+        id: string;
+        project_id: string;
+        client_worker_name: string;
+        client_d1_id: string | null;
+        client_d1_name: string;
+        workers_dev_url: string;
+        r2_prefix: string;
+        job_token_hash: string | null;
+        job_token_expires: string | null;
+        job_token_used_at: string | null;
+        project_slug: string;
+        bundle_version: string;
+        cf_account_id: string;
+        api_token_enc: string;
+      }>();
+
+    if (!demoJob || !demoJob.job_token_hash || demoJob.job_token_used_at) {
+      return c.json({ error: 'Invalid or already consumed demo job token.' }, 401);
+    }
+    if (!demoJob.job_token_expires || Date.now() > Date.parse(demoJob.job_token_expires)) {
+      return c.json({ error: 'Demo job token has expired.' }, 401);
+    }
+    if (!timingSafeEqual(providedHash, demoJob.job_token_hash)) {
+      return c.json({ error: 'Demo job token verification failed.' }, 403);
+    }
+
+    const consumeDemo = await c.env.MASTER_DB.prepare(
+      `UPDATE demo_deployments
+       SET job_token_used_at = ?1, updated_at = ?1
+       WHERE id = ?2 AND job_token_hash = ?3 AND job_token_used_at IS NULL`
+    )
+      .bind(nowIso(), demoJob.id, providedHash)
+      .run();
+
+    if (!consumeDemo.meta?.changes) {
+      return c.json({ error: 'Demo job token already consumed.' }, 409);
+    }
+
+    const encSecret = await resolveEncryptionSecret(c.env);
+    const cfApiToken = await decryptToken(demoJob.api_token_enc, encSecret);
+    return c.json({
+      deployment_id: demoJob.id,
+      domain: getPublicSiteHost(demoJob.workers_dev_url),
+      domain_mode: 'free_subdomain',
+      buyer_domain: null,
+      workers_dev: true,
+      workers_dev_url: demoJob.workers_dev_url,
+      project_slug: demoJob.project_slug,
+      bundle_version: demoJob.bundle_version,
+      cloudflare_account_id: demoJob.cf_account_id,
+      cloudflare_api_token: cfApiToken,
+      cloudflare_zone_id: null,
+      client_d1_id: demoJob.client_d1_id,
+      d1_database_id: demoJob.client_d1_id,
+      client_d1_name: demoJob.client_d1_name,
+      client_worker_name: demoJob.client_worker_name,
+      master_r2_prefix: demoJob.r2_prefix,
+      is_demo: true,
+    });
+  }
+
   const dep = await c.env.MASTER_DB.prepare(
     `SELECT d.id, d.domain_normalized, d.domain_mode, d.buyer_domain, d.workers_dev, d.workers_dev_url,
             d.r2_prefix, d.cf_zone_id, d.client_d1_id,
@@ -4837,7 +5384,8 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
     return c.json({ error: 'Job token already consumed.' }, 409);
   }
 
-  const cfApiToken = await decryptToken(dep.api_token_enc, c.env.MASTER_ENCRYPTION_KEY);
+  const encSecret = await resolveEncryptionSecret(c.env);
+  const cfApiToken = await decryptToken(dep.api_token_enc, encSecret);
   const safeSlug = dep.id.replace(/[^a-z0-9]/gi, '').toLowerCase();
 
   await writeLog(c, dep.id, 'info', 'deploy', 'GitHub Actions consumed 1-time job_token and fetched scoped deploy context.');
@@ -4887,6 +5435,74 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
   }
 
   const providedHash = await sha256Hex(body.job_token);
+
+  if (body.deployment_id.startsWith('demo_')) {
+    await ensureDemoDeploymentsTable(c.env.MASTER_DB);
+    const demoJob = await c.env.MASTER_DB.prepare(
+      `SELECT id, project_id, workers_dev_url, job_token_hash, job_token_expires
+       FROM demo_deployments WHERE id = ?1 LIMIT 1`
+    )
+      .bind(body.deployment_id)
+      .first<{
+        id: string;
+        project_id: string;
+        workers_dev_url: string;
+        job_token_hash: string | null;
+        job_token_expires: string | null;
+      }>();
+
+    if (!demoJob || !demoJob.job_token_hash || !timingSafeEqual(providedHash, demoJob.job_token_hash)) {
+      return c.json({ error: 'Unauthorized demo callback.' }, 403);
+    }
+    if (!demoJob.job_token_expires || Date.now() > Date.parse(demoJob.job_token_expires)) {
+      return c.json({ error: 'Demo callback job token has expired.' }, 401);
+    }
+
+    const ts = nowIso();
+    const finalDemoUrl =
+      body.live_url && safeHttpsUrl(body.live_url)
+        ? safeHttpsUrl(body.live_url)!
+        : demoJob.workers_dev_url;
+
+    if (body.success) {
+      await c.env.MASTER_DB.batch([
+        c.env.MASTER_DB.prepare(
+          `UPDATE demo_deployments
+           SET status = 'live',
+               client_d1_id = COALESCE(?1, client_d1_id),
+               client_d1_name = COALESCE(?2, client_d1_name),
+               client_worker_name = COALESCE(?3, client_worker_name),
+               workers_dev_url = ?4,
+               job_token_hash = NULL,
+               last_error = NULL,
+               updated_at = ?5
+           WHERE id = ?6`
+        ).bind(
+          body.client_d1_id ?? null,
+          body.client_d1_name ?? null,
+          body.client_worker_name ?? null,
+          finalDemoUrl,
+          ts,
+          demoJob.id
+        ),
+        c.env.MASTER_DB.prepare(
+          `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
+        ).bind(finalDemoUrl, ts, demoJob.project_id),
+      ]);
+    } else {
+      const safeErr = (body.error_message ?? 'Unknown GitHub Actions error').slice(0, 500);
+      await c.env.MASTER_DB.prepare(
+        `UPDATE demo_deployments
+         SET status = 'failed', last_error = ?1, job_token_hash = NULL, updated_at = ?2
+         WHERE id = ?3`
+      )
+        .bind(safeErr, ts, demoJob.id)
+        .run();
+    }
+
+    return c.json({ ok: true, demo_url: finalDemoUrl });
+  }
+
   const dep = await c.env.MASTER_DB.prepare(
     `SELECT id, job_token_hash, job_token_expires, domain_normalized FROM deployments WHERE id = ?1 LIMIT 1`
   )
@@ -5005,7 +5621,8 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
   for (const row of staleZones.results) {
     try {
       if (row.cf_zone_id) {
-        const token = await decryptToken(row.api_token_enc, env.MASTER_ENCRYPTION_KEY);
+        const encKey = await resolveEncryptionSecret(env);
+        const token = await decryptToken(row.api_token_enc, encKey);
         const delResult = await deletePendingZone(token, row.cf_zone_id);
         if (!delResult.deleted) {
           await writeLog(env, row.id, 'warn', 'cron', delResult.reason ?? 'Zone already active; skipped cleanup.');

@@ -15,6 +15,7 @@ import {
   type Buyer,
   type CapacityWeight,
   type CatalogProject,
+  type CfAccountPurpose,
   type CfAccountRecord,
   type CfAccountStatus,
   type CronRunRecord,
@@ -102,6 +103,40 @@ export interface GithubTestResult {
   error?: string;
 }
 
+export interface CfAccountTestResult {
+  ok: boolean;
+  account_id?: string;
+  account_name?: string;
+  subdomain?: string | null;
+  checked_at?: string;
+  error?: string;
+}
+
+export interface GithubRepoOption {
+  id: number;
+  full_name: string;
+  name: string;
+  owner: string;
+  private: boolean;
+  default_branch: string;
+  updated_at: string | null;
+}
+
+export interface GithubReposResult {
+  ok: boolean;
+  repos: GithubRepoOption[];
+  error?: string;
+}
+
+export interface DeployDemoResult {
+  ok: boolean;
+  demo_url?: string;
+  worker_name?: string;
+  demo_account_label?: string;
+  github_dispatched?: boolean;
+  message: string;
+}
+
 export type SaveSettingsInput = SystemSettings & {
   google_client_secret_raw?: string;
   clear_google_secret?: boolean;
@@ -165,7 +200,7 @@ export function useControlStore() {
         return (await res.json()) as { projects?: CatalogProject[] };
       })
       .then((data) => {
-        if (!active || !data || !Array.isArray(data.projects) || data.projects.length === 0) return;
+        if (!active || !data || !Array.isArray(data.projects)) return;
         setState((prev) => ({
           ...prev,
           projects: data.projects!.map((p) => ({
@@ -289,19 +324,18 @@ export function useControlStore() {
           relByProject.set(r.project_id, list);
         }
 
-        const baseProjects =
-          projData?.projects && projData.projects.length > 0
-            ? projData.projects.map((p) => ({
-                ...p,
-                features: Array.isArray(p.features) ? p.features : [],
-                releases:
-                  relByProject.get(p.id) ??
-                  (Array.isArray(p.releases) ? p.releases : []),
-              }))
-            : prev.projects.map((p) => ({
-                ...p,
-                releases: relByProject.get(p.id) ?? p.releases,
-              }));
+        const baseProjects = Array.isArray(projData?.projects)
+          ? projData!.projects!.map((p) => ({
+              ...p,
+              features: Array.isArray(p.features) ? p.features : [],
+              releases:
+                relByProject.get(p.id) ??
+                (Array.isArray(p.releases) ? p.releases : []),
+            }))
+          : prev.projects.map((p) => ({
+              ...p,
+              releases: relByProject.get(p.id) ?? p.releases,
+            }));
 
         return {
           ...prev,
@@ -1559,27 +1593,71 @@ export function useControlStore() {
       cf_email: string;
       cf_account_id: string;
       api_token: string;
+      purpose?: CfAccountPurpose;
       notes?: string;
     }): Promise<ActionResult> => {
       if (!input.label.trim() || !input.cf_email.trim() || !input.cf_account_id.trim() || !input.api_token.trim()) {
         return { ok: false, message: 'Fill out all required Cloudflare pool account fields.' };
       }
 
+      const purpose: CfAccountPurpose = input.purpose === 'demo' ? 'demo' : 'production';
       const encrypted = await encryptToken(input.api_token, CLIENT_PREVIEW_KEY_LABEL);
       const hint = getTokenHint(input.api_token);
       const now = new Date().toISOString();
 
+      let createdId = makeId('cfa');
+      let savedHint = hint;
+      let savedSubdomain: string | null = null;
+
+      try {
+        const res = await fetch('/api/admin/cf-accounts', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            label: input.label.trim(),
+            cf_email: input.cf_email.trim().toLowerCase(),
+            cf_account_id: input.cf_account_id.trim(),
+            api_token: input.api_token.trim(),
+            purpose,
+            notes: input.notes?.trim() || '',
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            id?: string;
+            token_hint?: string;
+            account_subdomain?: string | null;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? `Failed to add Cloudflare account (HTTP ${res.status}).` };
+          }
+          if (data.id) createdId = data.id;
+          if (data.token_hint) savedHint = data.token_hint;
+          if (data.account_subdomain) savedSubdomain = data.account_subdomain;
+        }
+      } catch {
+        // Offline / local Vite preview fallback
+      }
+
       const acct: CfAccountRecord = {
-        id: makeId('cfa'),
+        id: createdId,
         label: input.label.trim(),
         cf_email: input.cf_email.trim().toLowerCase(),
         cf_account_id: input.cf_account_id.trim(),
+        account_subdomain: savedSubdomain,
         api_token_enc: encrypted,
-        token_hint: hint,
+        token_hint: savedHint,
         max_capacity: 100,
         used_capacity: 0,
         status: 'active',
-        notes: input.notes?.trim() || 'Added via Cloudflare Account Manager with AES-256-GCM encryption.',
+        purpose,
+        notes: input.notes?.trim() || null,
         last_checked_at: now,
         created_at: now,
         updated_at: now,
@@ -1590,10 +1668,104 @@ export function useControlStore() {
         accounts: [...prev.accounts, acct],
       }));
 
-      showNotice('success', `Added ${acct.label}. API token encrypted via Web Crypto AES-GCM (${hint}).`);
+      showNotice(
+        'success',
+        purpose === 'demo'
+          ? `Added Dedicated Demo Account "${acct.label}". Encrypted token saved (${savedHint}).`
+          : `Added ${acct.label}. API token encrypted via AES-256-GCM (${savedHint}).`
+      );
       return { ok: true, message: 'Account added.' };
     },
     [showNotice]
+  );
+
+  const updateCfAccount = useCallback(
+    async (
+      accountId: string,
+      input: {
+        label?: string;
+        cf_email?: string;
+        cf_account_id?: string;
+        api_token?: string;
+        status?: CfAccountStatus;
+        purpose?: CfAccountPurpose;
+        notes?: string;
+      }
+    ): Promise<ActionResult> => {
+      const target = state.accounts.find((a) => a.id === accountId);
+      if (!target) {
+        return { ok: false, message: 'Cloudflare account not found.' };
+      }
+
+      const trimmedToken = input.api_token?.trim() ?? '';
+      if (trimmedToken && trimmedToken.length < 8) {
+        return { ok: false, message: 'Replacement Cloudflare API token must be at least 8 characters.' };
+      }
+
+      let serverHint: string | undefined;
+      try {
+        const res = await fetch(`/api/admin/cf-accounts/${encodeURIComponent(accountId)}`, {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            ...(input.label !== undefined ? { label: input.label.trim() } : {}),
+            ...(input.cf_email !== undefined ? { cf_email: input.cf_email.trim().toLowerCase() } : {}),
+            ...(input.cf_account_id !== undefined ? { cf_account_id: input.cf_account_id.trim() } : {}),
+            ...(trimmedToken ? { api_token: trimmedToken } : {}),
+            ...(input.status !== undefined ? { status: input.status } : {}),
+            ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
+            ...(input.notes !== undefined ? { notes: input.notes.trim() } : {}),
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            token_hint?: string;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? `Failed to update Cloudflare account (HTTP ${res.status}).` };
+          }
+          serverHint = data.token_hint;
+        }
+      } catch {
+        // Offline preview fallback
+      }
+
+      const encrypted = trimmedToken ? await encryptToken(trimmedToken, CLIENT_PREVIEW_KEY_LABEL) : undefined;
+      const hint = serverHint ?? (trimmedToken ? getTokenHint(trimmedToken) : undefined);
+      const now = new Date().toISOString();
+
+      setState((prev) => ({
+        ...prev,
+        accounts: prev.accounts.map((a) =>
+          a.id === accountId
+            ? {
+                ...a,
+                label: input.label !== undefined ? input.label.trim() : a.label,
+                cf_email: input.cf_email !== undefined ? input.cf_email.trim().toLowerCase() : a.cf_email,
+                cf_account_id: input.cf_account_id !== undefined ? input.cf_account_id.trim() : a.cf_account_id,
+                api_token_enc: encrypted ?? a.api_token_enc,
+                token_hint: hint ?? a.token_hint,
+                status: input.status ?? a.status,
+                purpose: input.purpose ?? a.purpose ?? 'production',
+                notes: input.notes !== undefined ? (input.notes.trim() || null) : a.notes,
+                updated_at: now,
+              }
+            : a
+        ),
+      }));
+
+      const nextLabel = input.label?.trim() || target.label;
+      showNotice('success', `Updated Cloudflare account "${nextLabel}".`);
+      return { ok: true, message: 'Account updated.' };
+    },
+    [state.accounts, showNotice]
   );
 
   const rotateCfAccountToken = useCallback(
@@ -1602,42 +1774,112 @@ export function useControlStore() {
         return { ok: false, message: 'Enter a valid scoped Cloudflare API token (8+ chars).' };
       }
 
-      const encrypted = await encryptToken(newRawToken, CLIENT_PREVIEW_KEY_LABEL);
-      const hint = getTokenHint(newRawToken);
-      const now = new Date().toISOString();
-
-      setState((prev) => ({
-        ...prev,
-        accounts: prev.accounts.map((a) =>
-          a.id === accountId
-            ? { ...a, api_token_enc: encrypted, token_hint: hint, last_checked_at: now, updated_at: now }
-            : a
-        ),
-      }));
-
+      const res = await updateCfAccount(accountId, { api_token: newRawToken.trim() });
+      if (!res.ok) return res;
+      const hint = getTokenHint(newRawToken.trim());
       showNotice('success', `Rotated API token with fresh AES-GCM IV (${hint}).`);
       return { ok: true, message: 'Token rotated.' };
     },
-    [showNotice]
+    [updateCfAccount, showNotice]
+  );
+
+  const testCfAccountConnection = useCallback(
+    async (accountId: string): Promise<CfAccountTestResult> => {
+      try {
+        const res = await fetch(`/api/admin/cf-accounts/${encodeURIComponent(accountId)}/test`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as CfAccountTestResult;
+          if (!res.ok || !data.ok) {
+            return {
+              ok: false,
+              error: data.error ?? `Cloudflare connection test failed (HTTP ${res.status}).`,
+            };
+          }
+          const checkedAt = data.checked_at ?? new Date().toISOString();
+          setState((prev) => ({
+            ...prev,
+            accounts: prev.accounts.map((a) =>
+              a.id === accountId
+                ? {
+                    ...a,
+                    last_checked_at: checkedAt,
+                    account_subdomain: data.subdomain ?? a.account_subdomain ?? null,
+                    updated_at: checkedAt,
+                  }
+                : a
+            ),
+          }));
+          return data;
+        }
+        return { ok: false, error: `Cloudflare test endpoint unavailable (HTTP ${res.status}).` };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to reach Cloudflare test endpoint.',
+        };
+      }
+    },
+    []
+  );
+
+  const testUnsavedCfCredentials = useCallback(
+    async (input: {
+      account_id?: string;
+      cf_account_id: string;
+      api_token: string;
+    }): Promise<CfAccountTestResult> => {
+      try {
+        const res = await fetch('/api/admin/cf-accounts/test', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            account_id: input.account_id || undefined,
+            cf_account_id: input.cf_account_id.trim(),
+            api_token: input.api_token.trim() || undefined,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as CfAccountTestResult;
+          if (!res.ok || !data.ok) {
+            return {
+              ok: false,
+              error: data.error ?? `Cloudflare connection test failed (HTTP ${res.status}).`,
+            };
+          }
+          return data;
+        }
+        return { ok: false, error: `Cloudflare test endpoint unavailable (HTTP ${res.status}).` };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to reach Cloudflare test endpoint.',
+        };
+      }
+    },
+    []
   );
 
   const checkCfAccountHealth = useCallback(
     (accountId: string): void => {
-      const target = state.accounts.find((a) => a.id === accountId);
-      if (!target) return;
-      const now = new Date().toISOString();
-      setState((prev) => ({
-        ...prev,
-        accounts: prev.accounts.map((a) =>
-          a.id === accountId ? { ...a, last_checked_at: now, updated_at: now } : a
-        ),
-      }));
-      showNotice(
-        'success',
-        `Verified ${target.label}: encrypted token format valid (${target.token_hint}), ${target.max_capacity - target.used_capacity}/100 headroom ready.`
-      );
+      void testCfAccountConnection(accountId).then((res) => {
+        if (res.ok) {
+          showNotice('success', `Connected to Cloudflare account "${res.account_name ?? accountId}".`);
+        } else {
+          showNotice('error', res.error ?? 'Cloudflare account verification failed.');
+        }
+      });
     },
-    [state.accounts, showNotice]
+    [testCfAccountConnection, showNotice]
   );
 
   const updateCfAccountStatus = useCallback(
@@ -1648,6 +1890,15 @@ export function useControlStore() {
           a.id === accountId ? { ...a, status, updated_at: new Date().toISOString() } : a
         ),
       }));
+      fetch(`/api/admin/cf-accounts/${encodeURIComponent(accountId)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ status }),
+      }).catch(() => {});
       showNotice('info', `Cloudflare account status updated to ${status}.`);
     },
     [showNotice]
@@ -2928,6 +3179,102 @@ export function useControlStore() {
     []
   );
 
+  const loadGithubRepos = useCallback(async (): Promise<GithubReposResult> => {
+    try {
+      const res = await fetch('/api/admin/github/repos', {
+        credentials: 'include',
+      });
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+      if (ct.includes('application/json')) {
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          repos?: GithubRepoOption[];
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          return {
+            ok: false,
+            repos: [],
+            error: data.error ?? `Failed to load GitHub repositories (HTTP ${res.status}).`,
+          };
+        }
+        return {
+          ok: true,
+          repos: Array.isArray(data.repos) ? data.repos : [],
+        };
+      }
+      return { ok: false, repos: [], error: `GitHub repo endpoint unavailable (HTTP ${res.status}).` };
+    } catch (err) {
+      return {
+        ok: false,
+        repos: [],
+        error: err instanceof Error ? err.message : 'Unable to reach GitHub repo endpoint.',
+      };
+    }
+  }, []);
+
+  const deployProjectDemo = useCallback(
+    async (projectId: string): Promise<DeployDemoResult> => {
+      try {
+        const res = await fetch(`/api/admin/projects/${encodeURIComponent(projectId)}/deploy-demo`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            demo_url?: string;
+            worker_name?: string;
+            demo_account_label?: string;
+            github_dispatched?: boolean;
+            message?: string;
+            error?: string;
+          };
+          if (!res.ok || !data.ok) {
+            const errMsg = data.error ?? `Failed to deploy live demo (HTTP ${res.status}).`;
+            showNotice('error', errMsg);
+            return { ok: false, message: errMsg };
+          }
+
+          if (data.demo_url) {
+            const now = new Date().toISOString();
+            setState((prev) => ({
+              ...prev,
+              projects: prev.projects.map((p) =>
+                p.id === projectId ? { ...p, demo_url: data.demo_url!, updated_at: now } : p
+              ),
+            }));
+          }
+
+          const msg =
+            data.message ??
+            (data.demo_url
+              ? `Live demo deployed to ${data.demo_url}.`
+              : 'Live demo deployment triggered.');
+          showNotice('success', msg);
+          return {
+            ok: true,
+            demo_url: data.demo_url,
+            worker_name: data.worker_name,
+            demo_account_label: data.demo_account_label,
+            github_dispatched: data.github_dispatched,
+            message: msg,
+          };
+        }
+        const errMsg = `Demo deploy endpoint unavailable (HTTP ${res.status}).`;
+        showNotice('error', errMsg);
+        return { ok: false, message: errMsg };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Unable to reach demo deploy endpoint.';
+        showNotice('error', errMsg);
+        return { ok: false, message: errMsg };
+      }
+    },
+    [showNotice]
+  );
+
   const saveSettings = useCallback(
     async (next: SaveSettingsInput): Promise<ActionResult> => {
       const siteName = next.site_name.trim();
@@ -3264,11 +3611,15 @@ export function useControlStore() {
     deleteOrder,
     upgradeAllOutdated,
     addCfAccount,
+    updateCfAccount,
     rotateCfAccountToken,
+    testCfAccountConnection,
+    testUnsavedCfCredentials,
     checkCfAccountHealth,
     updateCfAccountStatus,
     deleteCfAccount,
     saveProject,
+    deployProjectDemo,
     uploadProjectThumbnail,
     removeProjectThumbnail,
     toggleProjectActive,
@@ -3281,6 +3632,7 @@ export function useControlStore() {
     uploadBrandAsset,
     removeBrandAsset,
     testGithubConnection,
+    loadGithubRepos,
     saveSettings,
     runCronMaintenance,
   };

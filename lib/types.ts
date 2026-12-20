@@ -6,6 +6,7 @@
 export type TierName = 'dedicated' | 'shared_medium' | 'shared_light';
 export type CapacityWeight = 20 | 50 | 100;
 export type CfAccountStatus = 'active' | 'disabled' | 'flagged' | 'full';
+export type CfAccountPurpose = 'production' | 'demo';
 export type PaymentMethod = 'bkash' | 'nagad' | 'rocket' | 'usdt_bep20';
 export type PaymentProvider = 'takapulse' | 'manual';
 export type DomainMode = 'custom_domain' | 'free_subdomain';
@@ -98,6 +99,7 @@ export interface CfAccountRecord {
   max_capacity: number;
   used_capacity: number;
   status: CfAccountStatus;
+  purpose?: CfAccountPurpose;
   notes?: string | null;
   last_checked_at?: string | null;
   created_at: string;
@@ -520,10 +522,21 @@ export function validateTrxId(rawTrxId: string): { valid: boolean; normalized: s
 // ---------------------------------------------------------------------------
 
 export function selectBestFitAccount<
-  T extends { id: string; status: CfAccountStatus; max_capacity: number; used_capacity: number }
+  T extends {
+    id: string;
+    status: CfAccountStatus;
+    purpose?: CfAccountPurpose;
+    max_capacity: number;
+    used_capacity: number;
+  }
 >(accounts: T[], requiredWeight: CapacityWeight): T | null {
   const candidates = accounts
-    .filter((acct) => acct.status === 'active' && acct.max_capacity - acct.used_capacity >= requiredWeight)
+    .filter(
+      (acct) =>
+        acct.status === 'active' &&
+        (acct.purpose ?? 'production') !== 'demo' &&
+        acct.max_capacity - acct.used_capacity >= requiredWeight
+    )
     .sort((a, b) => a.max_capacity - a.used_capacity - (b.max_capacity - b.used_capacity));
 
   return candidates[0] ?? null;
@@ -770,9 +783,10 @@ export function computeAdminSummary(
     }
   }
 
-  const totalPoolCapacity = accounts.reduce((sum, a) => sum + a.max_capacity, 0);
-  const usedPoolCapacity = accounts.reduce((sum, a) => sum + a.used_capacity, 0);
-  const freeActiveCapacity = accounts
+  const productionAccounts = accounts.filter((a) => (a.purpose ?? 'production') !== 'demo');
+  const totalPoolCapacity = productionAccounts.reduce((sum, a) => sum + a.max_capacity, 0);
+  const usedPoolCapacity = productionAccounts.reduce((sum, a) => sum + a.used_capacity, 0);
+  const freeActiveCapacity = productionAccounts
     .filter((a) => a.status === 'active')
     .reduce((sum, a) => sum + (a.max_capacity - a.used_capacity), 0);
 

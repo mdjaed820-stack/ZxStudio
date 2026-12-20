@@ -153,13 +153,87 @@ export async function fetchAccountWorkersSubdomain(
   cfAccountId: string
 ): Promise<string | null> {
   try {
+    const cleanId = cfAccountId.trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(cleanId)) return null;
     const res = await cfRequest<{ subdomain?: string }>(
-      `/accounts/${encodeURIComponent(cfAccountId)}/workers/subdomain`,
+      `/accounts/${encodeURIComponent(cleanId)}/workers/subdomain`,
       apiToken,
       { method: 'GET' }
     );
     return res.subdomain?.trim().toLowerCase() || null;
   } catch {
     return null;
+  }
+}
+
+export interface CloudflareAccountVerifyResult {
+  ok: boolean;
+  account_id?: string;
+  account_name?: string;
+  subdomain?: string | null;
+  error?: string;
+}
+
+/**
+ * Verifies a Cloudflare Account ID + API Token live against
+ * `GET https://api.cloudflare.com/client/v4/accounts/{account_id}`.
+ */
+export async function verifyCloudflareAccount(
+  apiToken: string,
+  cfAccountId: string
+): Promise<CloudflareAccountVerifyResult> {
+  const cleanId = cfAccountId.trim();
+  const cleanToken = apiToken.trim();
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(cleanId)) {
+    return { ok: false, error: 'Invalid Cloudflare Account ID format.' };
+  }
+  if (!cleanToken || cleanToken.length < 8) {
+    return { ok: false, error: 'A valid Cloudflare API Token is required.' };
+  }
+
+  try {
+    const response = await fetch(
+      `${CF_API_BASE}/accounts/${encodeURIComponent(cleanId)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${cleanToken}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+
+    const payload = (await response.json().catch(() => null)) as CfEnvelope<{
+      id?: string;
+      name?: string;
+    }> | null;
+
+    if (!response.ok || !payload?.success || !payload.result?.id) {
+      const cfErrors = Array.isArray(payload?.errors)
+        ? payload!.errors
+            .map((e) => (e?.code ? `[${e.code}] ${e.message}` : e?.message))
+            .filter(Boolean)
+            .join('; ')
+        : '';
+      return {
+        ok: false,
+        error: cfErrors || `Cloudflare API rejected credentials (HTTP ${response.status}).`,
+      };
+    }
+
+    const subdomain = await fetchAccountWorkersSubdomain(cleanToken, cleanId);
+
+    return {
+      ok: true,
+      account_id: payload.result.id,
+      account_name: payload.result.name || payload.result.id,
+      subdomain,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to reach Cloudflare API.',
+    };
   }
 }

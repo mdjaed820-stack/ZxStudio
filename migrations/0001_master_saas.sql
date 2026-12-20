@@ -69,15 +69,16 @@ CREATE TABLE IF NOT EXISTS cf_accounts (
   max_capacity      INTEGER NOT NULL DEFAULT 100 CHECK (max_capacity > 0),
   used_capacity     INTEGER NOT NULL DEFAULT 0 CHECK (used_capacity >= 0 AND used_capacity <= max_capacity),
   status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled', 'flagged', 'full')),
+  purpose           TEXT NOT NULL DEFAULT 'production' CHECK (purpose IN ('production', 'demo')),
   notes             TEXT,
   last_checked_at   TEXT,
   created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
--- Best-Fit Packing index: filters active accounts and orders by smallest remaining headroom first
+-- Best-Fit Packing index: filters active production accounts and orders by smallest remaining headroom first
 CREATE INDEX IF NOT EXISTS idx_cf_accounts_best_fit
-  ON cf_accounts (status, (max_capacity - used_capacity) ASC);
+  ON cf_accounts (purpose, status, (max_capacity - used_capacity) ASC);
 
 -- ---------------------------------------------------------------------------
 -- 3. Buyers (never given source code, GitHub access, or Cloudflare access)
@@ -234,133 +235,28 @@ CREATE TABLE IF NOT EXISTS settings (
   updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
-INSERT OR IGNORE INTO settings (key, value, is_encrypted) VALUES
-  ('site_name', 'Auto Web Delivery', 0),
-  ('site_tagline', 'Managed Web Apps & Instant Custom Domains', 0),
-  ('site_url', '', 0),
-  ('logo_url', '', 0),
-  ('favicon_url', '', 0),
-  ('google_login_enabled', '0', 0),
-  ('google_client_id', '', 0),
-  ('google_client_secret_enc', '', 1),
-  ('google_client_secret_hint', '', 0),
-  ('support_telegram', 'https://t.me/zxstudiosupport', 0),
-  ('support_whatsapp', 'https://wa.me/8801700000123', 0),
-  ('support_email', 'support@zxstudio.app', 0),
-  ('admin_password_enc', '', 1),
-  ('admin_password_hash', '', 1);
-
 -- ---------------------------------------------------------------------------
--- Default Catalog Seed Data (idempotent)
+-- 8. Dedicated Demo Deployment Jobs (isolated from buyer orders)
 -- ---------------------------------------------------------------------------
-INSERT OR IGNORE INTO catalog_projects (
-  id, slug, name, tagline, description, tier_name, capacity_weight,
-  price_bdt, renewal_bdt, billing_days, demo_url, github_repo, github_workflow, bundle_version, features_json
-) VALUES
-(
-  'proj_topup_buzz',
-  'topup-buzz',
-  'Topup Buzz',
-  'Gaming UID Top-Up & Digital Voucher Storefront',
-  'High-speed gaming top-up storefront built for instant UID orders, voucher packs, automated mobile wallet verification, and a clean seller dashboard.',
-  'dedicated',
-  100,
-  4500,
-  900,
-  30,
-  'https://demo-topupbuzz.autowebdelivery.app',
-  'owner-org/topup-buzz-bundle',
-  'provision.yml',
-  '2.4.1',
-  '["Dedicated Private Workspace for peak traffic","Instant UID top-up & voucher order queues","Protected Single-Use Verification for wallets","Secure Cloud Media Storage & automated SSL"]'
-),
-(
-  'proj_passdesk',
-  'passdesk',
-  'PassDesk',
-  'Digital Subscriptions & License Key Store',
-  'Automated digital goods portal for software license keys, OTT subscriptions, and instant customer fulfillment under your own custom domain.',
-  'shared_medium',
-  50,
-  2900,
-  600,
-  30,
-  'https://demo-passdesk.autowebdelivery.app',
-  'owner-org/passdesk-bundle',
-  'provision.yml',
-  '1.8.0',
-  '["Instant license key vault & bulk CSV stock import","Automated post-payment subscription delivery","Secure Cloud Media Storage for product assets","Fully Managed Hosting & Auto-Updates"]'
-),
-(
-  'proj_boostgrid_smm',
-  'boostgrid-smm',
-  'BoostGrid SMM',
-  'Social Media Boost & Reseller Panel',
-  'Complete SMM storefront and reseller panel with automated provider sync, wallet top-ups, live order progress tracking, and custom service pricing.',
-  'shared_medium',
-  50,
-  3200,
-  650,
-  30,
-  'https://demo-boostgrid.autowebdelivery.app',
-  'owner-org/boostgrid-smm-bundle',
-  'provision.yml',
-  '2.1.0',
-  '["Automated provider service sync & markup rules","Reseller wallet balance & instant order tracking","Ultra-Fast Global Hosting with 24/7 uptime","Custom domain with automated HTTPS & SSL"]'
-),
-(
-  'proj_takapulse_pay',
-  'takapulse-pay',
-  'TakaPulse PayGateway',
-  'Personal bKash/Nagad/Rocket SMS Auto-Verifier',
-  'Run your own branded instant payment gateway for personal bKash, Nagad, and Rocket wallets with hosted checkout pages, SMS auto-matching, and webhooks.',
-  'shared_medium',
-  50,
-  3500,
-  700,
-  30,
-  'https://demo-takapulse.autowebdelivery.app',
-  'owner-org/takapulse-pay-bundle',
-  'provision.yml',
-  '1.5.0',
-  '["Protected Single-Use Verification for every payment","Branded hosted checkout pages & instant webhooks","Multi-merchant API keys & live receipt stream","Enterprise-Grade Security & 24/7 cloud uptime"]'
-),
-(
-  'proj_telesync_cloud',
-  'telesync-cloud',
-  'TeleSync Cloud',
-  'Multi-User Telegram Auto-Post Web Panel',
-  'Cloud-hosted Telegram scheduling and auto-posting workspace built for channel owners, agencies, and multi-user teams managing media campaigns.',
-  'shared_medium',
-  50,
-  2800,
-  600,
-  30,
-  'https://demo-telesync.autowebdelivery.app',
-  'owner-org/telesync-cloud-bundle',
-  'provision.yml',
-  '1.4.2',
-  '["Scheduled multi-channel Telegram auto-posting","Multi-user workspaces & role permissions","Secure Cloud Media Storage for scheduled posts","Fully Managed Hosting & Auto-Updates"]'
+CREATE TABLE IF NOT EXISTS demo_deployments (
+  id                  TEXT PRIMARY KEY,
+  project_id          TEXT NOT NULL,
+  cf_account_id       TEXT NOT NULL,
+  client_worker_name  TEXT NOT NULL,
+  client_d1_id        TEXT,
+  client_d1_name      TEXT NOT NULL,
+  workers_dev_url     TEXT NOT NULL,
+  r2_prefix           TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'provisioning',
+  job_token_hash      TEXT,
+  job_token_expires   TEXT,
+  job_token_used_at   TEXT,
+  last_error          TEXT,
+  created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  FOREIGN KEY (project_id) REFERENCES catalog_projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (cf_account_id) REFERENCES cf_accounts(id) ON DELETE CASCADE
 );
 
-INSERT OR IGNORE INTO catalog_projects (
-  id, slug, name, tagline, description, tier_name, capacity_weight,
-  price_bdt, renewal_bdt, billing_days, demo_url, github_repo, github_workflow, bundle_version, domain_mode, features_json
-) VALUES (
-  'proj_task_bot',
-  'task-bot',
-  'Task Bot',
-  'Automated Telegram Task & Reward Bot Web App',
-  'Launch a ready-to-run Telegram Mini App and task automation dashboard instantly on a free managed address—no custom domain or setup required. Attach your own domain anytime later.',
-  'shared_light',
-  20,
-  1400,
-  350,
-  30,
-  'https://demo-taskbot.autowebdelivery.app',
-  'owner-org/task-bot-bundle',
-  'provision.yml',
-  '1.2.0',
-  'free_subdomain',
-  '["Free instant web address included (no domain needed)","Task rewards, referrals & instant payout queue","Optional custom domain connect/remove anytime","Fully Managed Hosting & Auto-Updates"]'
-);
+CREATE INDEX IF NOT EXISTS idx_demo_deployments_project
+  ON demo_deployments (project_id, updated_at DESC);

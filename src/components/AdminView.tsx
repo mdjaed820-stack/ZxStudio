@@ -11,14 +11,17 @@ import {
   Eye,
   EyeOff,
   FileText,
+  FlaskConical,
   GitBranch,
   Globe,
   LayoutGrid,
   Loader2,
+  Lock,
   LogOut,
   Package,
   Plus,
   RefreshCw,
+  Rocket,
   Search,
   Settings,
   ShoppingBag,
@@ -36,6 +39,7 @@ import {
   type Buyer,
   type CapacityWeight,
   type CatalogProject,
+  type CfAccountPurpose,
   type CfAccountRecord,
   type CfAccountStatus,
   type CronRunRecord,
@@ -46,7 +50,15 @@ import {
   type SystemSettings,
   type TrackedReleaseRecord,
 } from '../../lib/types';
-import type { ActionResult, GithubTestResult, SaveSettingsInput } from '../lib/controlStore';
+import type {
+  ActionResult,
+  CfAccountTestResult,
+  DeployDemoResult,
+  GithubRepoOption,
+  GithubReposResult,
+  GithubTestResult,
+  SaveSettingsInput,
+} from '../lib/controlStore';
 import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
 import { AdminSettingsPanel } from './admin/AdminSettingsPanel';
 import { BlueprintsView } from './BlueprintsView';
@@ -102,10 +114,29 @@ interface AdminViewProps {
     cf_email: string;
     cf_account_id: string;
     api_token: string;
+    purpose?: CfAccountPurpose;
     notes?: string;
   }) => Promise<ActionResult>;
+  onUpdateCfAccount: (
+    accountId: string,
+    input: {
+      label?: string;
+      cf_email?: string;
+      cf_account_id?: string;
+      api_token?: string;
+      status?: CfAccountStatus;
+      purpose?: CfAccountPurpose;
+      notes?: string;
+    }
+  ) => Promise<ActionResult>;
   onRotateCfToken: (accountId: string, newRawToken: string) => Promise<ActionResult>;
-  onCheckCfHealth: (accountId: string) => void;
+  onTestCfAccount: (accountId: string) => Promise<CfAccountTestResult>;
+  onTestCfCredentials: (input: {
+    account_id?: string;
+    cf_account_id: string;
+    api_token: string;
+  }) => Promise<CfAccountTestResult>;
+  onCheckCfHealth?: (accountId: string) => void;
   onUpdateCfStatus: (accountId: string, status: CfAccountStatus) => void;
   onDeleteCfAccount: (accountId: string, force?: boolean) => Promise<ActionResult>;
   onSaveProject: (input: {
@@ -123,6 +154,7 @@ interface AdminViewProps {
     bundle_version: string;
     is_active: boolean;
   }) => Promise<ActionResult> | ActionResult;
+  onDeployProjectDemo: (projectId: string) => Promise<DeployDemoResult>;
   onUploadProjectThumbnail: (projectId: string, dataUrl: string) => Promise<ActionResult>;
   onRemoveProjectThumbnail: (projectId: string) => Promise<ActionResult>;
   onToggleProjectActive: (projectId: string) => void;
@@ -151,6 +183,7 @@ interface AdminViewProps {
   onUploadBrandAsset: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
   onRemoveBrandAsset: (target: 'logo' | 'favicon') => Promise<ActionResult>;
   onTestGithubConnection: (inlineToken?: string) => Promise<GithubTestResult>;
+  onLoadGithubRepos: () => Promise<GithubReposResult>;
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
   onRunCron: () => void;
   onExitAdmin?: () => void;
@@ -239,11 +272,14 @@ export function AdminView({
   onUpgradeAllOutdated,
   onOpenLogs,
   onAddCfAccount,
+  onUpdateCfAccount,
   onRotateCfToken,
-  onCheckCfHealth,
+  onTestCfAccount,
+  onTestCfCredentials,
   onUpdateCfStatus,
   onDeleteCfAccount,
   onSaveProject,
+  onDeployProjectDemo,
   onUploadProjectThumbnail,
   onRemoveProjectThumbnail,
   onToggleProjectActive,
@@ -256,6 +292,7 @@ export function AdminView({
   onUploadBrandAsset,
   onRemoveBrandAsset,
   onTestGithubConnection,
+  onLoadGithubRepos,
   onSaveSettings,
   onRunCron,
   onExitAdmin,
@@ -284,6 +321,16 @@ export function AdminView({
   const [projActive, setProjActive] = useState(true);
   const [projError, setProjError] = useState<string | null>(null);
   const [projSaving, setProjSaving] = useState(false);
+
+  // GitHub Repo Dropdown State inside Add/Edit Package Modal
+  const [githubRepos, setGithubRepos] = useState<GithubRepoOption[]>([]);
+  const [reposLoading, setReposLoading] = useState(false);
+  const [reposError, setReposError] = useState<string | null>(null);
+  const [repoSearch, setRepoSearch] = useState('');
+  const [showRepoPicker, setShowRepoPicker] = useState(false);
+
+  // 1-Click Live Demo Deployment state per package
+  const [deployingDemoId, setDeployingDemoId] = useState<string | null>(null);
 
   // Quick Package Photo Editor Modal State
   const [photoProject, setPhotoProject] = useState<CatalogProject | null>(null);
@@ -507,6 +554,9 @@ export function AdminView({
 
   const openProjectEditor = (target: CatalogProject | 'new') => {
     setProjError(null);
+    setReposError(null);
+    setRepoSearch('');
+    setShowRepoPicker(false);
     if (target === 'new') {
       setProjName('');
       setProjTagline('');
@@ -514,9 +564,9 @@ export function AdminView({
       setProjDomainMode('custom_domain');
       setProjPrice('2500');
       setProjRenewal('500');
-      setProjDemoUrl('https://demo-newsite.autowebdelivery.app');
+      setProjDemoUrl('');
       setProjThumbUrl(null);
-      setProjRepo(`${settings.github_org || 'ZxStudio'}/`);
+      setProjRepo(settings.github_org ? `${settings.github_org}/` : '');
       setProjWorkflow(settings.github_default_workflow || 'provision.yml');
       setProjVersion('1.0.0');
       setProjActive(true);
@@ -536,6 +586,43 @@ export function AdminView({
     }
     setEditingProject(target);
   };
+
+  const handleLoadGithubRepos = async () => {
+    setReposError(null);
+    setReposLoading(true);
+    try {
+      const res = await onLoadGithubRepos();
+      if (!res.ok) {
+        setReposError(res.error ?? 'Could not load GitHub repositories.');
+        return;
+      }
+      setGithubRepos(res.repos);
+      setShowRepoPicker(true);
+      if (res.repos.length === 0) {
+        setReposError('No repositories returned for this GitHub token.');
+      }
+    } finally {
+      setReposLoading(false);
+    }
+  };
+
+  const handleDeployProjectDemo = async (proj: CatalogProject) => {
+    setDeployingDemoId(proj.id);
+    try {
+      const res = await onDeployProjectDemo(proj.id);
+      showInlineToast(res.ok ? 'success' : 'error', res.message);
+    } finally {
+      setDeployingDemoId((prev) => (prev === proj.id ? null : prev));
+    }
+  };
+
+  const dedicatedDemoAccount =
+    accounts.find((a) => a.purpose === 'demo' && a.status === 'active') ?? null;
+
+  const filteredGithubRepos = githubRepos.filter((r) => {
+    if (!repoSearch.trim()) return true;
+    return r.full_name.toLowerCase().includes(repoSearch.trim().toLowerCase());
+  });
 
   const handleSaveProject = async (e: FormEvent) => {
     e.preventDefault();
@@ -939,10 +1026,17 @@ export function AdminView({
                       {accounts.map((acct) => (
                         <li key={acct.id} className="py-3 space-y-1.5">
                           <div className="flex items-center justify-between gap-2 text-xs">
-                            <span className="font-medium text-white truncate">{acct.label}</span>
+                            <span className="font-medium text-white truncate inline-flex items-center gap-1.5">
+                              {acct.label}
+                              {acct.purpose === 'demo' && (
+                                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-400/30 text-violet-200">
+                                  Demo
+                                </span>
+                              )}
+                            </span>
                             <div className="flex items-center gap-2 shrink-0 tabular-nums">
                               <span className="font-mono text-slate-300">
-                                {acct.used_capacity}/{acct.max_capacity}w
+                                {acct.purpose === 'demo' ? 'Demo Only' : `${acct.used_capacity}/${acct.max_capacity}w`}
                               </span>
                               <AccountStatusText status={acct.status} />
                             </div>
@@ -1297,8 +1391,10 @@ export function AdminView({
               accounts={accounts}
               deployments={deployments}
               onAddAccount={onAddCfAccount}
+              onUpdateAccount={onUpdateCfAccount}
               onRotateToken={onRotateCfToken}
-              onCheckHealth={onCheckCfHealth}
+              onTestConnection={onTestCfAccount}
+              onTestCredentials={onTestCfCredentials}
               onUpdateStatus={onUpdateCfStatus}
               onDeleteAccount={onDeleteCfAccount}
             />
@@ -1309,7 +1405,7 @@ export function AdminView({
             <div className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <p className="text-sm text-slate-400">
-                  Configure web package pricing, live demo link, GitHub repo/workflow, version, and Best-Fit capacity weight.
+                  Configure web package pricing, GitHub repo/workflow, Best-Fit weight, and 1-click Live Demos.
                 </p>
                 <button
                   type="button"
@@ -1318,6 +1414,49 @@ export function AdminView({
                 >
                   <Plus className="h-4 w-4" aria-hidden="true" />
                   Add Package
+                </button>
+              </div>
+
+              {/* Dedicated Demo Cloudflare Account Status Banner */}
+              <div
+                className={`rounded-xl px-4 py-3 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                  dedicatedDemoAccount
+                    ? 'bg-violet-950/30 border-violet-500/30 text-violet-100'
+                    : 'bg-amber-950/30 border-amber-500/30 text-amber-100'
+                }`}
+              >
+                <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                  <FlaskConical
+                    className={`h-4 w-4 shrink-0 mt-0.5 sm:mt-0 ${
+                      dedicatedDemoAccount ? 'text-violet-300' : 'text-amber-300'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    {dedicatedDemoAccount ? (
+                      <span>
+                        Dedicated Demo Account ready:{' '}
+                        <strong className="text-white">{dedicatedDemoAccount.label}</strong>
+                        {dedicatedDemoAccount.account_subdomain
+                          ? ` (*.${dedicatedDemoAccount.account_subdomain}.workers.dev)`
+                          : ''}{' '}
+                        — excluded from regular buyer Best-Fit orders.
+                      </span>
+                    ) : (
+                      <span>
+                        No active <strong className="text-white">Dedicated Demo Account</strong> configured yet.
+                        Designate one in <strong className="text-white">CF Pool Manager</strong> to enable 1-click{' '}
+                        <strong className="text-white">Deploy / Refresh Live Demo</strong>.
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => selectModule('cf-pool')}
+                  className="h-8 px-3 rounded-lg border border-white/[0.14] bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-white whitespace-nowrap self-start sm:self-auto shrink-0"
+                >
+                  {dedicatedDemoAccount ? 'Manage Demo Account' : 'Configure Demo Account →'}
                 </button>
               </div>
 
@@ -1336,128 +1475,169 @@ export function AdminView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.06] text-sm">
-                      {projects.map((p) => {
-                        const demoHref = safeHttpsUrl(p.demo_url);
-                        return (
-                          <tr key={p.id} className="hover:bg-white/[0.025]">
-                            <td className="py-3.5 px-4">
-                              <div className="flex items-center gap-3">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setPhotoError(null);
-                                    setPhotoProject(p);
-                                  }}
-                                  title={`Edit cover photo for ${p.name}`}
-                                  aria-label={`Edit cover photo for ${p.name}`}
-                                  className="group relative w-16 shrink-0 rounded-lg overflow-hidden border border-white/[0.12] hover:border-indigo-400/60 transition-colors"
-                                >
-                                  <PackagePreview
-                                    projectId={p.id}
-                                    slug={p.slug}
-                                    name={p.name}
-                                    version={p.bundle_version}
-                                    thumbnailUrl={p.thumbnail_url}
-                                    variant="thumb"
-                                  />
-                                  <span className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                                    <Camera className="h-3.5 w-3.5 text-white" aria-hidden="true" />
-                                  </span>
-                                </button>
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-2 whitespace-nowrap">
-                                    <span className="font-semibold text-white">{p.name}</span>
-                                    <span
-                                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
-                                        p.domain_mode === 'free_subdomain'
-                                          ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25'
-                                          : 'text-indigo-300 bg-indigo-500/10 border-indigo-500/25'
-                                      }`}
-                                    >
-                                      {p.domain_mode === 'free_subdomain' ? '*.workers.dev' : 'Custom Domain'}
+                      {projects.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-10 px-4 text-center space-y-2.5">
+                            <p className="text-sm text-slate-400">
+                              No web packages in the database yet. Add your first package to publish it to the catalog.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => openProjectEditor('new')}
+                              className="awd-btn-primary h-9 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5"
+                            >
+                              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                              Add First Package
+                            </button>
+                          </td>
+                        </tr>
+                      ) : (
+                        projects.map((p) => {
+                          const demoHref = safeHttpsUrl(p.demo_url);
+                          const isDeployingDemo = deployingDemoId === p.id;
+                          return (
+                            <tr key={p.id} className="hover:bg-white/[0.025]">
+                              <td className="py-3.5 px-4">
+                                <div className="flex items-center gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPhotoError(null);
+                                      setPhotoProject(p);
+                                    }}
+                                    title={`Edit cover photo for ${p.name}`}
+                                    aria-label={`Edit cover photo for ${p.name}`}
+                                    className="group relative w-16 shrink-0 rounded-lg overflow-hidden border border-white/[0.12] hover:border-indigo-400/60 transition-colors"
+                                  >
+                                    <PackagePreview
+                                      projectId={p.id}
+                                      slug={p.slug}
+                                      name={p.name}
+                                      version={p.bundle_version}
+                                      thumbnailUrl={p.thumbnail_url}
+                                      variant="thumb"
+                                    />
+                                    <span className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                      <Camera className="h-3.5 w-3.5 text-white" aria-hidden="true" />
                                     </span>
+                                  </button>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2 whitespace-nowrap">
+                                      <span className="font-semibold text-white">{p.name}</span>
+                                      <span
+                                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                                          p.domain_mode === 'free_subdomain'
+                                            ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25'
+                                            : 'text-indigo-300 bg-indigo-500/10 border-indigo-500/25'
+                                        }`}
+                                      >
+                                        {p.domain_mode === 'free_subdomain' ? '*.workers.dev' : 'Custom Domain'}
+                                      </span>
+                                    </div>
+                                    <div className="font-mono text-[11px] text-slate-400">{p.github_repo}</div>
                                   </div>
-                                  <div className="font-mono text-[11px] text-slate-400">{p.github_repo}</div>
                                 </div>
-                              </div>
-                            </td>
-                            <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums whitespace-nowrap">
-                              {p.capacity_weight} / 100
-                            </td>
-                            <td className="py-3.5 px-4 text-right text-xs tabular-nums whitespace-nowrap">
-                              <span className="font-semibold text-white">{formatBdt(p.price_bdt)}</span>
-                              <span className="text-slate-400"> / {formatBdt(p.renewal_bdt)}</span>
-                            </td>
-                            <td className="py-3.5 px-4 text-xs whitespace-nowrap">
-                              {demoHref ? (
-                                <a
-                                  href={demoHref}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 font-mono"
-                                >
-                                  {demoHref.replace(/^https?:\/\//, '')}
-                                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                </a>
-                              ) : (
-                                <span className="text-slate-500">Not set</span>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-4 font-mono text-xs text-slate-200 whitespace-nowrap">
-                              v{p.bundle_version}
-                            </td>
-                            <td className="py-3.5 px-4 text-xs whitespace-nowrap">
-                              <span className={p.is_active ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
-                                {p.is_active ? 'Published' : 'Hidden'}
-                              </span>
-                            </td>
-                            <td className="py-3.5 px-4 text-right">
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setPhotoError(null);
-                                    setPhotoProject(p);
-                                  }}
-                                  className="h-8 px-2.5 rounded-md border border-indigo-400/25 bg-indigo-500/10 hover:bg-indigo-500/20 text-xs font-medium text-indigo-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
-                                >
-                                  <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-                                  Edit Photo
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openProjectEditor(p)}
-                                  className="h-8 px-3 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200"
-                                >
-                                  Edit
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onToggleProjectActive(p.id)}
-                                  aria-label={p.is_active ? `Hide ${p.name}` : `Publish ${p.name}`}
-                                  className="h-8 px-2.5 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-white/[0.08] text-xs text-slate-300 inline-flex items-center"
-                                >
-                                  {p.is_active ? (
-                                    <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-                                  ) : (
-                                    <Eye className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void onDeleteProject(p.id);
-                                  }}
-                                  aria-label={`Delete ${p.name}`}
-                                  className="h-8 px-2.5 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-rose-500/15 hover:text-rose-300 text-xs text-slate-400 inline-flex items-center"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
+                              </td>
+                              <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-200 tabular-nums whitespace-nowrap">
+                                {p.capacity_weight} / 100
+                              </td>
+                              <td className="py-3.5 px-4 text-right text-xs tabular-nums whitespace-nowrap">
+                                <span className="font-semibold text-white">{formatBdt(p.price_bdt)}</span>
+                                <span className="text-slate-400"> / {formatBdt(p.renewal_bdt)}</span>
+                              </td>
+                              <td className="py-3.5 px-4 text-xs whitespace-nowrap">
+                                {demoHref ? (
+                                  <a
+                                    href={demoHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 font-mono"
+                                  >
+                                    {demoHref.replace(/^https?:\/\//, '')}
+                                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                  </a>
+                                ) : (
+                                  <span className="text-slate-500">Optional · Not set</span>
+                                )}
+                              </td>
+                              <td className="py-3.5 px-4 font-mono text-xs text-slate-200 whitespace-nowrap">
+                                v{p.bundle_version}
+                              </td>
+                              <td className="py-3.5 px-4 text-xs whitespace-nowrap">
+                                <span className={p.is_active ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
+                                  {p.is_active ? 'Published' : 'Hidden'}
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-4 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isDeployingDemo}
+                                    onClick={() => void handleDeployProjectDemo(p)}
+                                    title={
+                                      dedicatedDemoAccount
+                                        ? `Deploy live demo onto ${dedicatedDemoAccount.label}`
+                                        : 'Configure a Dedicated Demo Account in CF Pool Manager first'
+                                    }
+                                    className="h-8 px-2.5 rounded-md border border-violet-400/35 bg-violet-500/15 hover:bg-violet-500/25 text-xs font-medium text-violet-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-60"
+                                  >
+                                    {isDeployingDemo ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Rocket className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
+                                    {isDeployingDemo
+                                      ? 'Deploying…'
+                                      : demoHref
+                                        ? 'Refresh Demo'
+                                        : 'Deploy Demo'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPhotoError(null);
+                                      setPhotoProject(p);
+                                    }}
+                                    className="h-8 px-2.5 rounded-md border border-indigo-400/25 bg-indigo-500/10 hover:bg-indigo-500/20 text-xs font-medium text-indigo-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                                  >
+                                    <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                                    Photo
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openProjectEditor(p)}
+                                    className="h-8 px-3 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200"
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onToggleProjectActive(p.id)}
+                                    aria-label={p.is_active ? `Hide ${p.name}` : `Publish ${p.name}`}
+                                    className="h-8 px-2.5 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-white/[0.08] text-xs text-slate-300 inline-flex items-center"
+                                  >
+                                    {p.is_active ? (
+                                      <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                    ) : (
+                                      <Eye className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void onDeleteProject(p.id);
+                                    }}
+                                    aria-label={`Delete ${p.name}`}
+                                    className="h-8 px-2.5 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-rose-500/15 hover:text-rose-300 text-xs text-slate-400 inline-flex items-center"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -1625,14 +1805,14 @@ export function AdminView({
 
               <div>
                 <label htmlFor="proj-demo-url" className="block text-xs font-medium text-slate-300 mb-1">
-                  Live demo URL (shown on every package card)
+                  Live demo URL <span className="text-slate-500 font-normal">(optional)</span>
                 </label>
                 <input
                   id="proj-demo-url"
-                  type="url"
+                  type="text"
                   value={projDemoUrl}
                   onChange={(e) => setProjDemoUrl(e.target.value)}
-                  placeholder="https://demo-example.autowebdelivery.app"
+                  placeholder="Optional — leave blank or use 1-click Deploy Demo"
                   className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -1677,36 +1857,120 @@ export function AdminView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="proj-repo" className="block text-xs font-medium text-slate-300 mb-1">
-                    GitHub repo (owner/repo)
+              {/* GitHub Repository Selector + Manual Fallback */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="proj-repo" className="block text-xs font-medium text-slate-300">
+                    GitHub Repository <span className="text-slate-500 font-normal">(owner/repo)</span>
                   </label>
-                  <input
-                    id="proj-repo"
-                    required
-                    value={projRepo}
-                    onChange={(e) => setProjRepo(e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
+                  <button
+                    type="button"
+                    disabled={reposLoading}
+                    onClick={() => void handleLoadGithubRepos()}
+                    className="h-7 px-2.5 rounded-md border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-[11px] font-medium text-indigo-200 inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                  >
+                    {reposLoading ? (
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <GitBranch className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    {reposLoading
+                      ? 'Loading Repos…'
+                      : githubRepos.length > 0
+                        ? `Refresh Repos (${githubRepos.length})`
+                        : 'Load Repos'}
+                  </button>
                 </div>
-                <div>
-                  <label htmlFor="proj-workflow" className="block text-xs font-medium text-slate-300 mb-1">
-                    Workflow file
-                  </label>
-                  <input
-                    id="proj-workflow"
-                    required
-                    value={projWorkflow}
-                    onChange={(e) => setProjWorkflow(e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
+
+                {reposError && (
+                  <p role="alert" className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/30 rounded-lg px-3 py-2">
+                    {reposError}
+                  </p>
+                )}
+
+                {showRepoPicker && githubRepos.length > 0 && (
+                  <div className="rounded-xl bg-[#06080f] border border-indigo-400/30 p-2.5 space-y-2">
+                    <div className="relative">
+                      <Search
+                        className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={repoSearch}
+                        onChange={(e) => setRepoSearch(e.target.value)}
+                        placeholder="Filter your GitHub repositories…"
+                        aria-label="Filter GitHub repositories"
+                        className="w-full h-9 pl-8 pr-3 rounded-lg bg-[#0B0E17] border border-white/[0.1] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                    <div className="max-h-40 overflow-y-auto divide-y divide-white/[0.06] rounded-lg border border-white/[0.06]">
+                      {filteredGithubRepos.length === 0 ? (
+                        <div className="py-3 px-3 text-center text-xs text-slate-500">
+                          No repositories match &ldquo;{repoSearch}&rdquo;.
+                        </div>
+                      ) : (
+                        filteredGithubRepos.map((repo) => {
+                          const selected = projRepo.trim().toLowerCase() === repo.full_name.toLowerCase();
+                          return (
+                            <button
+                              key={repo.id}
+                              type="button"
+                              onClick={() => {
+                                setProjRepo(repo.full_name);
+                                setShowRepoPicker(false);
+                              }}
+                              className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                                selected
+                                  ? 'bg-indigo-500/20 text-white'
+                                  : 'hover:bg-white/[0.05] text-slate-200'
+                              }`}
+                            >
+                              <span className="font-mono truncate">{repo.full_name}</span>
+                              <span className="inline-flex items-center gap-1 text-[10px] text-slate-400 shrink-0">
+                                {repo.private && <Lock className="h-3 w-3 text-amber-300" aria-hidden="true" />}
+                                <span>{repo.private ? 'Private' : 'Public'}</span>
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <input
+                      id="proj-repo"
+                      required
+                      value={projRepo}
+                      onChange={(e) => setProjRepo(e.target.value)}
+                      placeholder="owner/repo-name"
+                      className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="proj-workflow" className="sr-only">
+                      Workflow file
+                    </label>
+                    <input
+                      id="proj-workflow"
+                      required
+                      value={projWorkflow}
+                      onChange={(e) => setProjWorkflow(e.target.value)}
+                      placeholder="provision.yml"
+                      title="GitHub Actions workflow file"
+                      className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Demo / Cover Photo (PNG, JPG, WebP, SVG · max 1.5 MB)
+                  Demo / Cover Photo{' '}
+                  <span className="text-slate-500 font-normal">(optional · PNG, JPG, WebP, SVG · max 1.5 MB)</span>
                 </label>
                 <div className="rounded-xl bg-[#06080f] border border-white/[0.1] p-3 flex flex-col sm:flex-row sm:items-center gap-3">
                   <div className="w-full sm:w-32 shrink-0 rounded-lg overflow-hidden border border-white/[0.1]">
