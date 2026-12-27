@@ -826,12 +826,29 @@ async function resolveTakaPulseRuntimeConfig(env: HonoAppEnv['Bindings']): Promi
   return { enabled, baseUrl, brandKey, hasBrandKey, webhookSecret };
 }
 
+function normalizeOriginToHttps(rawInput: string | null | undefined): string | null {
+  const trimmed = (rawInput ?? '').trim();
+  if (!trimmed) return null;
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol === 'http:' && !isLocal) {
+      parsed.protocol = 'https:';
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Dynamically resolves the live site origin at runtime without hardcoding localhost or a fixed domain.
  * Priority:
  *   1. Valid optional `site_url` override stored in `settings` table
- *   2. `c.env.APP_URL` when request arrives over internal localhost reverse proxy
- *   3. `new URL(c.req.url).origin` (runtime request origin)
+ *   2. `c.env.APP_URL` or `c.env.PUBLIC_APP_URL` if defined
+ *   3. `x-forwarded-proto` / `new URL(c.req.url).origin` (auto-upgraded to https:// for non-localhost)
  *   4. Optional `c.env.MASTER_PANEL_URL` fallback if request URL is unparseable
  */
 async function resolveRequestOrigin(
@@ -839,25 +856,29 @@ async function resolveRequestOrigin(
   preloadedSettings?: Record<string, string>
 ): Promise<string> {
   const settingsMap = preloadedSettings ?? (await readSettingsMap(c.env.MASTER_DB));
-  const overrideRaw = (settingsMap.site_url ?? '').trim();
-  if (overrideRaw) {
-    const validOverride = safeHttpsUrl(overrideRaw);
-    if (validOverride) {
-      return new URL(validOverride).origin;
-    }
+  const overrideOrigin = normalizeOriginToHttps(settingsMap.site_url);
+  if (overrideOrigin) {
+    return overrideOrigin;
+  }
+
+  const envAppOrigin = normalizeOriginToHttps(c.env.APP_URL ?? c.env.PUBLIC_APP_URL);
+  if (envAppOrigin) {
+    return envAppOrigin;
   }
 
   try {
     const reqUrl = new URL(c.req.url);
-    const isLocalProxy = reqUrl.hostname === 'localhost' || reqUrl.hostname === '127.0.0.1';
-    if (isLocalProxy && c.env.APP_URL) {
-      const validAppUrl = safeHttpsUrl(c.env.APP_URL);
-      if (validAppUrl) return new URL(validAppUrl).origin;
-    }
-    return reqUrl.origin;
+    const forwardedProto = (c.req.header('x-forwarded-proto') ?? '').split(',')[0]?.trim().toLowerCase();
+    const forwardedHost = (c.req.header('x-forwarded-host') ?? '').split(',')[0]?.trim();
+    const host = forwardedHost || reqUrl.host;
+    const proto = forwardedProto === 'https' || forwardedProto === 'http'
+      ? `${forwardedProto}:`
+      : reqUrl.protocol;
+    const resolved = normalizeOriginToHttps(`${proto}//${host}`);
+    if (resolved) return resolved;
+    return normalizeOriginToHttps(reqUrl.origin) ?? reqUrl.origin;
   } catch {
-    const fallback = safeHttpsUrl(c.env.APP_URL ?? c.env.MASTER_PANEL_URL ?? '');
-    return fallback ? new URL(fallback).origin : '';
+    return normalizeOriginToHttps(c.env.MASTER_PANEL_URL) ?? '';
   }
 }
 

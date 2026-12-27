@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { isSafeBrandAssetUrl } from '../../lib/types';
 import { getPackagePreviewImage } from '../data/previews';
 
@@ -23,30 +23,50 @@ export function PackagePreview({
 }: PackagePreviewProps) {
   const customSrc = thumbnailUrl && isSafeBrandAssetUrl(thumbnailUrl) ? thumbnailUrl : null;
   const src = customSrc ?? getPackagePreviewImage(projectId, slug);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
     setFailed(false);
+    const imgEl = imgRef.current;
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+      setLoaded(true);
+    } else {
+      setLoaded(false);
+    }
   }, [src]);
 
   const showImage = Boolean(src) && !failed;
 
   return (
     <div
-      className={`relative aspect-video w-full overflow-hidden bg-[#070911] ${className}`}
+      className={`relative aspect-video w-full overflow-hidden bg-[#0b0c12] ${className}`}
     >
       {showImage && src ? (
-        <img
-          src={src}
-          alt={`${name} dark interface preview`}
-          loading="lazy"
-          decoding="async"
-          referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
-          className={`h-full w-full object-cover object-top transition-transform duration-500 ease-out ${
-            variant === 'card' ? 'group-hover:scale-[1.03]' : ''
-          }`}
-        />
+        <>
+          {!loaded && (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-[#0b0c12] animate-pulse"
+            >
+              <div className="h-full w-full bg-gradient-to-br from-indigo-500/[0.08] via-white/[0.03] to-transparent" />
+            </div>
+          )}
+          <img
+            ref={imgRef}
+            src={src}
+            alt={`${name} dark interface preview`}
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            onLoad={() => setLoaded(true)}
+            onError={() => setFailed(true)}
+            className={`h-full w-full object-cover object-top transition-[opacity,transform] duration-500 ease-out ${
+              loaded ? 'opacity-100' : 'opacity-0'
+            } ${variant === 'card' ? 'group-hover:scale-[1.03]' : ''}`}
+          />
+        </>
       ) : (
         <div
           aria-hidden="true"

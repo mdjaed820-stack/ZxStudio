@@ -1,4 +1,4 @@
-import { ArrowRight, Check, ExternalLink, Globe, Lock, ShieldCheck, Tag } from 'lucide-react';
+import { ArrowRight, Check, ExternalLink, Globe, Loader2, Lock, ShieldCheck, Tag } from 'lucide-react';
 import { useState } from 'react';
 import {
   getActiveProductReleases,
@@ -17,6 +17,7 @@ import { formatBdt } from './StatusText';
 interface CatalogViewProps {
   projects: CatalogProject[];
   deployments: DeploymentRecord[];
+  isLoading?: boolean;
   onOrderProject: (project: CatalogProject, selectedReleaseId?: string | null) => void;
   onGoDashboard: () => void;
   onGoReleases: () => void;
@@ -27,6 +28,7 @@ type TierFilter = 'all' | TierName;
 export function CatalogView({
   projects,
   deployments,
+  isLoading = false,
   onOrderProject,
   onGoDashboard,
   onGoReleases,
@@ -131,7 +133,14 @@ export function CatalogView({
                 <div>
                   <div className="text-[11px] text-slate-400">Packages</div>
                   <div className="mt-1 text-xl font-bold text-white font-display tabular-nums">
-                    {activeProjects.length}
+                    {isLoading ? (
+                      <span
+                        aria-label="Loading package count"
+                        className="inline-block h-6 w-8 rounded bg-white/[0.08] animate-pulse align-middle"
+                      />
+                    ) : (
+                      activeProjects.length
+                    )}
                   </div>
                 </div>
                 <div>
@@ -224,13 +233,64 @@ export function CatalogView({
           })}
         </div>
 
-        <p className="text-xs text-slate-400 tabular-nums">
-          {filtered.length} web package{filtered.length === 1 ? '' : 's'} with live demo
-        </p>
+        {isLoading ? (
+          <p className="text-xs text-slate-400 inline-flex items-center gap-2">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400 shrink-0" aria-hidden="true" />
+            Loading web packages…
+          </p>
+        ) : (
+          <p className="text-xs text-slate-400 tabular-nums">
+            {filtered.length} web package{filtered.length === 1 ? '' : 's'} with live demo
+          </p>
+        )}
       </div>
 
       {/* Web Packages Showcase Grid with Bespoke 16:9 Preview & Live Demo on Every Card */}
-      {filtered.length === 0 ? (
+      {isLoading ? (
+        <div
+          aria-busy="true"
+          aria-label="Loading web packages"
+          className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch"
+        >
+          {[0, 1].map((skeletonIdx) => (
+            <div
+              key={skeletonIdx}
+              className="rounded-2xl overflow-hidden border border-white/[0.08] bg-[#0b0c12] flex flex-col justify-between animate-pulse"
+            >
+              <div>
+                <div className="aspect-video w-full bg-white/[0.05] border-b border-white/[0.07]" />
+                <div className="p-6 pb-0 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="h-3.5 w-40 rounded bg-indigo-500/20" />
+                    <div className="h-3.5 w-12 rounded bg-white/[0.07]" />
+                  </div>
+                  <div className="h-6 w-3/5 rounded bg-white/[0.1]" />
+                  <div className="h-4 w-4/5 rounded bg-white/[0.07]" />
+                  <div className="space-y-2 pt-1">
+                    <div className="h-3 w-full rounded bg-white/[0.05]" />
+                    <div className="h-3 w-5/6 rounded bg-white/[0.05]" />
+                  </div>
+                  <div className="pt-4 mt-4 border-t border-white/[0.07] space-y-2.5">
+                    <div className="h-3 w-2/3 rounded bg-white/[0.06]" />
+                    <div className="h-3 w-1/2 rounded bg-white/[0.06]" />
+                    <div className="h-3 w-3/5 rounded bg-white/[0.06]" />
+                  </div>
+                </div>
+              </div>
+              <div className="p-6 mt-6 pt-5 border-t border-white/[0.08] flex items-end justify-between gap-4">
+                <div className="space-y-2">
+                  <div className="h-7 w-28 rounded bg-white/[0.1]" />
+                  <div className="h-3 w-44 rounded bg-white/[0.06]" />
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <div className="h-11 w-24 rounded-lg bg-white/[0.06]" />
+                  <div className="h-11 w-24 rounded-lg bg-indigo-500/25" />
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
         <div className="awd-surface rounded-2xl p-10 text-center">
           <p className="text-sm text-slate-400">No active web packages match this plan filter.</p>
           <button

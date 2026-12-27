@@ -174,6 +174,7 @@ export function useControlStore() {
   // Keep authenticated user strictly in memory, verified via HttpOnly cookie (/api/auth/me)
   const [currentUser, setCurrentUser] = useState<Buyer | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(true);
   const [ordersLoading, setOrdersLoading] = useState<boolean>(false);
 
   // Purge any legacy browser-cached demo/mock state on startup and hydrate live public branding, catalog & session
@@ -236,7 +237,10 @@ export function useControlStore() {
           })),
         }));
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (active) setCatalogLoading(false);
+      });
 
     fetch('/api/auth/me', { credentials: 'include' })
       .then(async (res) => {
@@ -3857,6 +3861,7 @@ export function useControlStore() {
     ...state,
     currentUser,
     authChecked,
+    catalogLoading,
     ordersLoading,
     refreshBuyerOrders,
     refreshAdminData,

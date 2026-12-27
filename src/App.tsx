@@ -205,6 +205,7 @@ export default function App() {
         <CatalogView
           projects={store.projects}
           deployments={store.deployments}
+          isLoading={store.catalogLoading}
           onOrderProject={(proj, relId) => openOrderModal(proj, relId ?? null)}
           onGoDashboard={() => navigate('/orders')}
           onGoReleases={() => navigate('/releases')}

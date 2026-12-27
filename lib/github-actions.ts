@@ -24,6 +24,20 @@ const REPO_FORMAT_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const WORKFLOW_FILE_REGEX = /^[A-Za-z0-9_.-]+\.ya?ml$/;
 const RELEASE_TAG_REGEX = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,100}$/;
 
+function normalizeCallbackUrl(rawUrl: string): string {
+  const trimmed = (rawUrl ?? '').trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    throw new Error('Callback URL is required.');
+  }
+  const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const parsed = new URL(withProtocol);
+  const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol === 'http:' && !isLocal) {
+    parsed.protocol = 'https:';
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
 export async function triggerProvisionWorkflow(params: DispatchProvisionParams): Promise<{ ok: boolean; status: number }> {
   if (!REPO_FORMAT_REGEX.test(params.repo)) {
     throw new Error('Invalid GitHub repository format. Expected owner/repo.');
@@ -32,8 +46,11 @@ export async function triggerProvisionWorkflow(params: DispatchProvisionParams):
     throw new Error('Invalid GitHub workflow filename.');
   }
 
-  const parsedCallback = new URL(params.callbackUrl);
-  if (parsedCallback.protocol !== 'https:' && parsedCallback.hostname !== 'localhost') {
+  const normalizedCallback = normalizeCallbackUrl(params.callbackUrl);
+  const parsedCallback = new URL(normalizedCallback);
+  const isLocalHost =
+    parsedCallback.hostname === 'localhost' || parsedCallback.hostname === '127.0.0.1';
+  if (parsedCallback.protocol !== 'https:' && !isLocalHost) {
     throw new Error('Callback URL must use HTTPS.');
   }
 
@@ -44,7 +61,7 @@ export async function triggerProvisionWorkflow(params: DispatchProvisionParams):
   const inputs: Record<string, string> = {
     deployment_id: params.deploymentId,
     job_token: params.jobToken,
-    callback_url: params.callbackUrl.replace(/\/+$/, ''),
+    callback_url: normalizedCallback,
   };
 
   if (params.d1DatabaseId && params.d1DatabaseId.trim()) {

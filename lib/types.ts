@@ -338,6 +338,7 @@ export interface WorkerBindings {
   ADMIN_API_SECRET: string;      // Server-side admin bearer verification secret
   MASTER_PANEL_URL?: string;     // Optional fallback; runtime auto-detects from request.url
   APP_URL?: string;              // Platform runtime origin when behind reverse proxy
+  PUBLIC_APP_URL?: string;       // Optional public HTTPS origin override for callbacks
   R2_MEDIA_PREFIX?: string;      // Optional prefix for uploaded branding media in cloud storage
   SESSION_SECRET: string;        // HMAC signing key for buyer/admin JWT sessions
   ALLOWED_ORIGINS: string;       // Comma-separated CORS allowlist
