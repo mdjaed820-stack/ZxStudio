@@ -1,14 +1,14 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Bricolage Grotesque", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: "Inter", "Bricolage Grotesque", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @layer base {
   html {
-    background-color: #040508;
+    background-color: #09090b;
     color: #f1f5f9;
     font-family: var(--font-sans);
     scroll-behavior: smooth;
@@ -18,7 +18,7 @@
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: #040508;
+    background-color: #09090b;
     color: #f1f5f9;
     overflow-x: hidden;
     letter-spacing: 0.004em;

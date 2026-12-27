@@ -4,6 +4,9 @@ import {
   CheckCircle2,
   Chrome,
   Copy,
+  CreditCard,
+  Eye,
+  EyeOff,
   GitBranch,
   Globe,
   Image as ImageIcon,
@@ -32,7 +35,12 @@ import {
   type LogStage,
   type SystemSettings,
 } from '../../../lib/types';
-import type { ActionResult, GithubTestResult, SaveSettingsInput } from '../../lib/controlStore';
+import type {
+  ActionResult,
+  GithubTestResult,
+  SaveSettingsInput,
+  TakaPulsePaymentSettings,
+} from '../../lib/controlStore';
 import { formatRelativeDate } from '../StatusText';
 
 interface AdminSettingsPanelProps {
@@ -42,6 +50,16 @@ interface AdminSettingsPanelProps {
   logs: DeploymentLog[];
   deployments: DeploymentRecord[];
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
+  onFetchPaymentSettings?: () => Promise<{
+    ok: boolean;
+    settings?: TakaPulsePaymentSettings;
+    error?: string;
+  }>;
+  onSavePaymentSettings?: (input: {
+    takapulse_enabled: boolean;
+    takapulse_base_url: string;
+    takapulse_brand_key?: string;
+  }) => Promise<ActionResult & { settings?: TakaPulsePaymentSettings }>;
   onUploadBrandAsset?: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
   onRemoveBrandAsset?: (target: 'logo' | 'favicon') => Promise<ActionResult>;
   onTestGithubConnection?: (inlineToken?: string) => Promise<GithubTestResult>;
@@ -73,6 +91,8 @@ export function AdminSettingsPanel({
   logs,
   deployments,
   onSaveSettings,
+  onFetchPaymentSettings,
+  onSavePaymentSettings,
   onUploadBrandAsset,
   onRemoveBrandAsset,
   onTestGithubConnection,
@@ -97,6 +117,20 @@ export function AdminSettingsPanel({
   const [stageFilter, setStageFilter] = useState<'all' | LogStage>('all');
   const [logSearch, setLogSearch] = useState('');
 
+  // Dedicated TakaPulse Payment Gateway state (hydrated dynamically via GET /api/admin/payment-settings)
+  const [tpEnabled, setTpEnabled] = useState<boolean>(Boolean(settings.takapulse_enabled));
+  const [tpBaseUrl, setTpBaseUrl] = useState<string>((settings.takapulse_gateway_url || '').replace(/\/+$/, ''));
+  const [tpBrandKeyInput, setTpBrandKeyInput] = useState<string>('');
+  const [tpHasBrandKey, setTpHasBrandKey] = useState<boolean>(Boolean(settings.takapulse_brand_key_configured));
+  const [tpShowBrandKey, setTpShowBrandKey] = useState<boolean>(false);
+  const [tpWebhookOverride, setTpWebhookOverride] = useState<string>('');
+  const [tpLoading, setTpLoading] = useState<boolean>(false);
+  const [tpSaving, setTpSaving] = useState<boolean>(false);
+  const [tpFeedback, setTpFeedback] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const faviconInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -107,12 +141,37 @@ export function AdminSettingsPanel({
     setGithubTokenInput('');
     setClearGithubToken(false);
     setAdminPasswordInput('');
+    setTpEnabled(Boolean(settings.takapulse_enabled));
+    setTpBaseUrl((settings.takapulse_gateway_url || '').replace(/\/+$/, ''));
+    setTpHasBrandKey(Boolean(settings.takapulse_brand_key_configured));
   }, [settings]);
+
+  useEffect(() => {
+    if (!onFetchPaymentSettings) return;
+    let active = true;
+    setTpLoading(true);
+    void onFetchPaymentSettings()
+      .then((res) => {
+        if (!active || !res.ok || !res.settings) return;
+        setTpEnabled(res.settings.takapulse_enabled);
+        setTpBaseUrl(res.settings.takapulse_base_url);
+        setTpHasBrandKey(res.settings.has_brand_key);
+        if (res.settings.webhook_url) {
+          setTpWebhookOverride(res.settings.webhook_url);
+        }
+      })
+      .finally(() => {
+        if (active) setTpLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [onFetchPaymentSettings]);
 
   const detectedBrowserOrigin = resolveRuntimeOrigin();
   const activeOrigin = resolveRuntimeOrigin(form.site_url || form.master_panel_url);
   const googleRedirectUri = `${activeOrigin}/api/auth/google/callback`;
-  const webhookUrl = `${activeOrigin}/api/webhooks/takapulse`;
+  const webhookUrl = tpWebhookOverride || `${activeOrigin}/api/webhooks/takapulse`;
 
   const deploymentMap = new Map(deployments.map((d) => [d.id, d.domain]));
 
@@ -301,6 +360,44 @@ export function AdminSettingsPanel({
     }
   };
 
+  const handleSaveTakaPulse = async (e: FormEvent) => {
+    e.preventDefault();
+    setTpFeedback(null);
+    const normalizedUrl = tpBaseUrl.trim().replace(/\/+$/, '');
+    setTpBaseUrl(normalizedUrl);
+
+    if (!onSavePaymentSettings) {
+      setTpFeedback({ kind: 'error', text: 'TakaPulse payment handler is unavailable.' });
+      return;
+    }
+
+    setTpSaving(true);
+    try {
+      const res = await onSavePaymentSettings({
+        takapulse_enabled: tpEnabled,
+        takapulse_base_url: normalizedUrl,
+        takapulse_brand_key: tpBrandKeyInput.trim() || undefined,
+      });
+      if (!res.ok) {
+        setTpFeedback({ kind: 'error', text: res.message });
+        return;
+      }
+      if (res.settings) {
+        setTpEnabled(res.settings.takapulse_enabled);
+        setTpBaseUrl(res.settings.takapulse_base_url);
+        setTpHasBrandKey(res.settings.has_brand_key);
+        if (res.settings.webhook_url) {
+          setTpWebhookOverride(res.settings.webhook_url);
+        }
+      }
+      setTpBrandKeyInput('');
+      setTpShowBrandKey(false);
+      setTpFeedback({ kind: 'success', text: res.message });
+    } finally {
+      setTpSaving(false);
+    }
+  };
+
   const safeLogoPreview = isSafeBrandAssetUrl(form.logo_url) ? form.logo_url : null;
   const safeFaviconPreview = isSafeBrandAssetUrl(form.favicon_url) ? form.favicon_url : null;
   const hasConfiguredSecret =
@@ -311,6 +408,214 @@ export function AdminSettingsPanel({
 
   return (
     <div className="space-y-6">
+      {/* DEDICATED TAKAPULSE PAYMENT GATEWAY CARD */}
+      <form
+        id="takapulse-settings"
+        onSubmit={handleSaveTakaPulse}
+        className="awd-surface rounded-2xl p-5 sm:p-6 space-y-5 border border-indigo-400/20"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+          <div>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <CreditCard className="h-4 w-4 text-indigo-400 shrink-0" aria-hidden="true" />
+                TakaPulse Payment Gateway
+              </h2>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                  tpEnabled
+                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                    : 'border-white/10 bg-white/[0.04] text-slate-400'
+                }`}
+              >
+                {tpEnabled ? 'Active' : 'Disabled'}
+              </span>
+              {tpLoading && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  Syncing…
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Connect your dynamic TakaPulse checkout instance and Brand Key. Saved securely in D1 and loaded live during checkout and webhook verification.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
+            <div className="flex items-center gap-2.5">
+              <span id="tp-enable-label" className="text-xs font-medium text-slate-200">
+                Enable TakaPulse
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={tpEnabled}
+                aria-labelledby="tp-enable-label"
+                onClick={() => {
+                  setTpEnabled((prev) => !prev);
+                  setTpFeedback(null);
+                }}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                  tpEnabled
+                    ? 'bg-indigo-600 border-indigo-400/50'
+                    : 'bg-[#06080f] border-white/20'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                    tpEnabled ? 'translate-x-5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <button
+              type="submit"
+              disabled={tpSaving}
+              className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+            >
+              {tpSaving ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  Saving…
+                </>
+              ) : (
+                <>
+                  <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                  Save Settings
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label htmlFor="tp-base-url" className="block text-xs font-medium text-slate-300 mb-1">
+              App Base URL
+            </label>
+            <input
+              id="tp-base-url"
+              type="url"
+              value={tpBaseUrl}
+              onChange={(e) => {
+                setTpBaseUrl(e.target.value);
+                setTpFeedback(null);
+              }}
+              onBlur={() => setTpBaseUrl((prev) => prev.trim().replace(/\/+$/, ''))}
+              placeholder="https://pay.yourdomain.com"
+              className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <p className="text-[11px] text-slate-400 mt-1">
+              Base origin without a trailing slash (e.g., <code className="font-mono text-indigo-300">https://pay.yourdomain.com</code>).
+            </p>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label
+                htmlFor="tp-brand-key"
+                className="text-xs font-medium text-slate-300 inline-flex items-center gap-1.5"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                Brand Key
+              </label>
+              {tpHasBrandKey && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-300">
+                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                  Saved
+                </span>
+              )}
+            </div>
+            <div className="relative">
+              <input
+                id="tp-brand-key"
+                type={tpShowBrandKey ? 'text' : 'password'}
+                value={tpBrandKeyInput}
+                onChange={(e) => {
+                  setTpBrandKeyInput(e.target.value);
+                  setTpFeedback(null);
+                }}
+                placeholder={
+                  tpHasBrandKey
+                    ? '•••••••••••• (Saved — enter new key to replace)'
+                    : 'Enter your TakaPulse Brand Key'
+                }
+                autoComplete="new-password"
+                className="w-full h-10 pl-3 pr-10 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <button
+                type="button"
+                onClick={() => setTpShowBrandKey((prev) => !prev)}
+                aria-label={tpShowBrandKey ? 'Hide Brand Key' : 'Show Brand Key'}
+                className="absolute right-2 top-1/2 -translate-y-1/2 h-7 w-7 rounded-md flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.06]"
+              >
+                {tpShowBrandKey ? (
+                  <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-400 mt-1">
+              Encrypted at rest in D1 <code className="font-mono text-indigo-300">settings</code>; leave blank to preserve the existing saved key.
+            </p>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#070910] border border-white/[0.08] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[11px] font-medium text-slate-400">
+              Webhook URL (Auto-Detected — copy into TakaPulse dashboard)
+            </div>
+            <input
+              type="text"
+              readOnly
+              value={webhookUrl}
+              aria-label="TakaPulse Webhook URL"
+              onFocus={(e) => e.currentTarget.select()}
+              className="mt-1 w-full bg-transparent font-mono text-xs text-emerald-300 focus:outline-none"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => copyText('takapulse-webhook', webhookUrl)}
+            className="h-8 px-2.5 rounded-md border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.1] text-[11px] font-medium text-slate-200 inline-flex items-center gap-1.5 shrink-0 self-start sm:self-center"
+          >
+            {copiedKey === 'takapulse-webhook' ? (
+              <>
+                <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                Copied
+              </>
+            ) : (
+              <>
+                <Copy className="h-3 w-3" aria-hidden="true" />
+                Copy URL
+              </>
+            )}
+          </button>
+        </div>
+
+        {tpFeedback && (
+          <div
+            role={tpFeedback.kind === 'error' ? 'alert' : 'status'}
+            className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-center gap-2 ${
+              tpFeedback.kind === 'success'
+                ? 'bg-emerald-950/50 border-emerald-500/35 text-emerald-200'
+                : 'bg-rose-950/50 border-rose-500/35 text-rose-200'
+            }`}
+          >
+            {tpFeedback.kind === 'success' ? (
+              <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" aria-hidden="true" />
+            )}
+            <span className="font-medium">{tpFeedback.text}</span>
+          </div>
+        )}
+      </form>
+
       <form onSubmit={handleSave} className="space-y-6">
         {/* SECTION 1: SITE BRANDING (LOGO, FAVICON, NAME & DYNAMIC DOMAIN) */}
         <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-6">
@@ -877,15 +1182,15 @@ export function AdminSettingsPanel({
           </div>
         </section>
 
-        {/* SECTION 3: PAYMENT GATEWAYS, MASTER R2 & AUTOMATION RULES */}
+        {/* SECTION 3: MANUAL FALLBACK RECEIVERS, MASTER R2 & AUTOMATION RULES */}
         <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
             <div>
               <h2 className="text-base font-bold text-white">
-                Payment Gateways, Master R2 &amp; Automation Rules
+                Manual Fallback Receivers, Master R2 &amp; Automation Rules
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Receiver numbers sync directly to the Buyer Order modal and Payment Dashboard.
+                Fallback TrxID numbers sync to the Buyer Order modal alongside Master R2 and Cron settings.
               </p>
             </div>
             <button
@@ -931,66 +1236,6 @@ export function AdminSettingsPanel({
                 onChange={(e) => setForm({ ...form, rocket_number: e.target.value })}
                 className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
-            </div>
-          </div>
-
-          {/* Central TakaPulse Payment Gateway + Auto-Detected Webhook URL */}
-          <div className="space-y-4 pt-4 border-t border-white/[0.07]">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
-              <div className="md:col-span-2">
-                <label htmlFor="set-takapulse-url" className="block text-xs font-medium text-slate-300 mb-1">
-                  Central TakaPulse Gateway Origin (HTTPS)
-                </label>
-                <input
-                  id="set-takapulse-url"
-                  type="url"
-                  value={form.takapulse_gateway_url}
-                  onChange={(e) => setForm({ ...form, takapulse_gateway_url: e.target.value })}
-                  placeholder="https://pay.takapulse.app"
-                  className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-                <p className="text-[11px] text-slate-400 mt-1">
-                  Server secrets <code className="font-mono text-indigo-300">PAYMENT_GATEWAY_API_KEY</code> and{' '}
-                  <code className="font-mono text-indigo-300">PAYMENT_GATEWAY_WEBHOOK_SECRET</code> are stored strictly in Worker Secrets (never exposed to browser).
-                </p>
-              </div>
-              <label className="flex items-center gap-2.5 h-10 text-xs text-slate-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={form.takapulse_enabled}
-                  onChange={(e) => setForm({ ...form, takapulse_enabled: e.target.checked })}
-                  className="h-4 w-4 rounded border-white/20 bg-[#06080f] text-indigo-600 focus:ring-indigo-500"
-                />
-                Enable TakaPulse instant checkout &amp; webhook
-              </label>
-            </div>
-
-            <div className="rounded-xl bg-[#070910] border border-white/[0.08] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[11px] font-medium text-slate-400">
-                  Auto-Detected TakaPulse Webhook Callback URL
-                </div>
-                <code className="block mt-0.5 font-mono text-xs text-emerald-300 truncate">
-                  {webhookUrl}
-                </code>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText('takapulse-webhook', webhookUrl)}
-                className="h-8 px-2.5 rounded-md border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.1] text-[11px] font-medium text-slate-200 inline-flex items-center gap-1.5 shrink-0 self-start sm:self-center"
-              >
-                {copiedKey === 'takapulse-webhook' ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" aria-hidden="true" />
-                    Copy Webhook
-                  </>
-                )}
-              </button>
             </div>
           </div>
 

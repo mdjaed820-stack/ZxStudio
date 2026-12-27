@@ -23,7 +23,8 @@ bucket_name = "auto-web-delivery-master-assets"
 [vars]
 MASTER_PANEL_URL = "https://panel.yourdomain.com"
 ALLOWED_ORIGINS = "https://panel.yourdomain.com"
-PAYMENT_GATEWAY_URL = "https://pay.takapulse.app"
+# Optional TakaPulse fallback URL (dynamically configured in Admin -> Settings -> TakaPulse)
+# PAYMENT_GATEWAY_URL = "https://pay.yourdomain.com"
 NS_DEADLINE_HOURS = "72"
 
 # Cron Trigger: Runs every 6 hours to delete abandoned `awaiting_ns` zones

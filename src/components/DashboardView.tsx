@@ -195,12 +195,13 @@ export function DashboardView({
   const renewProject = renewTarget ? projectMap.get(renewTarget.project_id) : undefined;
   const renewAmount = renewProject?.renewal_bdt ?? (renewTarget ? Math.round(renewTarget.amount_bdt * 0.25) : 0);
   const renewDays = renewProject?.billing_days ?? settings.default_billing_days ?? 30;
-  const gatewayOrigin = (settings.takapulse_gateway_url || 'https://pay.takapulse.app').replace(/\/+$/, '');
-  const renewHostedUrl = renewTarget
-    ? safeHttpsUrl(
-        `${gatewayOrigin}/checkout/renew_${renewTarget.id.slice(4)}?order=${encodeURIComponent(renewTarget.id)}&amount=${renewAmount}`
-      )
-    : null;
+  const gatewayOrigin = (settings.takapulse_gateway_url || '').trim().replace(/\/+$/, '');
+  const renewHostedUrl =
+    renewTarget && gatewayOrigin
+      ? safeHttpsUrl(
+          `${gatewayOrigin}/checkout/renew_${renewTarget.id.slice(4)}?order=${encodeURIComponent(renewTarget.id)}&amount=${renewAmount}`
+        )
+      : null;
 
   const copyText = async (value: string, label: string) => {
     try {

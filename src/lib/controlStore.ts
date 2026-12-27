@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { encryptToken, generateJobToken, getTokenHint, sha256Hex } from '../../lib/crypto';
 import {
   buildWorkersDevUrl,
+  getDefaultProductRelease,
   getPublicSiteHost,
   isSafeBrandAssetUrl,
   isUpgradeAvailable,
@@ -28,6 +29,7 @@ import {
   type LogStage,
   type PaymentMethod,
   type PaymentProvider,
+  type ProductRelease,
   type ReleaseEntry,
   type SupportTicketRecord,
   type SystemSettings,
@@ -137,6 +139,25 @@ export interface DeployDemoResult {
   message: string;
 }
 
+export interface TakaPulsePaymentSettings {
+  takapulse_enabled: boolean;
+  takapulse_base_url: string;
+  has_brand_key: boolean;
+  webhook_url?: string;
+}
+
+export interface ProductReleaseDraft {
+  id?: string;
+  version_label: string;
+  release_tag: string;
+  price_bdt: number;
+  changelog_short: string;
+  is_latest: boolean;
+  is_active: boolean;
+}
+
+const CLIENT_RELEASE_TAG_REGEX = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,100}$/;
+
 export type SaveSettingsInput = SystemSettings & {
   google_client_secret_raw?: string;
   clear_google_secret?: boolean;
@@ -188,6 +209,10 @@ export function useControlStore() {
             support_telegram: data.support_telegram ?? prev.settings.support_telegram,
             support_whatsapp: data.support_whatsapp ?? prev.settings.support_whatsapp,
             support_email: data.support_email ?? prev.settings.support_email,
+            takapulse_enabled:
+              typeof data.takapulse_enabled === 'boolean'
+                ? data.takapulse_enabled
+                : prev.settings.takapulse_enabled,
           },
         }));
       })
@@ -207,6 +232,7 @@ export function useControlStore() {
             ...p,
             features: Array.isArray(p.features) ? p.features : [],
             releases: Array.isArray(p.releases) ? p.releases : [],
+            product_releases: Array.isArray(p.product_releases) ? p.product_releases : [],
           })),
         }));
       })
@@ -331,10 +357,12 @@ export function useControlStore() {
               releases:
                 relByProject.get(p.id) ??
                 (Array.isArray(p.releases) ? p.releases : []),
+              product_releases: Array.isArray(p.product_releases) ? p.product_releases : [],
             }))
           : prev.projects.map((p) => ({
               ...p,
               releases: relByProject.get(p.id) ?? p.releases,
+              product_releases: Array.isArray(p.product_releases) ? p.product_releases : [],
             }));
 
         return {
@@ -387,6 +415,7 @@ export function useControlStore() {
   const createOrder = useCallback(
     (input: {
       projectId: string;
+      productReleaseId?: string | null;
       domain: string;
       usePreviewSubdomain?: boolean;
       previewSlug?: string;
@@ -399,6 +428,19 @@ export function useControlStore() {
       if (!project) {
         return { ok: false, message: 'Selected web package is unavailable.' };
       }
+
+      const activeProductReleases = (project.product_releases ?? []).filter((r) => r && r.is_active);
+      let selectedRelease: ProductRelease | null = null;
+      if (input.productReleaseId) {
+        const matched = activeProductReleases.find((r) => r.id === input.productReleaseId);
+        if (!matched) {
+          return { ok: false, message: 'Selected release version is unavailable.' };
+        }
+        selectedRelease = matched;
+      } else if (activeProductReleases.length > 0) {
+        selectedRelease = getDefaultProductRelease(project);
+      }
+      const effectivePriceBdt = selectedRelease ? selectedRelease.price_bdt : project.price_bdt;
 
       const projectDomainMode: DomainMode =
         project.domain_mode === 'free_subdomain' ? 'free_subdomain' : 'custom_domain';
@@ -463,11 +505,11 @@ export function useControlStore() {
       }
 
       const now = new Date().toISOString();
-      const gatewayBase = (state.settings.takapulse_gateway_url || 'https://pay.takapulse.app').replace(/\/+$/, '');
+      const gatewayBase = (state.settings.takapulse_gateway_url || '').trim().replace(/\/+$/, '');
       const invoiceId = provider === 'takapulse' ? `tp_inv_${deploymentId.slice(4)}` : null;
       const checkoutUrl =
-        provider === 'takapulse' && invoiceId
-          ? safeHttpsUrl(`${gatewayBase}/checkout/${invoiceId}?order=${encodeURIComponent(deploymentId)}&amount=${project.price_bdt}`)
+        provider === 'takapulse' && invoiceId && gatewayBase
+          ? safeHttpsUrl(`${gatewayBase}/checkout/${invoiceId}?order=${encodeURIComponent(deploymentId)}&amount=${effectivePriceBdt}`)
           : null;
 
       if (!currentUser) {
@@ -493,7 +535,7 @@ export function useControlStore() {
         preview_subdomain: usePreview ? normalizedDomain : null,
         capacity_weight: project.capacity_weight,
         r2_prefix: makeR2Prefix(deploymentId),
-        amount_bdt: project.price_bdt,
+        amount_bdt: effectivePriceBdt,
         payment_provider: provider,
         gateway_invoice_id: invoiceId,
         gateway_checkout_url: checkoutUrl,
@@ -511,6 +553,9 @@ export function useControlStore() {
         client_d1_name: null,
         client_worker_name: null,
         deployed_version: null,
+        product_release_id: selectedRelease?.id ?? null,
+        release_tag: selectedRelease?.release_tag ?? null,
+        version_label: selectedRelease?.version_label ?? null,
         live_url: null,
         admin_setup_url: null,
         admin_setup_used_at: null,
@@ -575,6 +620,7 @@ export function useControlStore() {
         },
         body: JSON.stringify({
           project_id: project.id,
+          ...(selectedRelease ? { product_release_id: selectedRelease.id } : {}),
           domain: isFreeSubdomain ? '' : normalizedDomain,
           use_preview_subdomain: usePreview,
           preview_slug: usePreview ? (input.previewSlug ?? input.domain) : undefined,
@@ -2036,6 +2082,7 @@ export function useControlStore() {
       github_workflow: string;
       bundle_version: string;
       is_active: boolean;
+      product_releases?: ProductReleaseDraft[];
     }): Promise<ActionResult> => {
       if (!input.name.trim() || !input.github_repo.trim()) {
         return { ok: false, message: 'Project name and GitHub repo are required.' };
@@ -2051,6 +2098,48 @@ export function useControlStore() {
         return { ok: false, message: 'Invalid package thumbnail image.' };
       }
 
+      let normalizedReleases: ProductReleaseDraft[] | undefined;
+      if (Array.isArray(input.product_releases)) {
+        normalizedReleases = [];
+        for (let idx = 0; idx < input.product_releases.length; idx++) {
+          const item = input.product_releases[idx];
+          const label = (item.version_label ?? '').trim();
+          const tag = (item.release_tag ?? '').trim();
+          const price = Math.round(Number(item.price_bdt));
+          if (!label) {
+            return { ok: false, message: `Release version #${idx + 1} needs a version label (e.g. v1.0.0 - Legacy).` };
+          }
+          if (!tag || !CLIENT_RELEASE_TAG_REGEX.test(tag)) {
+            return {
+              ok: false,
+              message: `Release version "${label}" has an invalid Git tag or branch name.`,
+            };
+          }
+          if (!Number.isFinite(price) || price < 0) {
+            return { ok: false, message: `Release version "${label}" must have a valid BDT price.` };
+          }
+          normalizedReleases.push({
+            ...(item.id && !item.id.startsWith('tmp_') ? { id: item.id } : {}),
+            version_label: label,
+            release_tag: tag,
+            price_bdt: price,
+            changelog_short: (item.changelog_short ?? '').trim(),
+            is_latest: Boolean(item.is_latest),
+            is_active: item.is_active !== false,
+          });
+        }
+        if (normalizedReleases.length > 0) {
+          let latestIdx = normalizedReleases.findIndex((r) => r.is_latest && r.is_active);
+          if (latestIdx < 0) latestIdx = normalizedReleases.findIndex((r) => r.is_latest);
+          if (latestIdx < 0) latestIdx = normalizedReleases.findIndex((r) => r.is_active);
+          if (latestIdx < 0) latestIdx = 0;
+          normalizedReleases = normalizedReleases.map((r, i) => ({
+            ...r,
+            is_latest: i === latestIdx,
+          }));
+        }
+      }
+
       const tierName: TierName =
         input.capacity_weight === 100
           ? 'dedicated'
@@ -2061,6 +2150,7 @@ export function useControlStore() {
 
       if (input.id) {
         let persistedThumb: string | null | undefined = input.thumbnail_url;
+        let persistedReleases: ProductRelease[] | undefined;
         try {
           const res = await fetch(`/api/admin/projects/${encodeURIComponent(input.id)}`, {
             method: 'PATCH',
@@ -2082,6 +2172,7 @@ export function useControlStore() {
               github_workflow: input.github_workflow.trim() || 'provision.yml',
               bundle_version: input.bundle_version.trim() || '1.0.0',
               is_active: input.is_active,
+              ...(normalizedReleases !== undefined ? { product_releases: normalizedReleases } : {}),
             }),
           });
           const ct = (res.headers.get('content-type') ?? '').toLowerCase();
@@ -2089,6 +2180,7 @@ export function useControlStore() {
             const data = (await res.json().catch(() => ({}))) as {
               error?: string;
               thumbnail_url?: string | null;
+              product_releases?: ProductRelease[];
             };
             if (!res.ok && res.status !== 404) {
               return { ok: false, message: data.error ?? 'Failed to update package.' };
@@ -2096,10 +2188,30 @@ export function useControlStore() {
             if (data.thumbnail_url !== undefined) {
               persistedThumb = data.thumbnail_url;
             }
+            if (Array.isArray(data.product_releases)) {
+              persistedReleases = data.product_releases;
+            }
           }
         } catch {
           // Allow local preview fallback
         }
+
+        const fallbackReleases: ProductRelease[] | undefined =
+          persistedReleases ??
+          (normalizedReleases !== undefined
+            ? normalizedReleases.map((r) => ({
+                id: r.id ?? makeId('prel'),
+                product_id: input.id!,
+                version_label: r.version_label,
+                release_tag: r.release_tag,
+                price_bdt: r.price_bdt,
+                changelog_short: r.changelog_short,
+                is_latest: r.is_latest,
+                is_active: r.is_active,
+                created_at: now,
+                updated_at: now,
+              }))
+            : undefined);
 
         setState((prev) => ({
           ...prev,
@@ -2120,6 +2232,7 @@ export function useControlStore() {
                   github_workflow: input.github_workflow.trim() || 'provision.yml',
                   bundle_version: input.bundle_version.trim() || '1.0.0',
                   is_active: input.is_active,
+                  product_releases: fallbackReleases !== undefined ? fallbackReleases : p.product_releases,
                   updated_at: now,
                 }
               : p
@@ -2146,6 +2259,7 @@ export function useControlStore() {
       ];
 
       let createdId = makeId('proj');
+      let createdReleases: ProductRelease[] | undefined;
       try {
         const res = await fetch('/api/admin/projects', {
           method: 'POST',
@@ -2171,19 +2285,42 @@ export function useControlStore() {
             bundle_version: version,
             features: defaultFeatures,
             is_active: input.is_active,
+            ...(normalizedReleases !== undefined ? { product_releases: normalizedReleases } : {}),
           }),
         });
         const ct = (res.headers.get('content-type') ?? '').toLowerCase();
         if (ct.includes('application/json')) {
-          const data = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
+          const data = (await res.json().catch(() => ({}))) as {
+            id?: string;
+            error?: string;
+            product_releases?: ProductRelease[];
+          };
           if (!res.ok) {
             return { ok: false, message: data.error ?? 'Failed to add package.' };
           }
           if (data.id) createdId = data.id;
+          if (Array.isArray(data.product_releases)) {
+            createdReleases = data.product_releases;
+          }
         }
       } catch {
         // Offline preview fallback
       }
+
+      const finalCreatedReleases: ProductRelease[] =
+        createdReleases ??
+        (normalizedReleases ?? []).map((r) => ({
+          id: r.id ?? makeId('prel'),
+          product_id: createdId,
+          version_label: r.version_label,
+          release_tag: r.release_tag,
+          price_bdt: r.price_bdt,
+          changelog_short: r.changelog_short,
+          is_latest: r.is_latest,
+          is_active: r.is_active,
+          created_at: now,
+          updated_at: now,
+        }));
 
       const project: CatalogProject = {
         id: createdId,
@@ -2205,6 +2342,7 @@ export function useControlStore() {
         bundle_version: version,
         features: defaultFeatures,
         releases: [],
+        product_releases: finalCreatedReleases,
         is_active: input.is_active,
         created_at: now,
         updated_at: now,
@@ -3326,13 +3464,6 @@ export function useControlStore() {
       const nsHours = Math.max(24, Math.min(168, Math.round(Number(next.ns_deadline_hours) || 72)));
       const billingDays = Math.max(7, Math.min(365, Math.round(Number(next.default_billing_days) || 30)));
 
-      const validGateway = next.takapulse_gateway_url.trim()
-        ? safeHttpsUrl(next.takapulse_gateway_url.trim())
-        : null;
-      if (next.takapulse_enabled && !validGateway) {
-        return { ok: false, message: 'TakaPulse Gateway Origin must be a valid https:// URL.' };
-      }
-
       let secretEnc = state.settings.google_client_secret_enc ?? null;
       let secretHint = state.settings.google_client_secret_hint ?? null;
       let secretConfigured = Boolean(state.settings.google_client_secret_configured || secretEnc);
@@ -3407,8 +3538,6 @@ export function useControlStore() {
             bkash_number: next.bkash_number.trim(),
             nagad_number: next.nagad_number.trim(),
             rocket_number: next.rocket_number.trim(),
-            takapulse_gateway_url: validGateway ? validGateway.replace(/\/+$/, '') : '',
-            takapulse_enabled: Boolean(next.takapulse_enabled),
             ns_deadline_hours: nsHours,
             default_billing_days: billingDays,
             master_r2_bucket: next.master_r2_bucket.trim(),
@@ -3464,8 +3593,9 @@ export function useControlStore() {
           bkash_number: next.bkash_number.trim() || prev.settings.bkash_number,
           nagad_number: next.nagad_number.trim() || prev.settings.nagad_number,
           rocket_number: next.rocket_number.trim() || prev.settings.rocket_number,
-          takapulse_gateway_url: validGateway ? validGateway.replace(/\/+$/, '') : prev.settings.takapulse_gateway_url,
-          takapulse_enabled: Boolean(next.takapulse_enabled),
+          takapulse_gateway_url: prev.settings.takapulse_gateway_url,
+          takapulse_enabled: prev.settings.takapulse_enabled,
+          takapulse_brand_key_configured: prev.settings.takapulse_brand_key_configured,
           ns_deadline_hours: nsHours,
           default_billing_days: billingDays,
           master_r2_bucket: next.master_r2_bucket.trim(),
@@ -3488,6 +3618,152 @@ export function useControlStore() {
       state.settings.github_token_hint,
       showNotice,
     ]
+  );
+
+  const fetchPaymentSettings = useCallback(async (): Promise<{
+    ok: boolean;
+    settings?: TakaPulsePaymentSettings;
+    error?: string;
+  }> => {
+    try {
+      const res = await fetch('/api/admin/payment-settings', { credentials: 'include' });
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        return {
+          ok: true,
+          settings: {
+            takapulse_enabled: Boolean(state.settings.takapulse_enabled),
+            takapulse_base_url: state.settings.takapulse_gateway_url || '',
+            has_brand_key: Boolean(state.settings.takapulse_brand_key_configured),
+          },
+        };
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        takapulse_enabled?: boolean;
+        takapulse_base_url?: string;
+        has_brand_key?: boolean;
+        webhook_url?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        return { ok: false, error: data.error ?? `HTTP ${res.status} loading TakaPulse settings.` };
+      }
+      const normalized: TakaPulsePaymentSettings = {
+        takapulse_enabled: Boolean(data.takapulse_enabled),
+        takapulse_base_url: (data.takapulse_base_url ?? '').trim().replace(/\/+$/, ''),
+        has_brand_key: Boolean(data.has_brand_key),
+        webhook_url: data.webhook_url,
+      };
+      setState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          takapulse_enabled: normalized.takapulse_enabled,
+          takapulse_gateway_url: normalized.takapulse_base_url,
+          takapulse_brand_key_configured: normalized.has_brand_key,
+        },
+      }));
+      return { ok: true, settings: normalized };
+    } catch {
+      return {
+        ok: true,
+        settings: {
+          takapulse_enabled: Boolean(state.settings.takapulse_enabled),
+          takapulse_base_url: state.settings.takapulse_gateway_url || '',
+          has_brand_key: Boolean(state.settings.takapulse_brand_key_configured),
+        },
+      };
+    }
+  }, [
+    state.settings.takapulse_enabled,
+    state.settings.takapulse_gateway_url,
+    state.settings.takapulse_brand_key_configured,
+  ]);
+
+  const savePaymentSettings = useCallback(
+    async (input: {
+      takapulse_enabled: boolean;
+      takapulse_base_url: string;
+      takapulse_brand_key?: string;
+    }): Promise<ActionResult & { settings?: TakaPulsePaymentSettings }> => {
+      const cleanBaseUrl = input.takapulse_base_url.trim().replace(/\/+$/, '');
+      const validGateway = cleanBaseUrl ? safeHttpsUrl(cleanBaseUrl) : null;
+      if (cleanBaseUrl && !validGateway) {
+        return {
+          ok: false,
+          message: 'App Base URL must be a valid https:// URL (e.g., https://pay.yourdomain.com).',
+        };
+      }
+      const cleanBrandKey = (input.takapulse_brand_key ?? '').trim();
+      const willHaveKey = Boolean(cleanBrandKey) || Boolean(state.settings.takapulse_brand_key_configured);
+      if (input.takapulse_enabled && !validGateway) {
+        return { ok: false, message: 'App Base URL is required when TakaPulse is enabled.' };
+      }
+      if (input.takapulse_enabled && !willHaveKey) {
+        return { ok: false, message: 'Brand Key is required when TakaPulse is enabled.' };
+      }
+
+      let resolved: TakaPulsePaymentSettings = {
+        takapulse_enabled: Boolean(input.takapulse_enabled),
+        takapulse_base_url: validGateway ? validGateway.replace(/\/+$/, '') : '',
+        has_brand_key: willHaveKey,
+      };
+
+      try {
+        const res = await fetch('/api/admin/payment-settings', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            takapulse_enabled: Boolean(input.takapulse_enabled),
+            takapulse_base_url: resolved.takapulse_base_url,
+            ...(cleanBrandKey ? { takapulse_brand_key: cleanBrandKey } : {}),
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            takapulse_enabled?: boolean;
+            takapulse_base_url?: string;
+            has_brand_key?: boolean;
+            webhook_url?: string;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? `Failed to save TakaPulse settings (HTTP ${res.status}).` };
+          }
+          resolved = {
+            takapulse_enabled: Boolean(data.takapulse_enabled),
+            takapulse_base_url: (data.takapulse_base_url ?? '').trim().replace(/\/+$/, ''),
+            has_brand_key: Boolean(data.has_brand_key),
+            webhook_url: data.webhook_url,
+          };
+        }
+      } catch {
+        // Offline / local preview fallback
+      }
+
+      setState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          takapulse_enabled: resolved.takapulse_enabled,
+          takapulse_gateway_url: resolved.takapulse_base_url,
+          takapulse_brand_key_configured: resolved.has_brand_key,
+        },
+      }));
+      showNotice('success', 'TakaPulse payment gateway settings saved.');
+      return {
+        ok: true,
+        message: 'TakaPulse settings saved.',
+        settings: resolved,
+      };
+    },
+    [state.settings.takapulse_brand_key_configured, showNotice]
   );
 
   const runCronMaintenance = useCallback(() => {
@@ -3633,6 +3909,8 @@ export function useControlStore() {
     removeBrandAsset,
     testGithubConnection,
     loadGithubRepos,
+    fetchPaymentSettings,
+    savePaymentSettings,
     saveSettings,
     runCronMaintenance,
   };

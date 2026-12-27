@@ -28,7 +28,8 @@ bucket_name = "zxstudio-assets"
 # Non-secret environment variables
 [vars]
 NS_DEADLINE_HOURS = "72"
-PAYMENT_GATEWAY_URL = "https://pay.takapulse.app"
+# Optional env fallback only; configure TakaPulse dynamically in Admin -> Settings -> TakaPulse
+# PAYMENT_GATEWAY_URL = "https://pay.yourdomain.com"
 
 # Cron Trigger: Runs every 6 hours to clean up abandoned pending zones
 # and auto-suspend expired subscriptions.

@@ -105,6 +105,7 @@ export async function createTakaPulseCheckout(
         'Content-Type': 'application/json',
         Accept: 'application/json',
         'X-API-Key': input.apiKey.trim(),
+        'Brand-Key': input.apiKey.trim(),
       },
       body: JSON.stringify({
         order_id: input.orderId,
@@ -176,27 +177,31 @@ export async function createTakaPulseCheckout(
 
 /**
  * Verifies an incoming TakaPulse webhook request using either:
- *   1. HMAC-SHA256 `X-TakaPulse-Signature` header (when `webhookSecret` is set), or
- *   2. Constant-time SHA-256 comparison of `X-API-Key` against `apiKey`.
+ *   1. HMAC-SHA256 `X-TakaPulse-Signature` / `X-Webhook-Signature` header (against `webhookSecret` or `brandKey`), or
+ *   2. Constant-time SHA-256 comparison of `Brand-Key` / `X-Brand-Key` / `X-API-Key` against `brandKey` / `apiKey`.
  */
 export async function verifyTakaPulseWebhook(
   rawBody: string,
   headers: {
     signatureHeader?: string | null;
     apiKeyHeader?: string | null;
+    brandKeyHeader?: string | null;
   },
   secrets: {
     webhookSecret?: string | null;
     apiKey?: string | null;
+    brandKey?: string | null;
   }
 ): Promise<boolean> {
-  const webhookSecret = secrets.webhookSecret?.trim() ?? '';
+  const expectedKey = (secrets.brandKey ?? secrets.apiKey ?? '').trim();
+  const hmacSecret = (secrets.webhookSecret ?? '').trim() || expectedKey;
   const signature = headers.signatureHeader?.trim().replace(/^sha256=/i, '') ?? '';
 
-  if (webhookSecret && signature) {
+  if (signature) {
+    if (!hmacSecret) return false;
     const key = await crypto.subtle.importKey(
       'raw',
-      new TextEncoder().encode(webhookSecret),
+      new TextEncoder().encode(hmacSecret),
       { name: 'HMAC', hash: 'SHA-256' },
       false,
       ['sign']
@@ -206,10 +211,9 @@ export async function verifyTakaPulseWebhook(
     return timingSafeEqual(signature.toLowerCase(), expectedHex);
   }
 
-  const expectedApiKey = secrets.apiKey?.trim() ?? '';
-  const providedApiKey = headers.apiKeyHeader?.trim() ?? '';
-  if (!expectedApiKey || !providedApiKey) return false;
+  const providedKey = (headers.brandKeyHeader ?? headers.apiKeyHeader ?? '').trim();
+  if (!expectedKey || !providedKey) return false;
 
-  const [a, b] = await Promise.all([sha256Hex(providedApiKey), sha256Hex(expectedApiKey)]);
+  const [a, b] = await Promise.all([sha256Hex(providedKey), sha256Hex(expectedKey)]);
   return timingSafeEqual(a, b);
 }

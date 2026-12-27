@@ -63,6 +63,19 @@ export interface TrackedReleaseRecord {
   updated_at?: string;
 }
 
+export interface ProductRelease {
+  id: string;
+  product_id: string;
+  version_label: string;
+  release_tag: string;
+  price_bdt: number;
+  changelog_short: string;
+  is_latest: boolean;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface CatalogProject {
   id: string;
   slug: string;
@@ -83,6 +96,7 @@ export interface CatalogProject {
   domain_mode: DomainMode;
   features: string[];
   releases: ReleaseEntry[];
+  product_releases?: ProductRelease[];
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -157,6 +171,9 @@ export interface DeploymentRecord {
   client_d1_name: string | null;
   client_worker_name: string | null;
   deployed_version: string | null;
+  product_release_id?: string | null;
+  release_tag?: string | null;
+  version_label?: string | null;
   live_url: string | null;
   admin_setup_url: string | null;
   admin_setup_used_at: string | null;
@@ -214,6 +231,7 @@ export interface SystemSettings {
   rocket_number: string;
   takapulse_gateway_url: string;
   takapulse_enabled: boolean;
+  takapulse_brand_key_configured?: boolean;
   ns_deadline_hours: number;
   default_billing_days: number;
   master_r2_bucket: string;
@@ -725,6 +743,20 @@ export function isUpgradeAvailable(
 ): boolean {
   if (!deployedVersion) return false;
   return compareSemver(latestVersion, deployedVersion) > 0;
+}
+
+export function getActiveProductReleases(project: Pick<CatalogProject, 'product_releases'> | null | undefined): ProductRelease[] {
+  const list = Array.isArray(project?.product_releases) ? project!.product_releases! : [];
+  return list
+    .filter((r) => r && r.is_active)
+    .slice()
+    .sort((a, b) => Number(Boolean(b.is_latest)) - Number(Boolean(a.is_latest)));
+}
+
+export function getDefaultProductRelease(project: Pick<CatalogProject, 'product_releases'> | null | undefined): ProductRelease | null {
+  const active = getActiveProductReleases(project);
+  if (active.length === 0) return null;
+  return active.find((r) => r.is_latest) ?? active[0] ?? null;
 }
 
 export interface AdminSummary {

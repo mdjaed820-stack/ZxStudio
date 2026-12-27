@@ -1,6 +1,8 @@
-import { ArrowRight, Check, ExternalLink, Globe, Lock, ShieldCheck } from 'lucide-react';
+import { ArrowRight, Check, ExternalLink, Globe, Lock, ShieldCheck, Tag } from 'lucide-react';
 import { useState } from 'react';
 import {
+  getActiveProductReleases,
+  getDefaultProductRelease,
   getPublicPlanLabel,
   safeHttpsUrl,
   type CatalogProject,
@@ -15,7 +17,7 @@ import { formatBdt } from './StatusText';
 interface CatalogViewProps {
   projects: CatalogProject[];
   deployments: DeploymentRecord[];
-  onOrderProject: (project: CatalogProject) => void;
+  onOrderProject: (project: CatalogProject, selectedReleaseId?: string | null) => void;
   onGoDashboard: () => void;
   onGoReleases: () => void;
 }
@@ -30,6 +32,7 @@ export function CatalogView({
   onGoReleases,
 }: CatalogViewProps) {
   const [tierFilter, setTierFilter] = useState<TierFilter>('all');
+  const [selectedReleases, setSelectedReleases] = useState<Record<string, string>>({});
 
   const activeProjects = projects.filter((p) => p.is_active);
   const filtered =
@@ -63,7 +66,13 @@ export function CatalogView({
                   type="button"
                   onClick={() => {
                     const featured = activeProjects[0];
-                    if (featured) onOrderProject(featured);
+                    if (featured) {
+                      const featuredDefault =
+                        getActiveProductReleases(featured).find(
+                          (r) => r.id === selectedReleases[featured.id]
+                        ) ?? getDefaultProductRelease(featured);
+                      onOrderProject(featured, featuredDefault?.id ?? null);
+                    }
                   }}
                   className="awd-btn-primary col-span-2 sm:col-span-1 h-11 px-5 rounded-lg text-sm font-medium text-white inline-flex items-center justify-center gap-2 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#040508]"
                 >
@@ -237,6 +246,14 @@ export function CatalogView({
           {filtered.map((project, idx) => {
             const demoHref = safeHttpsUrl(project.demo_url);
             const planLabel = getPublicPlanLabel(project.tier_name);
+            const activeVersions = getActiveProductReleases(project);
+            const selectedVersion =
+              activeVersions.find((r) => r.id === selectedReleases[project.id]) ??
+              getDefaultProductRelease(project);
+            const displayPrice = selectedVersion ? selectedVersion.price_bdt : project.price_bdt;
+            const displayVersionTag = selectedVersion
+              ? selectedVersion.release_tag
+              : `v${project.bundle_version}`;
             return (
               <ScrollReveal
                 key={project.id}
@@ -251,7 +268,7 @@ export function CatalogView({
                         projectId={project.id}
                         slug={project.slug}
                         name={project.name}
-                        version={project.bundle_version}
+                        version={selectedVersion ? selectedVersion.release_tag.replace(/^v/i, '') : project.bundle_version}
                         thumbnailUrl={project.thumbnail_url}
                         variant="card"
                       />
@@ -268,7 +285,7 @@ export function CatalogView({
                           )}
                         </div>
                         <span className="font-mono text-slate-400 tabular-nums">
-                          v{project.bundle_version}
+                          {displayVersionTag}
                         </span>
                       </div>
 
@@ -279,6 +296,89 @@ export function CatalogView({
                       <p className="mt-2 text-sm text-slate-400 leading-relaxed">
                         {project.description}
                       </p>
+
+                      {activeVersions.length > 0 && selectedVersion && (
+                        <div className="mt-4 rounded-xl bg-[#06080f] border border-indigo-500/20 p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label
+                              htmlFor={`catalog-ver-${project.id}`}
+                              className="inline-flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-indigo-300"
+                            >
+                              <Tag className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              Release Version
+                            </label>
+                            {selectedVersion.is_latest && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                                Latest
+                              </span>
+                            )}
+                          </div>
+                          {activeVersions.length <= 3 ? (
+                            <div
+                              id={`catalog-ver-${project.id}`}
+                              role="radiogroup"
+                              aria-label={`Select release version for ${project.name}`}
+                              className="grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+                            >
+                              {activeVersions.map((ver) => {
+                                const isSel = ver.id === selectedVersion.id;
+                                return (
+                                  <button
+                                    key={ver.id}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={isSel}
+                                    onClick={() =>
+                                      setSelectedReleases((prev) => ({ ...prev, [project.id]: ver.id }))
+                                    }
+                                    className={`px-2.5 py-2 rounded-lg border text-left transition-colors flex items-center justify-between gap-2 ${
+                                      isSel
+                                        ? 'border-indigo-400/70 bg-indigo-500/20 text-white'
+                                        : 'border-white/[0.08] bg-white/[0.02] text-slate-300 hover:bg-white/[0.06]'
+                                    }`}
+                                  >
+                                    <span className="min-w-0">
+                                      <span className="block text-xs font-medium truncate">
+                                        {ver.version_label}
+                                      </span>
+                                      <span className="block font-mono text-[10px] text-slate-400 truncate">
+                                        {ver.release_tag}
+                                      </span>
+                                    </span>
+                                    <span className="font-mono text-xs font-semibold text-indigo-200 tabular-nums shrink-0">
+                                      {formatBdt(ver.price_bdt)}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <select
+                              id={`catalog-ver-${project.id}`}
+                              value={selectedVersion.id}
+                              onChange={(e) =>
+                                setSelectedReleases((prev) => ({
+                                  ...prev,
+                                  [project.id]: e.target.value,
+                                }))
+                              }
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#0b0c12] border border-white/[0.12] text-xs text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            >
+                              {activeVersions.map((ver) => (
+                                <option key={ver.id} value={ver.id}>
+                                  {ver.version_label} ({ver.release_tag}) — {formatBdt(ver.price_bdt)}
+                                  {ver.is_latest ? ' · Latest' : ''}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          {selectedVersion.changelog_short && (
+                            <p className="text-[11px] text-slate-400 leading-snug">
+                              {selectedVersion.changelog_short}
+                            </p>
+                          )}
+                        </div>
+                      )}
 
                       <ul className="mt-5 pt-4 border-t border-white/[0.07] space-y-2">
                         {project.features.map((feat) => (
@@ -297,7 +397,7 @@ export function CatalogView({
                   <div className="p-6 mt-6 pt-5 border-t border-white/[0.08] flex flex-col sm:flex-row sm:items-end justify-between gap-4">
                     <div>
                       <div className="text-2xl font-bold font-display text-white tabular-nums">
-                        {formatBdt(project.price_bdt)}
+                        {formatBdt(displayPrice)}
                       </div>
                       <div className="text-xs text-slate-400 mt-0.5 tabular-nums">
                         Renew {formatBdt(project.renewal_bdt)} / {project.billing_days} days · {planLabel}
@@ -319,7 +419,7 @@ export function CatalogView({
                       )}
                       <button
                         type="button"
-                        onClick={() => onOrderProject(project)}
+                        onClick={() => onOrderProject(project, selectedVersion?.id ?? null)}
                         aria-label={`Order ${project.name}`}
                         className="awd-btn-primary h-11 px-4 rounded-lg text-sm font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0a0c14]"
                       >

@@ -20,6 +20,11 @@ on:
         description: 'Dynamic Master Control Panel HTTPS origin URL'
         required: true
         type: string
+      release_tag:
+        description: 'Optional exact Git tag or branch name to check out and deploy'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -35,6 +40,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4

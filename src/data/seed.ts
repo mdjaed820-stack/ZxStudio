@@ -25,6 +25,7 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   rocket_number: '',
   takapulse_gateway_url: '',
   takapulse_enabled: false,
+  takapulse_brand_key_configured: false,
   ns_deadline_hours: 72,
   default_billing_days: 30,
   master_r2_bucket: 'zxstudio-assets',

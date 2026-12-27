@@ -32,6 +32,7 @@ import {
 import { triggerProvisionWorkflow } from '../lib/github-actions';
 import {
   createTakaPulseCheckout,
+  validateGatewayOrigin,
   verifyTakaPulseWebhook,
   type TakaPulseWebhookPayload,
 } from '../lib/takapulse-api';
@@ -250,6 +251,7 @@ const ALLOWED_SCHEMA_TABLES = new Set([
   'settings',
   'catalog_projects',
   'releases',
+  'product_releases',
   'cf_accounts',
   'buyers',
   'deployments',
@@ -373,6 +375,24 @@ async function ensureSchema(
 
     await db
       .prepare(
+        `CREATE TABLE IF NOT EXISTS product_releases (
+           id              TEXT PRIMARY KEY,
+           product_id      TEXT NOT NULL,
+           version_label   TEXT NOT NULL,
+           release_tag     TEXT NOT NULL,
+           price_bdt       INTEGER NOT NULL DEFAULT 0 CHECK (price_bdt >= 0),
+           changelog_short TEXT NOT NULL DEFAULT '',
+           is_latest       INTEGER NOT NULL DEFAULT 0 CHECK (is_latest IN (0, 1)),
+           is_active       INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+           created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           FOREIGN KEY (product_id) REFERENCES catalog_projects(id) ON DELETE CASCADE
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
         `CREATE TABLE IF NOT EXISTS cf_accounts (
            id                TEXT PRIMARY KEY,
            label             TEXT NOT NULL,
@@ -458,6 +478,9 @@ async function ensureSchema(
            client_d1_name       TEXT,
            client_worker_name   TEXT,
            deployed_version     TEXT,
+           product_release_id   TEXT,
+           release_tag          TEXT,
+           version_label        TEXT,
            live_url             TEXT,
            admin_setup_url      TEXT,
            admin_setup_used_at  TEXT,
@@ -591,6 +614,9 @@ async function ensureSchema(
       `ALTER TABLE deployments ADD COLUMN client_d1_name TEXT`,
       `ALTER TABLE deployments ADD COLUMN client_worker_name TEXT`,
       `ALTER TABLE deployments ADD COLUMN deployed_version TEXT`,
+      `ALTER TABLE deployments ADD COLUMN product_release_id TEXT`,
+      `ALTER TABLE deployments ADD COLUMN release_tag TEXT`,
+      `ALTER TABLE deployments ADD COLUMN version_label TEXT`,
       `ALTER TABLE deployments ADD COLUMN live_url TEXT`,
       `ALTER TABLE deployments ADD COLUMN admin_setup_url TEXT`,
       `ALTER TABLE deployments ADD COLUMN admin_setup_used_at TEXT`,
@@ -625,6 +651,7 @@ async function ensureSchema(
     // 3. Create all indexes safely after columns are guaranteed present
     const indexStatements = [
       `CREATE INDEX IF NOT EXISTS idx_releases_project ON releases (project_id, released_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_product_releases_product ON product_releases (product_id, is_latest DESC, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_cf_accounts_best_fit ON cf_accounts (purpose, status, (max_capacity - used_capacity) ASC)`,
       `CREATE INDEX IF NOT EXISTS idx_deployments_buyer ON deployments (buyer_id, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_deployments_status_deadline ON deployments (status, ns_deadline_at)`,
@@ -689,6 +716,114 @@ async function upsertSetting(
     )
     .bind(key, value, isEncrypted ? 1 : 0, nowIso())
     .run();
+}
+
+/**
+ * Pure parameterized D1 TakaPulse settings helpers (ZERO runtime DDL).
+ */
+async function readTakaPulseSettingsMap(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+): Promise<Record<string, string>> {
+  if (!db) return {};
+  try {
+    const rows = await db
+      .prepare(`SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4)`)
+      .bind('takapulse_enabled', 'takapulse_base_url', 'takapulse_brand_key', 'takapulse_gateway_url')
+      .all<{ key: string; value: string | null }>();
+    const map: Record<string, string> = {};
+    for (const row of rows.results) {
+      if (row.key) map[row.key] = row.value ?? '';
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+async function upsertTakaPulseSetting(
+  db: HonoAppEnv['Bindings']['MASTER_DB'],
+  key: 'takapulse_enabled' | 'takapulse_base_url' | 'takapulse_brand_key' | 'takapulse_gateway_url',
+  value: string,
+  isEncrypted = false
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO settings (key, value, is_encrypted, updated_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(key) DO UPDATE SET
+         value = excluded.value,
+         is_encrypted = excluded.is_encrypted,
+         updated_at = excluded.updated_at`
+    )
+    .bind(key, value, isEncrypted ? 1 : 0, nowIso())
+    .run();
+}
+
+async function resolveEncryptionSecretNoDdl(env: HonoAppEnv['Bindings']): Promise<string | null> {
+  const configured = env.MASTER_ENCRYPTION_KEY?.trim();
+  if (configured) return configured;
+  if (cachedInternalAesKey) return cachedInternalAesKey;
+  if (!env.MASTER_DB) return null;
+  try {
+    const row = await env.MASTER_DB.prepare(`SELECT value FROM settings WHERE key = ?1 LIMIT 1`)
+      .bind('internal_aes_key')
+      .first<{ value: string | null }>();
+    if (row?.value && row.value.trim().length >= 32) {
+      cachedInternalAesKey = row.value.trim();
+      return cachedInternalAesKey;
+    }
+  } catch {
+    // Ignore read errors
+  }
+  return null;
+}
+
+async function resolveTakaPulseRuntimeConfig(env: HonoAppEnv['Bindings']): Promise<{
+  enabled: boolean;
+  baseUrl: string;
+  brandKey: string;
+  hasBrandKey: boolean;
+  webhookSecret: string;
+}> {
+  const map = await readTakaPulseSettingsMap(env.MASTER_DB);
+  const rawBaseUrl =
+    (map.takapulse_base_url ?? '').trim() ||
+    (map.takapulse_gateway_url ?? '').trim() ||
+    (env.PAYMENT_GATEWAY_URL ?? '').trim();
+  const baseUrl = rawBaseUrl.replace(/\/+$/, '');
+
+  const rawStoredBrandKey = (map.takapulse_brand_key ?? '').trim();
+  let brandKey = '';
+  if (rawStoredBrandKey) {
+    if (rawStoredBrandKey.startsWith('v1:')) {
+      const secret = await resolveEncryptionSecretNoDdl(env);
+      if (secret) {
+        try {
+          brandKey = (await decryptToken(rawStoredBrandKey, secret)).trim();
+        } catch {
+          brandKey = '';
+        }
+      }
+    } else {
+      brandKey = rawStoredBrandKey;
+    }
+  }
+  if (!brandKey) {
+    brandKey = (env.PAYMENT_GATEWAY_API_KEY ?? '').trim();
+  }
+
+  const hasBrandKey = Boolean(rawStoredBrandKey || (env.PAYMENT_GATEWAY_API_KEY ?? '').trim());
+  const rawEnabled = (map.takapulse_enabled ?? '').trim().toLowerCase();
+  const enabled =
+    rawEnabled === '1' || rawEnabled === 'true'
+      ? true
+      : rawEnabled === '0' || rawEnabled === 'false'
+        ? false
+        : Boolean(baseUrl && brandKey);
+
+  const webhookSecret = (env.PAYMENT_GATEWAY_WEBHOOK_SECRET ?? '').trim() || brandKey;
+
+  return { enabled, baseUrl, brandKey, hasBrandKey, webhookSecret };
 }
 
 /**
@@ -1092,6 +1227,226 @@ async function loadReleasesByProjectMap(
     // Fallback to empty map
   }
   return map;
+}
+
+const RELEASE_TAG_REGEX = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,100}$/;
+
+function sanitizeReleaseTag(raw: unknown): string {
+  const cleaned = typeof raw === 'string' ? raw.trim() : '';
+  if (!cleaned || !RELEASE_TAG_REGEX.test(cleaned)) return '';
+  return cleaned;
+}
+
+interface ProductReleaseDbRow {
+  id: string;
+  product_id: string;
+  version_label: string;
+  release_tag: string;
+  price_bdt: number;
+  changelog_short: string;
+  is_latest: number;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ProductReleaseInput {
+  id?: string;
+  version_label?: string;
+  release_tag?: string;
+  price_bdt?: number;
+  changelog_short?: string;
+  is_latest?: boolean | number;
+  is_active?: boolean | number;
+}
+
+function mapProductReleaseDbRow(row: ProductReleaseDbRow) {
+  return {
+    id: row.id,
+    product_id: row.product_id,
+    version_label: row.version_label,
+    release_tag: row.release_tag,
+    price_bdt: Math.max(0, Math.round(Number(row.price_bdt) || 0)),
+    changelog_short: row.changelog_short ?? '',
+    is_latest: row.is_latest === 1,
+    is_active: row.is_active === 1,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+async function loadProductReleasesByProjectMap(
+  db: HonoAppEnv['Bindings']['MASTER_DB'],
+  activeOnly = false
+): Promise<Map<string, Array<ReturnType<typeof mapProductReleaseDbRow>>>> {
+  const map = new Map<string, Array<ReturnType<typeof mapProductReleaseDbRow>>>();
+  try {
+    await ensureSchema(db);
+    const sql = activeOnly
+      ? `SELECT id, product_id, version_label, release_tag, price_bdt, changelog_short,
+                is_latest, is_active, created_at, updated_at
+         FROM product_releases
+         WHERE is_active = 1
+         ORDER BY is_latest DESC, created_at DESC`
+      : `SELECT id, product_id, version_label, release_tag, price_bdt, changelog_short,
+                is_latest, is_active, created_at, updated_at
+         FROM product_releases
+         ORDER BY is_latest DESC, created_at DESC`;
+    const rows = await db.prepare(sql).all<ProductReleaseDbRow>();
+    for (const row of rows.results ?? []) {
+      const list = map.get(row.product_id) ?? [];
+      list.push(mapProductReleaseDbRow(row));
+      map.set(row.product_id, list);
+    }
+  } catch {
+    // Fallback to empty map
+  }
+  return map;
+}
+
+async function syncProjectProductReleases(
+  db: HonoAppEnv['Bindings']['MASTER_DB'],
+  productId: string,
+  incoming: ProductReleaseInput[]
+): Promise<{
+  ok: boolean;
+  error?: string;
+  releases: Array<ReturnType<typeof mapProductReleaseDbRow>>;
+}> {
+  await ensureSchema(db);
+  const normalized: Array<{
+    id: string;
+    version_label: string;
+    release_tag: string;
+    price_bdt: number;
+    changelog_short: string;
+    is_latest: number;
+    is_active: number;
+  }> = [];
+
+  for (const item of incoming) {
+    const versionLabel = (item.version_label ?? '').trim().slice(0, 100);
+    const releaseTag = sanitizeReleaseTag(item.release_tag);
+    if (!versionLabel) {
+      return { ok: false, error: 'Each release version must have a Version Label.', releases: [] };
+    }
+    if (!releaseTag) {
+      return {
+        ok: false,
+        error: `Invalid Git Release Tag "${String(item.release_tag ?? '')}". Use letters, numbers, dots, dashes, underscores, or slashes.`,
+        releases: [],
+      };
+    }
+    const priceBdt = Math.max(0, Math.round(Number(item.price_bdt) || 0));
+    const changelogShort = (item.changelog_short ?? '').trim().slice(0, 240);
+    const isLatest = item.is_latest === true || item.is_latest === 1 ? 1 : 0;
+    const isActive = item.is_active === false || item.is_active === 0 ? 0 : 1;
+    const cleanId =
+      typeof item.id === 'string' && item.id.trim() && !item.id.startsWith('tmp_')
+        ? item.id.trim().slice(0, 80)
+        : newId('prel');
+    normalized.push({
+      id: cleanId,
+      version_label: versionLabel,
+      release_tag: releaseTag,
+      price_bdt: priceBdt,
+      changelog_short: changelogShort,
+      is_latest: isLatest,
+      is_active: isActive,
+    });
+  }
+
+  // Ensure exactly one active release is marked is_latest when releases exist
+  if (normalized.length > 0) {
+    const latestIdx = normalized.findIndex((r) => r.is_latest === 1 && r.is_active === 1);
+    const fallbackIdx = latestIdx >= 0 ? latestIdx : normalized.findIndex((r) => r.is_latest === 1);
+    const chosenIdx = fallbackIdx >= 0 ? fallbackIdx : 0;
+    for (let i = 0; i < normalized.length; i++) {
+      normalized[i]!.is_latest = i === chosenIdx ? 1 : 0;
+    }
+  }
+
+  const existingRows = await db
+    .prepare(`SELECT id FROM product_releases WHERE product_id = ?1`)
+    .bind(productId)
+    .all<{ id: string }>();
+  const existingIds = new Set((existingRows.results ?? []).map((r) => r.id));
+  const keptIds = new Set(normalized.map((r) => r.id));
+  const ts = nowIso();
+
+  for (const existingId of existingIds) {
+    if (!keptIds.has(existingId)) {
+      await db
+        .prepare(`DELETE FROM product_releases WHERE id = ?1 AND product_id = ?2`)
+        .bind(existingId, productId)
+        .run();
+    }
+  }
+
+  for (const rel of normalized) {
+    if (existingIds.has(rel.id)) {
+      await db
+        .prepare(
+          `UPDATE product_releases
+           SET version_label = ?1,
+               release_tag = ?2,
+               price_bdt = ?3,
+               changelog_short = ?4,
+               is_latest = ?5,
+               is_active = ?6,
+               updated_at = ?7
+           WHERE id = ?8 AND product_id = ?9`
+        )
+        .bind(
+          rel.version_label,
+          rel.release_tag,
+          rel.price_bdt,
+          rel.changelog_short,
+          rel.is_latest,
+          rel.is_active,
+          ts,
+          rel.id,
+          productId
+        )
+        .run();
+    } else {
+      await db
+        .prepare(
+          `INSERT INTO product_releases (
+             id, product_id, version_label, release_tag, price_bdt, changelog_short,
+             is_latest, is_active, created_at, updated_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`
+        )
+        .bind(
+          rel.id,
+          productId,
+          rel.version_label,
+          rel.release_tag,
+          rel.price_bdt,
+          rel.changelog_short,
+          rel.is_latest,
+          rel.is_active,
+          ts
+        )
+        .run();
+    }
+  }
+
+  const saved = await db
+    .prepare(
+      `SELECT id, product_id, version_label, release_tag, price_bdt, changelog_short,
+              is_latest, is_active, created_at, updated_at
+       FROM product_releases
+       WHERE product_id = ?1
+       ORDER BY is_latest DESC, created_at DESC`
+    )
+    .bind(productId)
+    .all<ProductReleaseDbRow>();
+
+  return {
+    ok: true,
+    releases: (saved.results ?? []).map(mapProductReleaseDbRow),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,6 +2001,7 @@ app.post('/api/admin/logout', async (c: AppContext) => {
 // GET /api/public/branding — Public white-label site branding, support links & auto-detected runtime origin
 app.get('/api/public/branding', async (c: AppContext) => {
   const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const tp = await resolveTakaPulseRuntimeConfig(c.env);
   const origin = await resolveRequestOrigin(c, settingsMap);
   const logoUrl = isSafeBrandAssetUrl(settingsMap.logo_url) ? settingsMap.logo_url : null;
   const faviconUrl = isSafeBrandAssetUrl(settingsMap.favicon_url) ? settingsMap.favicon_url : null;
@@ -1657,6 +2013,7 @@ app.get('/api/public/branding', async (c: AppContext) => {
     logo_url: logoUrl,
     favicon_url: faviconUrl,
     google_login_enabled: settingsMap.google_login_enabled !== 'false',
+    takapulse_enabled: tp.enabled,
     support_telegram: settingsMap.support_telegram || '',
     support_whatsapp: settingsMap.support_whatsapp || '',
     support_email: settingsMap.support_email || '',
@@ -2148,7 +2505,7 @@ app.post('/api/auth/logout', async (c: AppContext) => {
 app.get('/api/catalog', async (c: AppContext) => {
   try {
     await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
-    const [rows, releasesMap] = await Promise.all([
+    const [rows, releasesMap, productReleasesMap] = await Promise.all([
       c.env.MASTER_DB.prepare(
         `SELECT id, slug, name, tagline, description, tier_name,
                 price_bdt, renewal_bdt, billing_days, demo_url, thumbnail_url, bundle_version,
@@ -2158,11 +2515,13 @@ app.get('/api/catalog', async (c: AppContext) => {
          ORDER BY capacity_weight DESC, price_bdt DESC`
       ).all<Record<string, unknown>>(),
       loadReleasesByProjectMap(c.env.MASTER_DB),
+      loadProductReleasesByProjectMap(c.env.MASTER_DB, true),
     ]);
 
     const projects = rows.results.map((r: Record<string, unknown>) => {
       const pid = String(r.id ?? '');
       const rels = releasesMap.get(pid) ?? [];
+      const prodRels = productReleasesMap.get(pid) ?? [];
       return {
         ...r,
         thumbnail_url:
@@ -2172,6 +2531,7 @@ app.get('/api/catalog', async (c: AppContext) => {
         is_active: r.is_active === 1,
         features: parseJsonStringArray(r.features_json),
         releases: rels,
+        product_releases: prodRels,
       };
     });
 
@@ -2354,6 +2714,8 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
   const user = c.get('user')!;
   const body = (await c.req.json().catch(() => ({}))) as {
     project_id?: string;
+    product_release_id?: string | null;
+    release_id?: string | null;
     domain?: string;
     use_preview_subdomain?: boolean;
     preview_slug?: string;
@@ -2381,6 +2743,61 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
 
   if (!project) {
     return c.json({ error: 'Selected catalog project is unavailable.' }, 404);
+  }
+
+  // Authoritative server-side version/price resolution from product_releases
+  const requestedReleaseId = (body.product_release_id ?? body.release_id ?? '').trim() || null;
+  let selectedReleaseId: string | null = null;
+  let selectedReleaseTag: string | null = null;
+  let selectedVersionLabel: string | null = null;
+  let effectiveAmountBdt = project.price_bdt;
+
+  if (requestedReleaseId) {
+    const rel = await c.env.MASTER_DB.prepare(
+      `SELECT id, version_label, release_tag, price_bdt, is_active
+       FROM product_releases
+       WHERE id = ?1 AND product_id = ?2
+       LIMIT 1`
+    )
+      .bind(requestedReleaseId, project.id)
+      .first<{
+        id: string;
+        version_label: string;
+        release_tag: string;
+        price_bdt: number;
+        is_active: number;
+      }>();
+
+    if (!rel || rel.is_active !== 1) {
+      return c.json({ error: 'Selected release version is unavailable.' }, 400);
+    }
+    selectedReleaseId = rel.id;
+    selectedReleaseTag = rel.release_tag;
+    selectedVersionLabel = rel.version_label;
+    effectiveAmountBdt = Math.max(0, Math.round(Number(rel.price_bdt) || 0));
+  } else {
+    const defaultRel = await c.env.MASTER_DB.prepare(
+      `SELECT id, version_label, release_tag, price_bdt
+       FROM product_releases
+       WHERE product_id = ?1 AND is_active = 1
+       ORDER BY is_latest DESC, created_at DESC
+       LIMIT 1`
+    )
+      .bind(project.id)
+      .first<{
+        id: string;
+        version_label: string;
+        release_tag: string;
+        price_bdt: number;
+      }>()
+      .catch(() => null);
+
+    if (defaultRel) {
+      selectedReleaseId = defaultRel.id;
+      selectedReleaseTag = defaultRel.release_tag;
+      selectedVersionLabel = defaultRel.version_label;
+      effectiveAmountBdt = Math.max(0, Math.round(Number(defaultRel.price_bdt) || 0));
+    }
   }
 
   const projectDomainMode: DomainMode =
@@ -2425,19 +2842,21 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
   let gatewayInvoiceId: string | null = null;
   let gatewayCheckoutUrl: string | null = null;
 
+  const tpConfig = provider === 'takapulse' ? await resolveTakaPulseRuntimeConfig(c.env) : null;
   if (
     provider === 'takapulse' &&
-    c.env.PAYMENT_GATEWAY_URL &&
-    c.env.PAYMENT_GATEWAY_API_KEY
+    tpConfig?.enabled &&
+    tpConfig.baseUrl &&
+    tpConfig.brandKey
   ) {
     const panelOrigin = await resolveRequestOrigin(c);
     const checkout = await createTakaPulseCheckout({
-      gatewayUrl: c.env.PAYMENT_GATEWAY_URL,
-      apiKey: c.env.PAYMENT_GATEWAY_API_KEY,
+      gatewayUrl: tpConfig.baseUrl,
+      apiKey: tpConfig.brandKey,
       orderId: deploymentId,
-      amountBdt: project.price_bdt,
+      amountBdt: effectiveAmountBdt,
       domain: targetDomain,
-      packageName: project.name,
+      packageName: selectedVersionLabel ? `${project.name} (${selectedVersionLabel})` : project.name,
       customerName: user.email.split('@')[0] ?? 'Customer',
       customerEmail: user.email,
       successUrl: `${panelOrigin}/orders?paid=${encodeURIComponent(deploymentId)}`,
@@ -2456,9 +2875,9 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
     `INSERT INTO deployments (
        id, buyer_id, project_id, cf_account_id, domain, domain_normalized, domain_mode,
        buyer_domain, workers_dev, is_preview_subdomain,
-       capacity_weight, r2_prefix, amount_bdt, payment_provider,
-       gateway_invoice_id, gateway_checkout_url, status, created_at, updated_at
-     ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'awaiting_payment', ?15, ?15)`
+       capacity_weight, r2_prefix, amount_bdt, product_release_id, release_tag, version_label,
+       payment_provider, gateway_invoice_id, gateway_checkout_url, status, created_at, updated_at
+     ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'awaiting_payment', ?18, ?18)`
   )
     .bind(
       deploymentId,
@@ -2471,7 +2890,10 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
       usePreview ? 1 : 0,
       project.capacity_weight,
       r2Prefix,
-      project.price_bdt,
+      effectiveAmountBdt,
+      selectedReleaseId,
+      selectedReleaseTag,
+      selectedVersionLabel,
       provider,
       gatewayInvoiceId,
       gatewayCheckoutUrl,
@@ -2485,10 +2907,12 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
     'info',
     'order',
     gatewayCheckoutUrl
-      ? `Order created (${projectDomainMode}) for ${targetDomain}${usePreview ? ' (preview subdomain)' : ''}. TakaPulse invoice ${gatewayInvoiceId} generated.`
-      : `Order created (${projectDomainMode}) for ${targetDomain}${usePreview ? ' (preview subdomain)' : ''}. Payment required before allocation.`,
+      ? `Order created (${projectDomainMode}) for ${targetDomain}${selectedVersionLabel ? ` [${selectedVersionLabel}]` : ''}${usePreview ? ' (preview subdomain)' : ''}. TakaPulse invoice ${gatewayInvoiceId} generated.`
+      : `Order created (${projectDomainMode}) for ${targetDomain}${selectedVersionLabel ? ` [${selectedVersionLabel}]` : ''}${usePreview ? ' (preview subdomain)' : ''}. Payment required before allocation.`,
     {
       project_id: project.id,
+      product_release_id: selectedReleaseId,
+      release_tag: selectedReleaseTag,
       domain_mode: projectDomainMode,
       payment_provider: provider,
       gateway_invoice_id: gatewayInvoiceId,
@@ -2505,7 +2929,10 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
         is_preview_subdomain: usePreview,
         project_id: project.id,
         project_name: project.name,
-        amount_bdt: project.price_bdt,
+        amount_bdt: effectiveAmountBdt,
+        product_release_id: selectedReleaseId,
+        release_tag: selectedReleaseTag,
+        version_label: selectedVersionLabel,
         payment_provider: provider,
         gateway_invoice_id: gatewayInvoiceId,
         gateway_checkout_url: gatewayCheckoutUrl,
@@ -2524,8 +2951,12 @@ app.post('/api/orders/:id/checkout', verifyBuyerAuth, async (c: AppContext) => {
   const deploymentId = c.req.param('id') ?? '';
   if (!deploymentId) return c.json({ error: 'Deployment ID is required.' }, 400);
 
-  if (!c.env.PAYMENT_GATEWAY_URL || !c.env.PAYMENT_GATEWAY_API_KEY) {
-    return c.json({ error: 'Hosted TakaPulse checkout is not configured on this server.' }, 503);
+  const tpConfig = await resolveTakaPulseRuntimeConfig(c.env);
+  if (!tpConfig.enabled) {
+    return c.json({ error: 'TakaPulse payment gateway is currently disabled in Admin Settings.' }, 400);
+  }
+  if (!tpConfig.baseUrl || !tpConfig.brandKey) {
+    return c.json({ error: 'TakaPulse App Base URL or Brand Key is not configured in Admin Settings.' }, 503);
   }
 
   const order = await c.env.MASTER_DB.prepare(
@@ -2561,8 +2992,8 @@ app.post('/api/orders/:id/checkout', verifyBuyerAuth, async (c: AppContext) => {
 
   const panelOrigin = await resolveRequestOrigin(c);
   const checkout = await createTakaPulseCheckout({
-    gatewayUrl: c.env.PAYMENT_GATEWAY_URL,
-    apiKey: c.env.PAYMENT_GATEWAY_API_KEY,
+    gatewayUrl: tpConfig.baseUrl,
+    apiKey: tpConfig.brandKey,
     orderId: order.id,
     amountBdt: order.amount_bdt,
     domain: order.domain_normalized,
@@ -2664,7 +3095,8 @@ async function handleListBuyerOrders(c: AppContext) {
       `SELECT d.id, d.buyer_id, d.project_id, p.name AS project_name, p.renewal_bdt, p.billing_days,
               d.domain, d.domain_normalized, d.domain_mode, d.buyer_domain, d.workers_dev, d.workers_dev_url,
               d.is_preview_subdomain,
-              d.amount_bdt, d.payment_provider, d.gateway_invoice_id, d.gateway_checkout_url,
+              d.amount_bdt, d.product_release_id, d.release_tag, d.version_label,
+              d.payment_provider, d.gateway_invoice_id, d.gateway_checkout_url,
               d.payment_method, d.payment_sender, d.payment_trx_id, d.payment_verified_at, d.status,
               d.cf_nameservers_json, d.ns_verified_at, d.ns_deadline_at,
               d.deployed_version, d.live_url, d.admin_setup_url, d.admin_setup_used_at,
@@ -3001,8 +3433,12 @@ app.post('/api/buyer/deployments/:id/renew', verifyBuyerAuth, async (c: AppConte
   const deploymentId = c.req.param('id') ?? '';
   if (!deploymentId) return c.json({ error: 'Order ID is required.' }, 400);
 
-  if (!c.env.PAYMENT_GATEWAY_URL || !c.env.PAYMENT_GATEWAY_API_KEY) {
-    return c.json({ error: 'Hosted TakaPulse checkout is not configured on this server.' }, 503);
+  const tpConfig = await resolveTakaPulseRuntimeConfig(c.env);
+  if (!tpConfig.enabled) {
+    return c.json({ error: 'TakaPulse payment gateway is currently disabled in Admin Settings.' }, 400);
+  }
+  if (!tpConfig.baseUrl || !tpConfig.brandKey) {
+    return c.json({ error: 'TakaPulse App Base URL or Brand Key is not configured in Admin Settings.' }, 503);
   }
 
   const order = await c.env.MASTER_DB.prepare(
@@ -3018,8 +3454,8 @@ app.post('/api/buyer/deployments/:id/renew', verifyBuyerAuth, async (c: AppConte
 
   const panelOrigin = await resolveRequestOrigin(c);
   const checkout = await createTakaPulseCheckout({
-    gatewayUrl: c.env.PAYMENT_GATEWAY_URL,
-    apiKey: c.env.PAYMENT_GATEWAY_API_KEY,
+    gatewayUrl: tpConfig.baseUrl,
+    apiKey: tpConfig.brandKey,
     orderId: `${order.id}:renewal`,
     amountBdt: order.renewal_bdt,
     domain: order.domain_normalized,
@@ -3171,17 +3607,19 @@ app.post('/api/buyer/tickets', verifyBuyerAuth, async (c: AppContext) => {
 // GET /api/admin/projects
 app.get('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
   await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
-  const [rows, releasesMap] = await Promise.all([
+  const [rows, releasesMap, productReleasesMap] = await Promise.all([
     c.env.MASTER_DB.prepare(
       `SELECT * FROM catalog_projects ORDER BY capacity_weight DESC, created_at DESC`
     ).all<Record<string, unknown>>(),
     loadReleasesByProjectMap(c.env.MASTER_DB),
+    loadProductReleasesByProjectMap(c.env.MASTER_DB, false),
   ]);
 
   return c.json({
     projects: rows.results.map((r: Record<string, unknown>) => {
       const pid = String(r.id ?? '');
       const rels = releasesMap.get(pid) ?? [];
+      const prodRels = productReleasesMap.get(pid) ?? [];
       return {
         ...r,
         thumbnail_url:
@@ -3191,6 +3629,7 @@ app.get('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
         is_active: r.is_active === 1,
         features: parseJsonStringArray(r.features_json),
         releases: rels,
+        product_releases: prodRels,
       };
     }),
   });
@@ -3216,6 +3655,7 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
     bundle_version?: string;
     domain_mode?: DomainMode;
     features?: string[];
+    product_releases?: ProductReleaseInput[];
     is_active?: boolean;
   };
 
@@ -3278,10 +3718,19 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
     )
     .run();
 
-  return c.json({ ok: true, id }, 201);
+  let savedProductReleases: Array<ReturnType<typeof mapProductReleaseDbRow>> = [];
+  if (Array.isArray(body.product_releases)) {
+    const syncRes = await syncProjectProductReleases(c.env.MASTER_DB, id, body.product_releases);
+    if (!syncRes.ok) {
+      return c.json({ error: syncRes.error ?? 'Invalid release version data.' }, 400);
+    }
+    savedProductReleases = syncRes.releases;
+  }
+
+  return c.json({ ok: true, id, product_releases: savedProductReleases }, 201);
 });
 
-// PATCH /api/admin/projects/:id — Update weight, pricing, demo link, thumbnail, repo, version, domain_mode, or active state
+// PATCH /api/admin/projects/:id — Update weight, pricing, demo link, thumbnail, repo, version, domain_mode, product_releases, or active state
 app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
   await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
   const id = c.req.param('id');
@@ -3298,6 +3747,7 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
     bundle_version?: string;
     domain_mode?: DomainMode;
     release_notes_json?: string;
+    product_releases?: ProductReleaseInput[];
     is_active?: boolean;
   };
 
@@ -3336,6 +3786,15 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
       }
       nextThumbUrl = body.thumbnail_url.trim();
     }
+  }
+
+  let syncedProductReleases: Array<ReturnType<typeof mapProductReleaseDbRow>> | undefined;
+  if (Array.isArray(body.product_releases)) {
+    const syncRes = await syncProjectProductReleases(c.env.MASTER_DB, id, body.product_releases);
+    if (!syncRes.ok) {
+      return c.json({ error: syncRes.error ?? 'Invalid release version data.' }, 400);
+    }
+    syncedProductReleases = syncRes.releases;
   }
 
   const tierName =
@@ -3410,7 +3869,146 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
     }
   }
 
-  return c.json({ ok: true, flagged_updates: flaggedUpdates, thumbnail_url: nextThumbUrl });
+  return c.json({
+    ok: true,
+    flagged_updates: flaggedUpdates,
+    thumbnail_url: nextThumbUrl,
+    ...(syncedProductReleases !== undefined ? { product_releases: syncedProductReleases } : {}),
+  });
+});
+
+// Dedicated Multi-Version Product Releases CRUD
+app.get('/api/admin/projects/:id/releases', verifyAdminAuth, async (c: AppContext) => {
+  await ensureSchema(c.env.MASTER_DB);
+  const productId = (c.req.param('id') ?? '').trim();
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT id, product_id, version_label, release_tag, price_bdt, changelog_short,
+            is_latest, is_active, created_at, updated_at
+     FROM product_releases
+     WHERE product_id = ?1
+     ORDER BY is_latest DESC, created_at DESC`
+  )
+    .bind(productId)
+    .all<ProductReleaseDbRow>();
+  return c.json({ product_releases: (rows.results ?? []).map(mapProductReleaseDbRow) });
+});
+
+app.post('/api/admin/projects/:id/releases', verifyAdminAuth, async (c: AppContext) => {
+  await ensureSchema(c.env.MASTER_DB);
+  const productId = (c.req.param('id') ?? '').trim();
+  const body = (await c.req.json().catch(() => ({}))) as ProductReleaseInput;
+  const versionLabel = (body.version_label ?? '').trim().slice(0, 100);
+  const releaseTag = sanitizeReleaseTag(body.release_tag);
+  if (!versionLabel || !releaseTag) {
+    return c.json({ error: 'Valid version_label and release_tag are required.' }, 400);
+  }
+  const priceBdt = Math.max(0, Math.round(Number(body.price_bdt) || 0));
+  const changelogShort = (body.changelog_short ?? '').trim().slice(0, 240);
+  const isLatest = body.is_latest === true || body.is_latest === 1 ? 1 : 0;
+  const isActive = body.is_active === false || body.is_active === 0 ? 0 : 1;
+  const id = newId('prel');
+  const ts = nowIso();
+
+  if (isLatest === 1) {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE product_releases SET is_latest = 0, updated_at = ?1 WHERE product_id = ?2`
+    )
+      .bind(ts, productId)
+      .run();
+  }
+
+  await c.env.MASTER_DB.prepare(
+    `INSERT INTO product_releases (
+       id, product_id, version_label, release_tag, price_bdt, changelog_short,
+       is_latest, is_active, created_at, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`
+  )
+    .bind(id, productId, versionLabel, releaseTag, priceBdt, changelogShort, isLatest, isActive, ts)
+    .run();
+
+  return c.json(
+    {
+      ok: true,
+      release: {
+        id,
+        product_id: productId,
+        version_label: versionLabel,
+        release_tag: releaseTag,
+        price_bdt: priceBdt,
+        changelog_short: changelogShort,
+        is_latest: isLatest === 1,
+        is_active: isActive === 1,
+        created_at: ts,
+        updated_at: ts,
+      },
+    },
+    201
+  );
+});
+
+app.patch('/api/admin/projects/:id/releases/:releaseId', verifyAdminAuth, async (c: AppContext) => {
+  await ensureSchema(c.env.MASTER_DB);
+  const productId = (c.req.param('id') ?? '').trim();
+  const releaseId = (c.req.param('releaseId') ?? '').trim();
+  const body = (await c.req.json().catch(() => ({}))) as ProductReleaseInput;
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id FROM product_releases WHERE id = ?1 AND product_id = ?2 LIMIT 1`
+  )
+    .bind(releaseId, productId)
+    .first<{ id: string }>();
+  if (!existing) return c.json({ error: 'Release version not found.' }, 404);
+
+  if (body.release_tag !== undefined && !sanitizeReleaseTag(body.release_tag)) {
+    return c.json({ error: 'Invalid release_tag format.' }, 400);
+  }
+
+  const ts = nowIso();
+  if (body.is_latest === true || body.is_latest === 1) {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE product_releases SET is_latest = 0, updated_at = ?1 WHERE product_id = ?2`
+    )
+      .bind(ts, productId)
+      .run();
+  }
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE product_releases
+     SET version_label = COALESCE(?1, version_label),
+         release_tag = COALESCE(?2, release_tag),
+         price_bdt = COALESCE(?3, price_bdt),
+         changelog_short = COALESCE(?4, changelog_short),
+         is_latest = COALESCE(?5, is_latest),
+         is_active = COALESCE(?6, is_active),
+         updated_at = ?7
+     WHERE id = ?8 AND product_id = ?9`
+  )
+    .bind(
+      body.version_label !== undefined ? body.version_label.trim().slice(0, 100) : null,
+      body.release_tag !== undefined ? sanitizeReleaseTag(body.release_tag) : null,
+      body.price_bdt !== undefined ? Math.max(0, Math.round(Number(body.price_bdt) || 0)) : null,
+      body.changelog_short !== undefined ? body.changelog_short.trim().slice(0, 240) : null,
+      body.is_latest !== undefined ? (body.is_latest === true || body.is_latest === 1 ? 1 : 0) : null,
+      body.is_active !== undefined ? (body.is_active === false || body.is_active === 0 ? 0 : 1) : null,
+      ts,
+      releaseId,
+      productId
+    )
+    .run();
+
+  return c.json({ ok: true });
+});
+
+app.delete('/api/admin/projects/:id/releases/:releaseId', verifyAdminAuth, async (c: AppContext) => {
+  await ensureSchema(c.env.MASTER_DB);
+  const productId = (c.req.param('id') ?? '').trim();
+  const releaseId = (c.req.param('releaseId') ?? '').trim();
+  await c.env.MASTER_DB.prepare(
+    `DELETE FROM product_releases WHERE id = ?1 AND product_id = ?2`
+  )
+    .bind(releaseId, productId)
+    .run();
+  return c.json({ ok: true, deleted_id: releaseId });
 });
 
 // DELETE /api/admin/projects/:id — Delete an unused catalog project
@@ -3429,6 +4027,7 @@ app.delete('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => 
   }
 
   await ensureReleasesTable(c.env.MASTER_DB);
+  await c.env.MASTER_DB.prepare(`DELETE FROM product_releases WHERE product_id = ?1`).bind(id).run();
   await c.env.MASTER_DB.prepare(`DELETE FROM releases WHERE project_id = ?1`).bind(id).run();
   await c.env.MASTER_DB.prepare(`DELETE FROM catalog_projects WHERE id = ?1`).bind(id).run();
   return c.json({ ok: true, deleted_id: id });
@@ -4085,9 +4684,127 @@ app.get('/api/admin/docs/context', verifyAdminAuth, async (c: AppContext) => {
   });
 });
 
+// GET /api/admin/payment-settings — Read dynamic TakaPulse settings from D1 (never leaks Brand Key)
+app.get('/api/admin/payment-settings', verifyAdminAuth, async (c: AppContext) => {
+  try {
+    if (!c.env.MASTER_DB) {
+      return c.json({ error: 'D1 database binding (DB / MASTER_DB) is not configured.' }, 500);
+    }
+
+    const tp = await resolveTakaPulseRuntimeConfig(c.env);
+    const origin = await resolveRequestOrigin(c);
+
+    return c.json({
+      takapulse_enabled: tp.enabled,
+      takapulse_base_url: tp.baseUrl,
+      has_brand_key: tp.hasBrandKey,
+      webhook_url: `${origin}/api/webhooks/takapulse`,
+    });
+  } catch (err) {
+    return c.json(
+      {
+        error: `Failed to load TakaPulse settings: ${
+          err instanceof Error ? err.message : 'Unexpected database error.'
+        }`,
+      },
+      500
+    );
+  }
+});
+
+// POST /api/admin/payment-settings — Validate & save TakaPulse settings into D1 (no runtime DDL)
+app.post('/api/admin/payment-settings', verifyAdminAuth, async (c: AppContext) => {
+  try {
+    if (!c.env.MASTER_DB) {
+      return c.json({ error: 'D1 database binding (DB / MASTER_DB) is not configured.' }, 500);
+    }
+
+    const rawBody = await c.req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== 'object') {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const body = rawBody as {
+      takapulse_enabled?: boolean | string | number;
+      takapulse_base_url?: string;
+      takapulse_brand_key?: string;
+    };
+
+    const enabledBool =
+      body.takapulse_enabled === true ||
+      body.takapulse_enabled === '1' ||
+      body.takapulse_enabled === 'true' ||
+      body.takapulse_enabled === 1;
+
+    const rawBaseUrl = typeof body.takapulse_base_url === 'string' ? body.takapulse_base_url.trim() : '';
+    const cleanBaseUrl = rawBaseUrl.replace(/\/+$/, '');
+
+    if (cleanBaseUrl) {
+      const validOrigin = validateGatewayOrigin(cleanBaseUrl);
+      if (!validOrigin) {
+        return c.json(
+          { error: 'App Base URL must be a valid public https:// URL (e.g., https://pay.yourdomain.com).' },
+          400
+        );
+      }
+    }
+
+    const incomingBrandKey =
+      typeof body.takapulse_brand_key === 'string' ? body.takapulse_brand_key.trim() : '';
+    const existingConfig = await resolveTakaPulseRuntimeConfig(c.env);
+
+    const effectiveBaseUrl = cleanBaseUrl || (body.takapulse_base_url === undefined ? existingConfig.baseUrl : '');
+    const effectiveHasBrandKey = Boolean(incomingBrandKey) || existingConfig.hasBrandKey;
+
+    if (enabledBool && !effectiveBaseUrl) {
+      return c.json({ error: 'App Base URL is required when TakaPulse is enabled.' }, 400);
+    }
+    if (enabledBool && !effectiveHasBrandKey) {
+      return c.json({ error: 'Brand Key is required when TakaPulse is enabled.' }, 400);
+    }
+
+    await upsertTakaPulseSetting(c.env.MASTER_DB, 'takapulse_enabled', enabledBool ? '1' : '0', false);
+    if (body.takapulse_base_url !== undefined) {
+      await upsertTakaPulseSetting(c.env.MASTER_DB, 'takapulse_base_url', cleanBaseUrl, false);
+      await upsertTakaPulseSetting(c.env.MASTER_DB, 'takapulse_gateway_url', cleanBaseUrl, false);
+    }
+
+    if (incomingBrandKey.length > 0) {
+      const aesSecret = await resolveEncryptionSecretNoDdl(c.env);
+      if (aesSecret) {
+        const encrypted = await encryptToken(incomingBrandKey, aesSecret);
+        await upsertTakaPulseSetting(c.env.MASTER_DB, 'takapulse_brand_key', encrypted, true);
+      } else {
+        await upsertTakaPulseSetting(c.env.MASTER_DB, 'takapulse_brand_key', incomingBrandKey, true);
+      }
+    }
+
+    const updated = await resolveTakaPulseRuntimeConfig(c.env);
+    const origin = await resolveRequestOrigin(c);
+
+    return c.json({
+      ok: true,
+      takapulse_enabled: updated.enabled,
+      takapulse_base_url: updated.baseUrl,
+      has_brand_key: updated.hasBrandKey,
+      webhook_url: `${origin}/api/webhooks/takapulse`,
+    });
+  } catch (err) {
+    return c.json(
+      {
+        error: `Failed to save TakaPulse settings: ${
+          err instanceof Error ? err.message : 'Unexpected database error.'
+        }`,
+      },
+      500
+    );
+  }
+});
+
 // GET /api/admin/settings — White-label branding, GitHub integration, support links, auto-detected endpoints & Google OAuth status (never exposes secrets)
 app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
   const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const tp = await resolveTakaPulseRuntimeConfig(c.env);
   const origin = await resolveRequestOrigin(c, settingsMap);
 
   return c.json({
@@ -4109,8 +4826,9 @@ app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
       bkash_number: settingsMap.bkash_number || '',
       nagad_number: settingsMap.nagad_number || '',
       rocket_number: settingsMap.rocket_number || '',
-      takapulse_gateway_url: settingsMap.takapulse_gateway_url || 'https://pay.takapulse.app',
-      takapulse_enabled: settingsMap.takapulse_enabled !== 'false',
+      takapulse_gateway_url: tp.baseUrl,
+      takapulse_enabled: tp.enabled,
+      takapulse_brand_key_configured: tp.hasBrandKey,
       ns_deadline_hours: Number(settingsMap.ns_deadline_hours) || 72,
       default_billing_days: Number(settingsMap.default_billing_days) || 30,
       master_r2_bucket: settingsMap.master_r2_bucket || 'zxstudio-assets',
@@ -4229,14 +4947,15 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
     await upsertSetting(c.env.MASTER_DB, 'rocket_number', body.rocket_number.trim().slice(0, 40));
   }
   if (body.takapulse_gateway_url !== undefined) {
-    const rawGw = body.takapulse_gateway_url.trim();
-    if (rawGw && !safeHttpsUrl(rawGw)) {
-      return c.json({ error: 'TakaPulse Gateway URL must be a valid https:// URL.' }, 400);
+    const rawGw = body.takapulse_gateway_url.trim().replace(/\/+$/, '');
+    if (rawGw && !validateGatewayOrigin(rawGw)) {
+      return c.json({ error: 'TakaPulse App Base URL must be a valid public https:// URL.' }, 400);
     }
-    await upsertSetting(c.env.MASTER_DB, 'takapulse_gateway_url', rawGw.replace(/\/+$/, ''));
+    await upsertTakaPulseSetting(c.env.MASTER_DB, 'takapulse_base_url', rawGw, false);
+    await upsertTakaPulseSetting(c.env.MASTER_DB, 'takapulse_gateway_url', rawGw, false);
   }
   if (body.takapulse_enabled !== undefined) {
-    await upsertSetting(c.env.MASTER_DB, 'takapulse_enabled', body.takapulse_enabled ? 'true' : 'false');
+    await upsertTakaPulseSetting(c.env.MASTER_DB, 'takapulse_enabled', body.takapulse_enabled ? '1' : '0', false);
   }
   if (body.ns_deadline_hours !== undefined) {
     const hours = Math.max(24, Math.min(168, Math.round(Number(body.ns_deadline_hours) || 72)));
@@ -5231,22 +5950,32 @@ async function allocateBestFitAndCreateZone(
 app.post('/api/webhooks/takapulse', async (c: AppContext) => {
   const rawBody = await c.req.text();
   const sigHeader = c.req.header('x-takapulse-signature') ?? c.req.header('x-webhook-signature');
-  const apiKeyHeader = c.req.header('x-api-key');
+  const authHeader = c.req.header('authorization') ?? '';
+  const bearerKey = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const apiKeyHeader = c.req.header('x-api-key') ?? bearerKey;
+  const brandKeyHeader = c.req.header('x-brand-key') ?? c.req.header('brand-key');
+
+  const tpConfig = await resolveTakaPulseRuntimeConfig(c.env);
+  if (!tpConfig.brandKey && !tpConfig.webhookSecret) {
+    return c.json({ error: 'TakaPulse gateway credentials are not configured.' }, 503);
+  }
 
   const verified = await verifyTakaPulseWebhook(
     rawBody,
     {
       signatureHeader: sigHeader,
       apiKeyHeader,
+      brandKeyHeader,
     },
     {
-      webhookSecret: c.env.PAYMENT_GATEWAY_WEBHOOK_SECRET,
-      apiKey: c.env.PAYMENT_GATEWAY_API_KEY,
+      webhookSecret: tpConfig.webhookSecret,
+      apiKey: tpConfig.brandKey,
+      brandKey: tpConfig.brandKey,
     }
   );
 
   if (!verified) {
-    return c.json({ error: 'Invalid TakaPulse webhook signature.' }, 401);
+    return c.json({ error: 'Invalid TakaPulse webhook signature or Brand Key.' }, 401);
   }
 
   let payload: Record<string, unknown>;
@@ -5598,10 +6327,13 @@ async function dispatchDeploymentJob(
   options?: {
     targetStatus?: 'provisioning' | 'updating';
     d1DatabaseId?: string | null;
+    releaseTag?: string | null;
   }
 ) {
   const row = await c.env.MASTER_DB.prepare(
-    `SELECT d.id, d.domain_normalized, d.status, d.client_d1_id, p.github_repo, p.github_workflow, p.github_ref
+    `SELECT d.id, d.domain_normalized, d.status, d.client_d1_id,
+            d.product_release_id, d.release_tag, d.version_label,
+            p.github_repo, p.github_workflow, p.github_ref
      FROM deployments d
      JOIN catalog_projects p ON p.id = d.project_id
      WHERE d.id = ?1 LIMIT 1`
@@ -5612,6 +6344,9 @@ async function dispatchDeploymentJob(
       domain_normalized: string;
       status: string;
       client_d1_id: string | null;
+      product_release_id: string | null;
+      release_tag: string | null;
+      version_label: string | null;
       github_repo: string;
       github_workflow: string;
       github_ref: string;
@@ -5621,6 +6356,7 @@ async function dispatchDeploymentJob(
 
   const targetStatus = options?.targetStatus ?? 'provisioning';
   const existingD1Id = options?.d1DatabaseId ?? row.client_d1_id ?? null;
+  const selectedReleaseTag = (options?.releaseTag ?? row.release_tag ?? '').trim() || null;
   const jobToken = generateJobToken(32);
   const jobTokenHash = await sha256Hex(jobToken);
   const tokenExpiresAt = addHoursIso(1);
@@ -5660,6 +6396,7 @@ async function dispatchDeploymentJob(
     jobToken,
     callbackUrl: callbackOrigin,
     d1DatabaseId: existingD1Id,
+    releaseTag: selectedReleaseTag,
   });
 
   await writeLog(
@@ -5667,9 +6404,9 @@ async function dispatchDeploymentJob(
     deploymentId,
     'info',
     'dispatch',
-    `${reason}: dispatched ${workflowFile} with 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''} (zero CF secrets passed).`
+    `${reason}: dispatched ${workflowFile}${selectedReleaseTag ? ` (release_tag=${selectedReleaseTag})` : ''} with 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''} (zero CF secrets passed).`
   );
-  return { ok: true, status: targetStatus };
+  return { ok: true, status: targetStatus, release_tag: selectedReleaseTag };
 }
 
 // POST /api/admin/deployments/:id/verify-ns — Check NS active & dispatch GitHub Action
@@ -6075,6 +6812,18 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       }
     }
 
+    let masterR2Bucket = 'zxstudio-assets';
+    try {
+      const r2Row = await c.env.MASTER_DB.prepare(
+        `SELECT value FROM settings WHERE key = 'master_r2_bucket' LIMIT 1`
+      ).first<{ value: string | null }>();
+      if (r2Row?.value && r2Row.value.trim()) {
+        masterR2Bucket = r2Row.value.trim();
+      }
+    } catch {
+      // Non-fatal fallback to default bucket
+    }
+
     return c.json({
       deployment_id: record.id,
       is_demo: isDemo,
@@ -6086,6 +6835,7 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       d1_database_name: d1DatabaseName,
       d1_database_id: d1DatabaseId,
       r2_prefix: r2Prefix,
+      master_r2_bucket: masterR2Bucket,
       // Backward-compatible aliases used by provision.yml
       cloudflare_api_token: cfApiToken,
       cloudflare_account_id: cfAccountId,
@@ -6114,170 +6864,212 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
  * Verified using the same SHA-256 `job_token` that was issued for the job.
  */
 app.post('/api/internal/deploy-complete', async (c: AppContext) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
-    deployment_id?: string;
-    job_token?: string;
-    success?: boolean;
-    client_d1_id?: string;
-    client_d1_name?: string;
-    client_worker_name?: string;
-    deployed_version?: string;
-    live_url?: string;
-    admin_setup_url?: string;
-    github_run_url?: string;
-    error_message?: string;
-  };
+  try {
+    if (!c.env.MASTER_DB) {
+      return c.json({ error: 'MASTER_DB binding is missing.' }, 500);
+    }
+    await ensureSchema(c.env.MASTER_DB);
 
-  if (!body.deployment_id || !body.job_token) {
-    return c.json({ error: 'deployment_id and job_token are required.' }, 400);
-  }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      deployment_id?: string;
+      job_token?: string;
+      status?: string;
+      success?: boolean;
+      d1_database_id?: string | null;
+      client_d1_id?: string | null;
+      client_d1_name?: string | null;
+      worker_name?: string | null;
+      client_worker_name?: string | null;
+      deployed_version?: string | null;
+      live_url?: string | null;
+      admin_setup_url?: string | null;
+      github_run_url?: string | null;
+      error?: string | null;
+      error_message?: string | null;
+    };
 
-  const providedHash = await sha256Hex(body.job_token);
+    const deploymentId = (body.deployment_id ?? '').trim();
+    const jobToken = (body.job_token ?? c.req.header('X-Job-Token') ?? '').trim();
 
-  if (body.deployment_id.startsWith('demo_')) {
-    await ensureDemoDeploymentsTable(c.env.MASTER_DB);
-    const demoJob = await c.env.MASTER_DB.prepare(
-      `SELECT id, project_id, workers_dev_url, job_token_hash, job_token_expires
-       FROM demo_deployments WHERE id = ?1 LIMIT 1`
+    if (!deploymentId || !jobToken) {
+      return c.json({ error: 'deployment_id and job_token are required.' }, 400);
+    }
+
+    const providedHash = await sha256Hex(jobToken);
+    const normalizedStatus = (body.status ?? '').trim().toLowerCase();
+    const isSucceeded =
+      typeof body.success === 'boolean'
+        ? body.success
+        : normalizedStatus === 'live' || normalizedStatus === 'success';
+
+    const resolvedD1Id =
+      (body.d1_database_id ?? body.client_d1_id ?? '').trim() || null;
+    const resolvedD1Name = (body.client_d1_name ?? '').trim() || null;
+    const resolvedWorkerName =
+      (body.worker_name ?? body.client_worker_name ?? '').trim() || null;
+    const resolvedRunUrl =
+      body.github_run_url && body.github_run_url.startsWith('https://')
+        ? body.github_run_url
+        : null;
+    const resolvedError = (
+      body.error ??
+      body.error_message ??
+      'Unknown GitHub Actions error'
     )
-      .bind(body.deployment_id)
+      .trim()
+      .slice(0, 500);
+
+    if (deploymentId.startsWith('demo_')) {
+      const demoJob = await c.env.MASTER_DB.prepare(
+        `SELECT id, project_id, workers_dev_url, job_token_hash, job_token_expires
+         FROM demo_deployments WHERE id = ?1 LIMIT 1`
+      )
+        .bind(deploymentId)
+        .first<{
+          id: string;
+          project_id: string;
+          workers_dev_url: string;
+          job_token_hash: string | null;
+          job_token_expires: string | null;
+        }>();
+
+      if (!demoJob) {
+        return c.json({ error: `Demo deployment '${deploymentId}' was not found.` }, 404);
+      }
+      if (!demoJob.job_token_hash || !timingSafeEqual(providedHash, demoJob.job_token_hash)) {
+        return c.json({ error: 'Unauthorized demo callback.' }, 401);
+      }
+      if (!demoJob.job_token_expires || Date.now() > Date.parse(demoJob.job_token_expires)) {
+        return c.json({ error: 'Demo callback job token has expired.' }, 401);
+      }
+
+      const ts = nowIso();
+      const finalDemoUrl =
+        body.live_url && safeHttpsUrl(body.live_url)
+          ? safeHttpsUrl(body.live_url)!
+          : demoJob.workers_dev_url;
+
+      if (isSucceeded) {
+        await c.env.MASTER_DB.batch([
+          c.env.MASTER_DB.prepare(
+            `UPDATE demo_deployments
+             SET status = 'live',
+                 client_d1_id = COALESCE(?1, client_d1_id),
+                 client_d1_name = COALESCE(?2, client_d1_name),
+                 client_worker_name = COALESCE(?3, client_worker_name),
+                 workers_dev_url = ?4,
+                 job_token_hash = NULL,
+                 last_error = NULL,
+                 updated_at = ?5
+             WHERE id = ?6`
+          ).bind(
+            resolvedD1Id,
+            resolvedD1Name,
+            resolvedWorkerName,
+            finalDemoUrl,
+            ts,
+            demoJob.id
+          ),
+          c.env.MASTER_DB.prepare(
+            `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
+          ).bind(finalDemoUrl, ts, demoJob.project_id),
+        ]);
+      } else {
+        await c.env.MASTER_DB.prepare(
+          `UPDATE demo_deployments
+           SET status = 'failed', last_error = ?1, job_token_hash = NULL, updated_at = ?2
+           WHERE id = ?3`
+        )
+          .bind(resolvedError, ts, demoJob.id)
+          .run();
+      }
+
+      return c.json({ ok: true, status: isSucceeded ? 'live' : 'failed', demo_url: finalDemoUrl });
+    }
+
+    const dep = await c.env.MASTER_DB.prepare(
+      `SELECT id, job_token_hash, job_token_expires, domain_normalized FROM deployments WHERE id = ?1 LIMIT 1`
+    )
+      .bind(deploymentId)
       .first<{
         id: string;
-        project_id: string;
-        workers_dev_url: string;
         job_token_hash: string | null;
         job_token_expires: string | null;
+        domain_normalized: string;
       }>();
 
-    if (!demoJob || !demoJob.job_token_hash || !timingSafeEqual(providedHash, demoJob.job_token_hash)) {
-      return c.json({ error: 'Unauthorized demo callback.' }, 403);
+    if (!dep) {
+      return c.json({ error: `Deployment '${deploymentId}' was not found.` }, 404);
     }
-    if (!demoJob.job_token_expires || Date.now() > Date.parse(demoJob.job_token_expires)) {
-      return c.json({ error: 'Demo callback job token has expired.' }, 401);
+    if (!dep.job_token_hash || !timingSafeEqual(providedHash, dep.job_token_hash)) {
+      return c.json({ error: 'Unauthorized callback.' }, 401);
     }
+    if (!dep.job_token_expires || Date.now() > Date.parse(dep.job_token_expires)) {
+      return c.json({ error: 'Callback job token has expired.' }, 401);
+    }
+
+    const safeLiveUrl =
+      body.live_url && body.live_url.startsWith('https://')
+        ? body.live_url
+        : `https://${dep.domain_normalized}`;
+    const safeAdminSetupUrl =
+      body.admin_setup_url && body.admin_setup_url.startsWith('https://')
+        ? body.admin_setup_url
+        : null;
 
     const ts = nowIso();
-    const finalDemoUrl =
-      body.live_url && safeHttpsUrl(body.live_url)
-        ? safeHttpsUrl(body.live_url)!
-        : demoJob.workers_dev_url;
-
-    if (body.success) {
-      await c.env.MASTER_DB.batch([
-        c.env.MASTER_DB.prepare(
-          `UPDATE demo_deployments
-           SET status = 'live',
-               client_d1_id = COALESCE(?1, client_d1_id),
-               client_d1_name = COALESCE(?2, client_d1_name),
-               client_worker_name = COALESCE(?3, client_worker_name),
-               workers_dev_url = ?4,
-               job_token_hash = NULL,
-               last_error = NULL,
-               updated_at = ?5
-           WHERE id = ?6`
-        ).bind(
-          body.client_d1_id ?? null,
-          body.client_d1_name ?? null,
-          body.client_worker_name ?? null,
-          finalDemoUrl,
-          ts,
-          demoJob.id
-        ),
-        c.env.MASTER_DB.prepare(
-          `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
-        ).bind(finalDemoUrl, ts, demoJob.project_id),
-      ]);
-    } else {
-      const safeErr = (body.error_message ?? 'Unknown GitHub Actions error').slice(0, 500);
+    if (isSucceeded) {
       await c.env.MASTER_DB.prepare(
-        `UPDATE demo_deployments
-         SET status = 'failed', last_error = ?1, job_token_hash = NULL, updated_at = ?2
-         WHERE id = ?3`
+        `UPDATE deployments
+         SET status = 'live',
+             client_d1_id = COALESCE(?1, client_d1_id),
+             client_d1_name = COALESCE(?2, client_d1_name),
+             client_worker_name = COALESCE(?3, client_worker_name),
+             deployed_version = COALESCE(?4, deployed_version),
+             live_url = ?5,
+             admin_setup_url = COALESCE(?6, admin_setup_url),
+             github_run_url = COALESCE(?7, github_run_url),
+             job_token_hash = NULL,
+             update_available = 0,
+             last_error = NULL,
+             updated_at = ?8
+         WHERE id = ?9`
       )
-        .bind(safeErr, ts, demoJob.id)
+        .bind(
+          resolvedD1Id,
+          resolvedD1Name,
+          resolvedWorkerName,
+          body.deployed_version ?? null,
+          safeLiveUrl,
+          safeAdminSetupUrl,
+          resolvedRunUrl,
+          ts,
+          dep.id
+        )
         .run();
+
+      await writeLog(c, dep.id, 'success', 'deploy', `Provisioning completed. Site live at ${safeLiveUrl}.`);
+    } else {
+      await c.env.MASTER_DB.prepare(
+        `UPDATE deployments
+         SET status = 'failed',
+             last_error = ?1,
+             github_run_url = COALESCE(?2, github_run_url),
+             job_token_hash = NULL,
+             updated_at = ?3
+         WHERE id = ?4`
+      )
+        .bind(resolvedError, resolvedRunUrl, ts, dep.id)
+        .run();
+
+      await writeLog(c, dep.id, 'error', 'deploy', `Provisioning failed: ${resolvedError}`);
     }
 
-    return c.json({ ok: true, demo_url: finalDemoUrl });
+    return c.json({ ok: true, status: isSucceeded ? 'live' : 'failed', live_url: safeLiveUrl });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    return c.json({ error: `Failed to process deploy completion: ${message}` }, 500);
   }
-
-  const dep = await c.env.MASTER_DB.prepare(
-    `SELECT id, job_token_hash, job_token_expires, domain_normalized FROM deployments WHERE id = ?1 LIMIT 1`
-  )
-    .bind(body.deployment_id)
-    .first<{
-      id: string;
-      job_token_hash: string | null;
-      job_token_expires: string | null;
-      domain_normalized: string;
-    }>();
-
-  if (!dep || !dep.job_token_hash || !timingSafeEqual(providedHash, dep.job_token_hash)) {
-    return c.json({ error: 'Unauthorized callback.' }, 403);
-  }
-  if (!dep.job_token_expires || Date.now() > Date.parse(dep.job_token_expires)) {
-    return c.json({ error: 'Callback job token has expired.' }, 401);
-  }
-
-  const safeLiveUrl =
-    body.live_url && body.live_url.startsWith('https://')
-      ? body.live_url
-      : `https://${dep.domain_normalized}`;
-  const safeAdminSetupUrl =
-    body.admin_setup_url && body.admin_setup_url.startsWith('https://')
-      ? body.admin_setup_url
-      : null;
-
-  const ts = nowIso();
-  if (body.success) {
-    await c.env.MASTER_DB.prepare(
-      `UPDATE deployments
-       SET status = 'live',
-           client_d1_id = COALESCE(?1, client_d1_id),
-           client_d1_name = COALESCE(?2, client_d1_name),
-           client_worker_name = COALESCE(?3, client_worker_name),
-           deployed_version = COALESCE(?4, deployed_version),
-           live_url = ?5,
-           admin_setup_url = COALESCE(?6, admin_setup_url),
-           github_run_url = COALESCE(?7, github_run_url),
-           job_token_hash = NULL,
-           update_available = 0,
-           last_error = NULL,
-           updated_at = ?8
-       WHERE id = ?9`
-    )
-      .bind(
-        body.client_d1_id ?? null,
-        body.client_d1_name ?? null,
-        body.client_worker_name ?? null,
-        body.deployed_version ?? null,
-        safeLiveUrl,
-        safeAdminSetupUrl,
-        body.github_run_url && body.github_run_url.startsWith('https://') ? body.github_run_url : null,
-        ts,
-        dep.id
-      )
-      .run();
-
-    await writeLog(c, dep.id, 'success', 'deploy', `Provisioning completed. Site live at https://${dep.domain_normalized}.`);
-  } else {
-    const safeErr = (body.error_message ?? 'Unknown GitHub Actions error').slice(0, 500);
-    await c.env.MASTER_DB.prepare(
-      `UPDATE deployments
-       SET status = 'failed',
-           last_error = ?1,
-           github_run_url = COALESCE(?2, github_run_url),
-           job_token_hash = NULL,
-           updated_at = ?3
-       WHERE id = ?4`
-    )
-      .bind(safeErr, body.github_run_url ?? null, ts, dep.id)
-      .run();
-
-    await writeLog(c, dep.id, 'error', 'deploy', `Provisioning failed: ${safeErr}`);
-  }
-
-  return c.json({ ok: true });
 });
 
 // ===========================================================================

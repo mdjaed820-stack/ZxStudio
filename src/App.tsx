@@ -47,6 +47,7 @@ export default function App() {
   const [isLiveBackend, setIsLiveBackend] = useState<boolean>(false);
   const adminAuthenticatedRef = useRef<boolean>(false);
   const [orderModalProject, setOrderModalProject] = useState<CatalogProject | null>(null);
+  const [orderModalReleaseId, setOrderModalReleaseId] = useState<string | null>(null);
   const [orderModalOpen, setOrderModalOpen] = useState(false);
   const [supportModalOpen, setSupportModalOpen] = useState(false);
   const [logsDeploymentId, setLogsDeploymentId] = useState<string | null>(null);
@@ -173,8 +174,9 @@ export default function App() {
     }
   };
 
-  const openOrderModal = (project: CatalogProject | null) => {
+  const openOrderModal = (project: CatalogProject | null, releaseId: string | null = null) => {
     setOrderModalProject(project);
+    setOrderModalReleaseId(releaseId);
     setOrderModalOpen(true);
   };
 
@@ -203,7 +205,7 @@ export default function App() {
         <CatalogView
           projects={store.projects}
           deployments={store.deployments}
-          onOrderProject={(proj) => openOrderModal(proj)}
+          onOrderProject={(proj, relId) => openOrderModal(proj, relId ?? null)}
           onGoDashboard={() => navigate('/orders')}
           onGoReleases={() => navigate('/releases')}
         />
@@ -390,6 +392,8 @@ export default function App() {
             onRemoveBrandAsset={store.removeBrandAsset}
             onTestGithubConnection={store.testGithubConnection}
             onLoadGithubRepos={store.loadGithubRepos}
+            onFetchPaymentSettings={store.fetchPaymentSettings}
+            onSavePaymentSettings={store.savePaymentSettings}
             onSaveSettings={store.saveSettings}
             onRunCron={store.runCronMaintenance}
             onExitAdmin={handleAdminLogout}
@@ -413,6 +417,7 @@ export default function App() {
         <OrderModal
           currentUser={store.currentUser}
           project={orderModalProject}
+          initialReleaseId={orderModalReleaseId}
           projects={store.projects}
           settings={store.settings}
           onClose={() => setOrderModalOpen(false)}

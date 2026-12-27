@@ -25,6 +25,7 @@ import {
   Search,
   Settings,
   ShoppingBag,
+  Tag,
   Trash2,
   Upload,
   Users,
@@ -57,7 +58,9 @@ import type {
   GithubRepoOption,
   GithubReposResult,
   GithubTestResult,
+  ProductReleaseDraft,
   SaveSettingsInput,
+  TakaPulsePaymentSettings,
 } from '../lib/controlStore';
 import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
 import { AdminSettingsPanel } from './admin/AdminSettingsPanel';
@@ -153,6 +156,7 @@ interface AdminViewProps {
     github_workflow: string;
     bundle_version: string;
     is_active: boolean;
+    product_releases?: ProductReleaseDraft[];
   }) => Promise<ActionResult> | ActionResult;
   onDeployProjectDemo: (projectId: string) => Promise<DeployDemoResult>;
   onUploadProjectThumbnail: (projectId: string, dataUrl: string) => Promise<ActionResult>;
@@ -184,6 +188,16 @@ interface AdminViewProps {
   onRemoveBrandAsset: (target: 'logo' | 'favicon') => Promise<ActionResult>;
   onTestGithubConnection: (inlineToken?: string) => Promise<GithubTestResult>;
   onLoadGithubRepos: () => Promise<GithubReposResult>;
+  onFetchPaymentSettings: () => Promise<{
+    ok: boolean;
+    settings?: TakaPulsePaymentSettings;
+    error?: string;
+  }>;
+  onSavePaymentSettings: (input: {
+    takapulse_enabled: boolean;
+    takapulse_base_url: string;
+    takapulse_brand_key?: string;
+  }) => Promise<ActionResult & { settings?: TakaPulsePaymentSettings }>;
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
   onRunCron: () => void;
   onExitAdmin?: () => void;
@@ -293,6 +307,8 @@ export function AdminView({
   onRemoveBrandAsset,
   onTestGithubConnection,
   onLoadGithubRepos,
+  onFetchPaymentSettings,
+  onSavePaymentSettings,
   onSaveSettings,
   onRunCron,
   onExitAdmin,
@@ -319,6 +335,7 @@ export function AdminView({
   const [projWorkflow, setProjWorkflow] = useState('provision.yml');
   const [projVersion, setProjVersion] = useState('1.0.0');
   const [projActive, setProjActive] = useState(true);
+  const [projReleases, setProjReleases] = useState<ProductReleaseDraft[]>([]);
   const [projError, setProjError] = useState<string | null>(null);
   const [projSaving, setProjSaving] = useState(false);
 
@@ -570,6 +587,7 @@ export function AdminView({
       setProjWorkflow(settings.github_default_workflow || 'provision.yml');
       setProjVersion('1.0.0');
       setProjActive(true);
+      setProjReleases([]);
     } else {
       setProjName(target.name);
       setProjTagline(target.tagline);
@@ -583,6 +601,17 @@ export function AdminView({
       setProjWorkflow(target.github_workflow);
       setProjVersion(target.bundle_version);
       setProjActive(target.is_active);
+      setProjReleases(
+        (target.product_releases ?? []).map((r) => ({
+          id: r.id,
+          version_label: r.version_label,
+          release_tag: r.release_tag,
+          price_bdt: r.price_bdt,
+          changelog_short: r.changelog_short ?? '',
+          is_latest: Boolean(r.is_latest),
+          is_active: Boolean(r.is_active),
+        }))
+      );
     }
     setEditingProject(target);
   };
@@ -643,6 +672,7 @@ export function AdminView({
         github_workflow: projWorkflow,
         bundle_version: projVersion,
         is_active: projActive,
+        product_releases: projReleases,
       });
       if (!res.ok) {
         setProjError(res.message);
@@ -1561,7 +1591,14 @@ export function AdminView({
                                 )}
                               </td>
                               <td className="py-3.5 px-4 font-mono text-xs text-slate-200 whitespace-nowrap">
-                                v{p.bundle_version}
+                                <div className="flex items-center gap-1.5">
+                                  <span>v{p.bundle_version}</span>
+                                  {(p.product_releases?.length ?? 0) > 0 && (
+                                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/25 text-indigo-300">
+                                      {p.product_releases!.length} ver{p.product_releases!.length === 1 ? '' : 's'}
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                               <td className="py-3.5 px-4 text-xs whitespace-nowrap">
                                 <span className={p.is_active ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
@@ -1685,6 +1722,8 @@ export function AdminView({
               logs={logs}
               deployments={deployments}
               onSaveSettings={onSaveSettings}
+              onFetchPaymentSettings={onFetchPaymentSettings}
+              onSavePaymentSettings={onSavePaymentSettings}
               onUploadBrandAsset={onUploadBrandAsset}
               onRemoveBrandAsset={onRemoveBrandAsset}
               onTestGithubConnection={onTestGithubConnection}
@@ -1732,7 +1771,7 @@ export function AdminView({
           aria-modal="true"
           aria-labelledby="edit-project-title"
         >
-          <div className="w-full sm:max-w-lg awd-surface rounded-t-2xl sm:rounded-2xl max-h-[92vh] overflow-y-auto">
+          <div className="w-full sm:max-w-2xl awd-surface rounded-t-2xl sm:rounded-2xl max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
               <h2 id="edit-project-title" className="text-base font-semibold text-white">
                 {editingProject === 'new' ? 'Add web package' : `Edit ${editingProject.name}`}
@@ -1965,6 +2004,193 @@ export function AdminView({
                     />
                   </div>
                 </div>
+              </div>
+
+              {/* Release Versions & Pricing (Multi-Version Git Tag Selector) */}
+              <div className="rounded-xl bg-[#06080f] border border-white/[0.1] p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                      <Tag className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                      Release Versions &amp; Pricing
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Offer older legacy tags at a lower price alongside your latest release from the same GitHub repo.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProjReleases((prev) => [
+                        ...prev,
+                        {
+                          id: `tmp_${Math.random().toString(36).slice(2, 10)}`,
+                          version_label: prev.length === 0 ? `v${projVersion || '1.0.0'} - Latest` : '',
+                          release_tag: prev.length === 0 ? `v${projVersion || '1.0.0'}` : '',
+                          price_bdt: Math.max(0, Math.round(Number(projPrice) || 0)),
+                          changelog_short: '',
+                          is_latest: prev.length === 0,
+                          is_active: true,
+                        },
+                      ]);
+                    }}
+                    className="h-7 px-2.5 rounded-md border border-indigo-400/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-[11px] font-medium text-indigo-200 inline-flex items-center gap-1 transition-colors"
+                  >
+                    <Plus className="h-3 w-3" aria-hidden="true" />
+                    Add Version
+                  </button>
+                </div>
+
+                {projReleases.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 rounded-lg border border-dashed border-white/[0.08] px-3 py-2.5">
+                    No version tiers configured yet. Buyers will purchase using the base Setup price and default repository branch until you add versions above.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {projReleases.map((rel, idx) => (
+                      <div
+                        key={rel.id ?? `rel_${idx}`}
+                        className="rounded-lg bg-[#0b0c12] border border-white/[0.09] p-3 space-y-2.5"
+                      >
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                          <div className="sm:col-span-5">
+                            <label className="block text-[11px] text-slate-400 mb-1">
+                              Version Label
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={rel.version_label}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setProjReleases((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, version_label: val } : item
+                                  )
+                                );
+                              }}
+                              placeholder="v1.0.0 - Legacy"
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#06080f] border border-white/[0.12] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                          <div className="sm:col-span-4">
+                            <label className="block text-[11px] text-slate-400 mb-1">
+                              Git Tag / Branch
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={rel.release_tag}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setProjReleases((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, release_tag: val } : item
+                                  )
+                                );
+                              }}
+                              placeholder="v1.0.0"
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#06080f] border border-white/[0.12] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                          <div className="sm:col-span-3">
+                            <label className="block text-[11px] text-slate-400 mb-1">
+                              Price (BDT)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              required
+                              value={rel.price_bdt}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setProjReleases((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, price_bdt: Number.isFinite(val) ? val : 0 } : item
+                                  )
+                                );
+                              }}
+                              className="w-full h-9 px-2.5 rounded-lg bg-[#06080f] border border-white/[0.12] text-xs text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                          <input
+                            type="text"
+                            value={rel.changelog_short}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setProjReleases((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, changelog_short: val } : item
+                                )
+                              );
+                            }}
+                            placeholder="Short changelog (e.g. Classic UI, core features)"
+                            aria-label={`Short changelog for version ${idx + 1}`}
+                            className="flex-1 h-8 px-2.5 rounded-lg bg-[#06080f] border border-white/[0.1] text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setProjReleases((prev) =>
+                                  prev.map((item, i) => ({
+                                    ...item,
+                                    is_latest: i === idx,
+                                  }))
+                                );
+                              }}
+                              className={`h-8 px-2.5 rounded-md border text-[11px] font-medium transition-colors ${
+                                rel.is_latest
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                  : 'border-white/[0.1] bg-white/[0.03] text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {rel.is_latest ? 'Latest ✓' : 'Set Latest'}
+                            </button>
+
+                            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={rel.is_active}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setProjReleases((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, is_active: checked } : item
+                                    )
+                                  );
+                                }}
+                                className="h-3.5 w-3.5 rounded border-white/20 bg-[#06080f] text-indigo-600 focus:ring-indigo-500"
+                              />
+                              Active
+                            </label>
+
+                            <button
+                              type="button"
+                              aria-label={`Delete release version ${rel.version_label || idx + 1}`}
+                              onClick={() => {
+                                setProjReleases((prev) => {
+                                  const next = prev.filter((_, i) => i !== idx);
+                                  if (next.length > 0 && !next.some((item) => item.is_latest)) {
+                                    next[0] = { ...next[0], is_latest: true };
+                                  }
+                                  return next;
+                                });
+                              }}
+                              className="h-8 w-8 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-300 text-slate-400 inline-flex items-center justify-center transition-colors"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div>

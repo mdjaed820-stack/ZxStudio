@@ -1,8 +1,10 @@
-import { ArrowRight, Check, CheckCircle2, Copy, ExternalLink, Globe, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { ArrowRight, Check, CheckCircle2, Copy, ExternalLink, Globe, ShieldCheck, Sparkles, Tag, X } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import {
   estimateUsdtFromBdt,
   formatPaymentMethodLabel,
+  getActiveProductReleases,
+  getDefaultProductRelease,
   getPublicPlanLabel,
   isSafeBrandAssetUrl,
   normalizeDomain,
@@ -21,12 +23,14 @@ import { formatBdt } from './StatusText';
 interface OrderModalProps {
   currentUser: Buyer | null;
   project: CatalogProject | null;
+  initialReleaseId?: string | null;
   projects: CatalogProject[];
   settings: SystemSettings;
   onClose: () => void;
   onRequireSignIn?: () => void;
   onSubmitOrder: (input: {
     projectId: string;
+    productReleaseId?: string | null;
     domain: string;
     usePreviewSubdomain?: boolean;
     previewSlug?: string;
@@ -46,6 +50,7 @@ type DomainMode = 'custom' | 'preview';
 export function OrderModal({
   currentUser,
   project,
+  initialReleaseId,
   projects,
   settings,
   onClose,
@@ -56,7 +61,15 @@ export function OrderModal({
   onOrderCreated,
 }: OrderModalProps) {
   const activeProjects = projects.filter((p) => p.is_active);
-  const [selectedId, setSelectedId] = useState(project?.id ?? activeProjects[0]?.id ?? '');
+  const initialProject = project ?? activeProjects[0] ?? null;
+  const [selectedId, setSelectedId] = useState(initialProject?.id ?? '');
+  const [selectedReleaseId, setSelectedReleaseId] = useState<string>(() => {
+    const initialList = getActiveProductReleases(initialProject);
+    if (initialReleaseId && initialList.some((r) => r.id === initialReleaseId)) {
+      return initialReleaseId;
+    }
+    return getDefaultProductRelease(initialProject)?.id ?? '';
+  });
   const [domainMode, setDomainMode] = useState<DomainMode>('custom');
   const [domain, setDomain] = useState('');
   const [previewSlug, setPreviewSlug] = useState('');
@@ -86,10 +99,16 @@ export function OrderModal({
     isFreeInstantAddress: boolean;
     amountBdt: number;
     projectName: string;
+    versionLabel: string | null;
+    releaseTag: string | null;
   } | null>(null);
 
   const currentProject =
     activeProjects.find((p) => p.id === selectedId) ?? project ?? activeProjects[0];
+  const activeReleases = getActiveProductReleases(currentProject);
+  const selectedRelease =
+    activeReleases.find((r) => r.id === selectedReleaseId) ?? getDefaultProductRelease(currentProject);
+  const effectivePriceBdt = selectedRelease ? selectedRelease.price_bdt : (currentProject?.price_bdt ?? 0);
   const isFreeInstantAddress = currentProject?.domain_mode === 'free_subdomain';
   const domainPreview =
     !isFreeInstantAddress && domainMode === 'custom' && domain.trim() ? normalizeDomain(domain) : null;
@@ -115,6 +134,7 @@ export function OrderModal({
     const usePreview = !isFreeInstantAddress && domainMode === 'preview';
     const result = onSubmitOrder({
       projectId: currentProject.id,
+      productReleaseId: selectedRelease?.id ?? null,
       domain: isFreeInstantAddress ? '' : usePreview ? previewSlug : domain,
       usePreviewSubdomain: usePreview,
       previewSlug: usePreview ? previewSlug : undefined,
@@ -142,8 +162,10 @@ export function OrderModal({
         domainNormalized: resolvedDomain,
         isPreviewSubdomain: usePreview,
         isFreeInstantAddress,
-        amountBdt: currentProject.price_bdt,
+        amountBdt: effectivePriceBdt,
         projectName: currentProject.name,
+        versionLabel: selectedRelease?.version_label ?? null,
+        releaseTag: selectedRelease?.release_tag ?? null,
       });
       return;
     }
@@ -227,6 +249,15 @@ export function OrderModal({
                 <span className="text-slate-400">Package</span>
                 <span className="font-medium text-white">{pendingCheckout.projectName}</span>
               </div>
+              {pendingCheckout.versionLabel && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Release version</span>
+                  <span className="font-mono text-indigo-200">
+                    {pendingCheckout.versionLabel}
+                    {pendingCheckout.releaseTag ? ` (${pendingCheckout.releaseTag})` : ''}
+                  </span>
+                </div>
+              )}
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-400">
                   {pendingCheckout.isFreeInstantAddress
@@ -358,19 +389,93 @@ export function OrderModal({
               <select
                 id="order-project"
                 value={currentProject.id}
-                onChange={(e) => setSelectedId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedId(nextId);
+                  const nextProj = activeProjects.find((p) => p.id === nextId) ?? null;
+                  setSelectedReleaseId(getDefaultProductRelease(nextProj)?.id ?? '');
+                }}
                 className="w-full h-11 px-3 rounded-lg bg-[#080A10] border border-white/[0.12] text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
               >
-                {activeProjects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} — {formatBdt(p.price_bdt)} ({getPublicPlanLabel(p.tier_name)})
-                  </option>
-                ))}
+                {activeProjects.map((p) => {
+                  const defRel = getDefaultProductRelease(p);
+                  const optPrice = defRel ? defRel.price_bdt : p.price_bdt;
+                  return (
+                    <option key={p.id} value={p.id}>
+                      {p.name} — {formatBdt(optPrice)} ({getPublicPlanLabel(p.tier_name)})
+                    </option>
+                  );
+                })}
               </select>
               <p className="text-xs text-slate-400 mt-1.5 tabular-nums">
-                Setup {formatBdt(currentProject.price_bdt)} · Renewal {formatBdt(currentProject.renewal_bdt)} / {currentProject.billing_days} days · {getPublicPlanLabel(currentProject.tier_name)}
+                Setup {formatBdt(effectivePriceBdt)} · Renewal {formatBdt(currentProject.renewal_bdt)} / {currentProject.billing_days} days · {getPublicPlanLabel(currentProject.tier_name)}
               </p>
             </div>
+
+            {activeReleases.length > 0 && selectedRelease && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="order-release-version" className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-200">
+                    <Tag className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                    Release version
+                  </label>
+                  <span className="font-mono text-[11px] text-indigo-300">
+                    Tag: {selectedRelease.release_tag}
+                  </span>
+                </div>
+                <div
+                  id="order-release-version"
+                  role="radiogroup"
+                  aria-label="Choose release version"
+                  className="grid grid-cols-1 gap-2"
+                >
+                  {activeReleases.map((rel) => {
+                    const isSelected = rel.id === selectedRelease.id;
+                    return (
+                      <button
+                        key={rel.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => {
+                          setSelectedReleaseId(rel.id);
+                          if (error) setError(null);
+                        }}
+                        className={`w-full rounded-xl border p-3 text-left transition-colors flex items-start justify-between gap-3 ${
+                          isSelected
+                            ? 'border-indigo-500 bg-indigo-500/15 text-white'
+                            : 'border-white/[0.1] bg-[#080A10] text-slate-300 hover:bg-white/[0.04]'
+                        }`}
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-semibold text-white">
+                              {rel.version_label}
+                            </span>
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-slate-300">
+                              {rel.release_tag}
+                            </span>
+                            {rel.is_latest && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                                Latest
+                              </span>
+                            )}
+                          </div>
+                          {rel.changelog_short && (
+                            <p className="text-[11px] text-slate-400 leading-snug">
+                              {rel.changelog_short}
+                            </p>
+                          )}
+                        </div>
+                        <span className="font-display text-sm font-bold text-white tabular-nums shrink-0">
+                          {formatBdt(rel.price_bdt)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Domain Mode: Instant Free Address vs Custom Domain / Preview */}
             {isFreeInstantAddress ? (
@@ -548,7 +653,7 @@ export function OrderModal({
               {mode === 'manual' && (
                 <div className="space-y-3">
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Send <strong className="tabular-nums text-white">{formatBdt(currentProject.price_bdt)}</strong> via{' '}
+                    Send <strong className="tabular-nums text-white">{formatBdt(effectivePriceBdt)}</strong> via{' '}
                     <span className="capitalize text-slate-200">{method}</span> send-money to{' '}
                     <button
                       type="button"

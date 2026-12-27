@@ -17,10 +17,12 @@ export interface DispatchProvisionParams {
   jobToken: string;
   callbackUrl: string;
   d1DatabaseId?: string | null; // Existing D1 UUID preserved on updates (never recreates DB)
+  releaseTag?: string | null;   // Exact Git tag/branch selected by buyer (passed as inputs.release_tag)
 }
 
 const REPO_FORMAT_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const WORKFLOW_FILE_REGEX = /^[A-Za-z0-9_.-]+\.ya?ml$/;
+const RELEASE_TAG_REGEX = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,100}$/;
 
 export async function triggerProvisionWorkflow(params: DispatchProvisionParams): Promise<{ ok: boolean; status: number }> {
   if (!REPO_FORMAT_REGEX.test(params.repo)) {
@@ -47,6 +49,14 @@ export async function triggerProvisionWorkflow(params: DispatchProvisionParams):
 
   if (params.d1DatabaseId && params.d1DatabaseId.trim()) {
     inputs.d1_database_id = params.d1DatabaseId.trim();
+  }
+
+  if (params.releaseTag && params.releaseTag.trim()) {
+    const cleanTag = params.releaseTag.trim();
+    if (!RELEASE_TAG_REGEX.test(cleanTag)) {
+      throw new Error('Invalid release_tag format.');
+    }
+    inputs.release_tag = cleanTag;
   }
 
   const response = await fetch(endpoint, {

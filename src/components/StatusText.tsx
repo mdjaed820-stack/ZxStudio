@@ -12,71 +12,71 @@ export function DeploymentStatusText({ status }: { status: DeploymentStatus }) {
   switch (status) {
     case 'live':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400 whitespace-nowrap">
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 whitespace-nowrap">
+          <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
           Live
         </span>
       );
     case 'provisioning':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-400 whitespace-nowrap">
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-medium text-indigo-300 whitespace-nowrap">
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
           Provisioning
         </span>
       );
     case 'updating':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-300 whitespace-nowrap">
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/35 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-medium text-sky-300 whitespace-nowrap">
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
           Updating
         </span>
       );
     case 'awaiting_ns':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-400 whitespace-nowrap">
-          <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 whitespace-nowrap">
+          <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
           Awaiting NS
         </span>
       );
     case 'payment_submitted':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-400 whitespace-nowrap">
-          <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/35 bg-violet-500/15 px-2.5 py-0.5 text-[11px] font-medium text-violet-300 whitespace-nowrap">
+          <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
           Verify payment
         </span>
       );
     case 'awaiting_payment':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 whitespace-nowrap">
-          <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-slate-300 whitespace-nowrap">
+          <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
           Awaiting payment
         </span>
       );
     case 'suspended':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-400 whitespace-nowrap">
-          <PauseCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5 text-[11px] font-medium text-rose-300 whitespace-nowrap">
+          <PauseCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
           Suspended
         </span>
       );
     case 'suspended_expired':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-400 whitespace-nowrap">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5 text-[11px] font-medium text-rose-300 whitespace-nowrap">
+          <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
           Expired
         </span>
       );
     case 'failed':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-400 whitespace-nowrap">
-          <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-medium text-rose-300 whitespace-nowrap">
+          <XCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
           Failed
         </span>
       );
     case 'cancelled_ns_expired':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 whitespace-nowrap">
-          <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-slate-400 whitespace-nowrap">
+          <XCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
           NS expired
         </span>
       );
@@ -86,13 +86,29 @@ export function DeploymentStatusText({ status }: { status: DeploymentStatus }) {
 export function AccountStatusText({ status }: { status: CfAccountStatus }) {
   switch (status) {
     case 'active':
-      return <span className="text-xs font-medium text-emerald-400 whitespace-nowrap">Active</span>;
+      return (
+        <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 whitespace-nowrap">
+          Active
+        </span>
+      );
     case 'full':
-      return <span className="text-xs font-medium text-indigo-400 whitespace-nowrap">Full (100/100)</span>;
+      return (
+        <span className="inline-flex items-center rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-medium text-indigo-300 whitespace-nowrap">
+          Full (100/100)
+        </span>
+      );
     case 'flagged':
-      return <span className="text-xs font-medium text-amber-400 whitespace-nowrap">Flagged</span>;
+      return (
+        <span className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 whitespace-nowrap">
+          Flagged
+        </span>
+      );
     case 'disabled':
-      return <span className="text-xs font-medium text-slate-400 whitespace-nowrap">Disabled</span>;
+      return (
+        <span className="inline-flex items-center rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-slate-400 whitespace-nowrap">
+          Disabled
+        </span>
+      );
   }
 }
 
