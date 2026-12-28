@@ -2081,6 +2081,7 @@ export function useControlStore() {
       price_bdt: number;
       renewal_bdt: number;
       demo_url: string;
+      release_feed_url?: string;
       thumbnail_url?: string | null;
       github_repo: string;
       github_workflow: string;
@@ -2096,6 +2097,12 @@ export function useControlStore() {
       const validatedDemo = trimmedDemo ? safeHttpsUrl(trimmedDemo) : null;
       if (trimmedDemo && !validatedDemo) {
         return { ok: false, message: 'Demo link must start with https:// or http://.' };
+      }
+
+      const trimmedFeed = (input.release_feed_url ?? '').trim();
+      const validatedFeed = trimmedFeed ? safeHttpsUrl(trimmedFeed) : null;
+      if (trimmedFeed && !validatedFeed) {
+        return { ok: false, message: 'Release feed URL must start with https:// or http://.' };
       }
 
       if (input.thumbnail_url && !isSafeBrandAssetUrl(input.thumbnail_url)) {
@@ -2171,6 +2178,7 @@ export function useControlStore() {
               price_bdt: Math.max(0, Math.round(input.price_bdt)),
               renewal_bdt: Math.max(0, Math.round(input.renewal_bdt)),
               demo_url: validatedDemo,
+              release_feed_url: validatedFeed,
               ...(input.thumbnail_url !== undefined ? { thumbnail_url: input.thumbnail_url } : {}),
               github_repo: input.github_repo.trim(),
               github_workflow: input.github_workflow.trim() || 'provision.yml',
@@ -2231,6 +2239,7 @@ export function useControlStore() {
                   price_bdt: Math.max(0, Math.round(input.price_bdt)),
                   renewal_bdt: Math.max(0, Math.round(input.renewal_bdt)),
                   demo_url: validatedDemo,
+                  release_feed_url: validatedFeed,
                   thumbnail_url: persistedThumb !== undefined ? persistedThumb : p.thumbnail_url,
                   github_repo: input.github_repo.trim(),
                   github_workflow: input.github_workflow.trim() || 'provision.yml',
@@ -2283,6 +2292,7 @@ export function useControlStore() {
             renewal_bdt: Math.max(0, Math.round(input.renewal_bdt)),
             billing_days: 30,
             demo_url: validatedDemo,
+            release_feed_url: validatedFeed,
             thumbnail_url: input.thumbnail_url ?? null,
             github_repo: input.github_repo.trim(),
             github_workflow: input.github_workflow.trim() || 'provision.yml',
@@ -2339,6 +2349,7 @@ export function useControlStore() {
         renewal_bdt: Math.max(0, Math.round(input.renewal_bdt)),
         billing_days: 30,
         demo_url: validatedDemo,
+        release_feed_url: validatedFeed,
         thumbnail_url: input.thumbnail_url ?? null,
         github_repo: input.github_repo.trim(),
         github_workflow: input.github_workflow.trim() || 'provision.yml',

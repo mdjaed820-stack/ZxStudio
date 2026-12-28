@@ -151,6 +151,7 @@ interface AdminViewProps {
     price_bdt: number;
     renewal_bdt: number;
     demo_url: string;
+    release_feed_url?: string;
     thumbnail_url?: string | null;
     github_repo: string;
     github_workflow: string;
@@ -330,6 +331,7 @@ export function AdminView({
   const [projPrice, setProjPrice] = useState('2500');
   const [projRenewal, setProjRenewal] = useState('500');
   const [projDemoUrl, setProjDemoUrl] = useState('');
+  const [projReleaseFeedUrl, setProjReleaseFeedUrl] = useState('');
   const [projThumbUrl, setProjThumbUrl] = useState<string | null>(null);
   const [projRepo, setProjRepo] = useState('');
   const [projWorkflow, setProjWorkflow] = useState('provision.yml');
@@ -582,6 +584,7 @@ export function AdminView({
       setProjPrice('2500');
       setProjRenewal('500');
       setProjDemoUrl('');
+      setProjReleaseFeedUrl('');
       setProjThumbUrl(null);
       setProjRepo(settings.github_org ? `${settings.github_org}/` : '');
       setProjWorkflow(settings.github_default_workflow || 'provision.yml');
@@ -596,6 +599,7 @@ export function AdminView({
       setProjPrice(String(target.price_bdt));
       setProjRenewal(String(target.renewal_bdt));
       setProjDemoUrl(target.demo_url ?? '');
+      setProjReleaseFeedUrl(target.release_feed_url ?? '');
       setProjThumbUrl(target.thumbnail_url ?? null);
       setProjRepo(target.github_repo);
       setProjWorkflow(target.github_workflow);
@@ -667,6 +671,7 @@ export function AdminView({
         price_bdt: Number(projPrice),
         renewal_bdt: Number(projRenewal),
         demo_url: projDemoUrl,
+        release_feed_url: projReleaseFeedUrl,
         thumbnail_url: projThumbUrl,
         github_repo: projRepo,
         github_workflow: projWorkflow,
@@ -1854,6 +1859,23 @@ export function AdminView({
                   placeholder="Optional — leave blank or use 1-click Deploy Demo"
                   className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
+              </div>
+
+              <div>
+                <label htmlFor="proj-release-feed-url" className="block text-xs font-medium text-slate-300 mb-1">
+                  Release Notes Feed URL <span className="text-slate-500 font-normal">(optional · live JSON changelog)</span>
+                </label>
+                <input
+                  id="proj-release-feed-url"
+                  type="url"
+                  value={projReleaseFeedUrl}
+                  onChange={(e) => setProjReleaseFeedUrl(e.target.value)}
+                  placeholder="https://topup.buzz/api/releases"
+                  className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Automatically displays live <span className="font-mono text-slate-400">latest_version</span>, <span className="font-mono text-slate-400">updated_at</span>, and release timeline (5-min cache) on the Updates tab and product details.
+                </p>
               </div>
 
               <div className="grid grid-cols-3 gap-3">

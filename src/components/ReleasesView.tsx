@@ -36,6 +36,7 @@ import {
   MicroBadge,
 } from './MotionPrimitives';
 import { PackagePreview } from './PackagePreview';
+import { ReleaseFeedReader } from './ReleaseFeedReader';
 import { ScrollReveal } from './ScrollReveal';
 import { DeploymentStatusText, formatRelativeDate } from './StatusText';
 
@@ -191,6 +192,7 @@ export function ReleasesView({
     return (
       p.name.toLowerCase().includes(queryClean) ||
       p.bundle_version.toLowerCase().includes(queryClean) ||
+      Boolean(safeHttpsUrl(p.release_feed_url)) ||
       p.releases.some(
         (r) =>
           r.version.toLowerCase().includes(queryClean) ||
@@ -936,18 +938,24 @@ export function ReleasesView({
                     )}
                   </div>
 
-                  {/* Architectural Vertical Release Timeline */}
-                  <ol className="relative ml-2 border-l border-white/[0.1] space-y-6">
-                    {project.releases.map((rel, rIdx) => (
-                      <li key={`${project.id}-${rel.version}`} className="relative pl-6">
-                        <span
-                          aria-hidden="true"
-                          className={`absolute -left-[5.5px] top-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-[#0b0e18] ${
-                            rIdx === 0
-                              ? 'bg-indigo-400 shadow-[0_0_10px_rgba(129,140,248,0.85)]'
-                              : 'bg-slate-600'
-                          }`}
-                        />
+                  {/* Live External Release Notes Feed Reader (5-min cached) */}
+                  {safeHttpsUrl(project.release_feed_url) && (
+                    <ReleaseFeedReader project={project} searchQuery={releaseSearch} />
+                  )}
+
+                  {/* Architectural Vertical Release Timeline (Local Tracked Releases) */}
+                  {project.releases.length > 0 ? (
+                    <ol className="relative ml-2 border-l border-white/[0.1] space-y-6">
+                      {project.releases.map((rel, rIdx) => (
+                        <li key={`${project.id}-${rel.version}`} className="relative pl-6">
+                          <span
+                            aria-hidden="true"
+                            className={`absolute -left-[5.5px] top-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-[#0b0e18] ${
+                              rIdx === 0
+                                ? 'bg-indigo-400 shadow-[0_0_10px_rgba(129,140,248,0.85)]'
+                                : 'bg-slate-600'
+                            }`}
+                          />
 
                         <div className="flex flex-wrap items-baseline justify-between gap-2">
                           <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
@@ -1036,6 +1044,9 @@ export function ReleasesView({
                       </li>
                     ))}
                   </ol>
+                  ) : !safeHttpsUrl(project.release_feed_url) ? (
+                    <ReleaseFeedReader project={project} searchQuery={releaseSearch} />
+                  ) : null}
                 </article>
               </ScrollReveal>
             );

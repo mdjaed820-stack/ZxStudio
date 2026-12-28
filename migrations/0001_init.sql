@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS catalog_projects (
   renewal_bdt        INTEGER NOT NULL CHECK (renewal_bdt >= 0),
   billing_days       INTEGER NOT NULL DEFAULT 30 CHECK (billing_days > 0),
   demo_url           TEXT,
+  release_feed_url   TEXT,
   thumbnail_url      TEXT,
   github_repo        TEXT NOT NULL,
   github_workflow    TEXT NOT NULL DEFAULT 'provision.yml',

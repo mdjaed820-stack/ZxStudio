@@ -54,6 +54,7 @@ import {
   type D1DatabaseLike,
   type D1PreparedLike,
   type DomainMode,
+  type ExternalReleaseFeedItem,
   type HonoAppEnv,
   type LogLevel,
   type LogStage,
@@ -340,6 +341,7 @@ async function ensureSchema(
            renewal_bdt        INTEGER NOT NULL DEFAULT 0 CHECK (renewal_bdt >= 0),
            billing_days       INTEGER NOT NULL DEFAULT 30 CHECK (billing_days > 0),
            demo_url           TEXT,
+           release_feed_url   TEXT,
            thumbnail_url      TEXT,
            github_repo        TEXT NOT NULL DEFAULT '',
            github_workflow    TEXT NOT NULL DEFAULT 'provision.yml',
@@ -568,6 +570,7 @@ async function ensureSchema(
       // catalog_projects
       `ALTER TABLE catalog_projects ADD COLUMN thumbnail_url TEXT`,
       `ALTER TABLE catalog_projects ADD COLUMN demo_url TEXT`,
+      `ALTER TABLE catalog_projects ADD COLUMN release_feed_url TEXT`,
       `ALTER TABLE catalog_projects ADD COLUMN billing_days INTEGER NOT NULL DEFAULT 30`,
       `ALTER TABLE catalog_projects ADD COLUMN github_workflow TEXT NOT NULL DEFAULT 'provision.yml'`,
       `ALTER TABLE catalog_projects ADD COLUMN github_ref TEXT NOT NULL DEFAULT 'main'`,
@@ -2529,7 +2532,7 @@ app.get('/api/catalog', async (c: AppContext) => {
     const [rows, releasesMap, productReleasesMap] = await Promise.all([
       c.env.MASTER_DB.prepare(
         `SELECT id, slug, name, tagline, description, tier_name,
-                price_bdt, renewal_bdt, billing_days, demo_url, thumbnail_url, bundle_version,
+                price_bdt, renewal_bdt, billing_days, demo_url, release_feed_url, thumbnail_url, bundle_version,
                 domain_mode, features_json, release_notes_json, is_active, created_at, updated_at
          FROM catalog_projects
          WHERE is_active = 1
@@ -2545,6 +2548,8 @@ app.get('/api/catalog', async (c: AppContext) => {
       const prodRels = productReleasesMap.get(pid) ?? [];
       return {
         ...r,
+        release_feed_url:
+          typeof r.release_feed_url === 'string' ? safeHttpsUrl(r.release_feed_url) : null,
         thumbnail_url:
           typeof r.thumbnail_url === 'string' && isSafeBrandAssetUrl(r.thumbnail_url)
             ? r.thumbnail_url
@@ -2559,6 +2564,211 @@ app.get('/api/catalog', async (c: AppContext) => {
     return c.json({ projects });
   } catch {
     return c.json({ projects: [] });
+  }
+});
+
+function isPublicReleaseFeedUrl(rawUrl: string | null | undefined): string | null {
+  const verified = safeHttpsUrl(rawUrl);
+  if (!verified) return null;
+  try {
+    const parsed = new URL(verified);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeExternalReleaseFeed(
+  raw: unknown,
+  feedUrl: string
+): {
+  latest_version: string | null;
+  updated_at: string | null;
+  releases: ExternalReleaseFeedItem[];
+} {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawList = Array.isArray(raw)
+    ? raw
+    : Array.isArray(obj.releases)
+      ? obj.releases
+      : Array.isArray(obj.items)
+        ? obj.items
+        : [];
+
+  const releases: ExternalReleaseFeedItem[] = [];
+  for (const entry of rawList.slice(0, 50)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const e = entry as Record<string, unknown>;
+    const version = String(e.version ?? e.tag ?? e.release ?? '').trim().replace(/^v/i, '');
+    const title = String(e.title ?? e.name ?? (version ? `Release v${version}` : 'Update')).trim();
+    if (!version && !title) continue;
+
+    const rawChanges = Array.isArray(e.changes)
+      ? e.changes
+      : Array.isArray(e.highlights)
+        ? e.highlights
+        : Array.isArray(e.notes)
+          ? e.notes
+          : typeof e.release_notes === 'string'
+            ? e.release_notes.split('\n')
+            : [];
+
+    const changes = rawChanges
+      .map((line) => String(line ?? '').trim())
+      .filter(Boolean)
+      .slice(0, 30);
+
+    releases.push({
+      version: version || '0.0.0',
+      date:
+        typeof e.date === 'string'
+          ? e.date.trim()
+          : typeof e.released_at === 'string'
+            ? e.released_at.trim()
+            : null,
+      title,
+      summary:
+        typeof e.summary === 'string'
+          ? e.summary.trim()
+          : typeof e.description === 'string'
+            ? e.description.trim()
+            : null,
+      badge: typeof e.badge === 'string' ? e.badge.trim() : null,
+      theme_version: typeof e.theme_version === 'string' ? e.theme_version.trim() : null,
+      changes,
+      breaking: Boolean(e.breaking),
+      d1_migration_required: Boolean(e.d1_migration_required),
+    });
+  }
+
+  const latestRaw =
+    typeof obj.latest_version === 'string'
+      ? obj.latest_version.trim()
+      : releases[0]?.version ?? null;
+  const updatedRaw =
+    typeof obj.updated_at === 'string'
+      ? obj.updated_at.trim()
+      : releases[0]?.date ?? null;
+
+  void feedUrl;
+  return {
+    latest_version: latestRaw ? latestRaw.replace(/^v/i, '') : null,
+    updated_at: updatedRaw,
+    releases,
+  };
+}
+
+// GET /api/public/release-feed/:projectId — Server-side 5-minute cached live release feed reader
+app.get('/api/public/release-feed/:projectId', async (c: AppContext) => {
+  const projectKey = (c.req.param('projectId') ?? '').trim();
+  const bypassCache = c.req.query('refresh') === '1';
+  if (!projectKey) {
+    return c.json({ configured: false, ok: false, error: 'Project ID is required.' }, 400);
+  }
+
+  await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
+  const row = await c.env.MASTER_DB.prepare(
+    `SELECT id, slug, release_feed_url
+     FROM catalog_projects
+     WHERE id = ?1 OR slug = ?1
+     LIMIT 1`
+  )
+    .bind(projectKey)
+    .first<{ id: string; slug: string; release_feed_url: string | null }>();
+
+  if (!row) {
+    return c.json({ configured: false, ok: false, error: 'Product not found.' }, 404);
+  }
+
+  const feedUrl = isPublicReleaseFeedUrl(row.release_feed_url);
+  if (!feedUrl) {
+    c.header('Cache-Control', 'public, max-age=60');
+    return c.json({
+      configured: false,
+      ok: true,
+      feed_url: null,
+      latest_version: null,
+      updated_at: null,
+      releases: [],
+      fetched_at: nowIso(),
+    });
+  }
+
+  try {
+    const upstreamRes = await fetch(feedUrl, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'ZxStudio-ReleaseFeedReader/1.0',
+      },
+      signal: AbortSignal.timeout(6000),
+      ...(bypassCache
+        ? {}
+        : ({ cf: { cacheTtl: 300, cacheEverything: true } } as Record<string, unknown>)),
+    });
+
+    if (!upstreamRes.ok) {
+      return c.json(
+        {
+          configured: true,
+          ok: false,
+          feed_url: feedUrl,
+          latest_version: null,
+          updated_at: null,
+          releases: [],
+          fetched_at: nowIso(),
+          error: `Upstream release feed responded with HTTP ${upstreamRes.status}.`,
+        },
+        502
+      );
+    }
+
+    const rawJson = (await upstreamRes.json()) as unknown;
+    const normalized = normalizeExternalReleaseFeed(rawJson, feedUrl);
+
+    c.header(
+      'Cache-Control',
+      bypassCache ? 'no-cache' : 'public, max-age=300, stale-while-revalidate=60'
+    );
+    return c.json({
+      configured: true,
+      ok: true,
+      feed_url: feedUrl,
+      latest_version: normalized.latest_version,
+      updated_at: normalized.updated_at,
+      releases: normalized.releases,
+      fetched_at: nowIso(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Feed request timed out or failed.';
+    return c.json(
+      {
+        configured: true,
+        ok: false,
+        feed_url: feedUrl,
+        latest_version: null,
+        updated_at: null,
+        releases: [],
+        fetched_at: nowIso(),
+        error: `Release feed is temporarily unreachable (${msg.slice(0, 120)}).`,
+      },
+      502
+    );
   }
 });
 
@@ -3643,6 +3853,8 @@ app.get('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
       const prodRels = productReleasesMap.get(pid) ?? [];
       return {
         ...r,
+        release_feed_url:
+          typeof r.release_feed_url === 'string' ? safeHttpsUrl(r.release_feed_url) : null,
         thumbnail_url:
           typeof r.thumbnail_url === 'string' && isSafeBrandAssetUrl(r.thumbnail_url)
             ? r.thumbnail_url
@@ -3670,6 +3882,7 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
     renewal_bdt?: number;
     billing_days?: number;
     demo_url?: string | null;
+    release_feed_url?: string | null;
     thumbnail_url?: string | null;
     github_repo?: string;
     github_workflow?: string;
@@ -3695,6 +3908,14 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
     return c.json({ error: 'demo_url must be a valid http(s) URL.' }, 400);
   }
 
+  const verifiedFeedUrl =
+    body.release_feed_url && body.release_feed_url.trim()
+      ? isPublicReleaseFeedUrl(body.release_feed_url)
+      : null;
+  if (body.release_feed_url && body.release_feed_url.trim() && !verifiedFeedUrl) {
+    return c.json({ error: 'release_feed_url must be a valid public http(s) URL.' }, 400);
+  }
+
   let verifiedThumb: string | null = null;
   if (body.thumbnail_url && body.thumbnail_url.trim() !== '') {
     if (!isSafeBrandAssetUrl(body.thumbnail_url)) {
@@ -3712,9 +3933,9 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
   await c.env.MASTER_DB.prepare(
     `INSERT INTO catalog_projects (
        id, slug, name, tagline, description, tier_name, capacity_weight,
-       price_bdt, renewal_bdt, billing_days, demo_url, thumbnail_url, github_repo, github_workflow,
+       price_bdt, renewal_bdt, billing_days, demo_url, release_feed_url, thumbnail_url, github_repo, github_workflow,
        github_ref, bundle_version, domain_mode, features_json, is_active, created_at, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'main', ?15, ?16, ?17, ?18, ?19, ?19)`
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'main', ?16, ?17, ?18, ?19, ?20, ?20)`
   )
     .bind(
       id,
@@ -3728,6 +3949,7 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
       Math.max(0, Math.round(body.renewal_bdt ?? 0)),
       Math.max(1, Math.round(body.billing_days ?? 30)),
       verifiedDemoUrl,
+      verifiedFeedUrl,
       verifiedThumb,
       body.github_repo.trim(),
       (body.github_workflow ?? 'provision.yml').trim(),
@@ -3762,6 +3984,7 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
     price_bdt?: number;
     renewal_bdt?: number;
     demo_url?: string | null;
+    release_feed_url?: string | null;
     thumbnail_url?: string | null;
     github_repo?: string;
     github_workflow?: string;
@@ -3772,9 +3995,16 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
     is_active?: boolean;
   };
 
-  const existing = await c.env.MASTER_DB.prepare(`SELECT id, demo_url, thumbnail_url FROM catalog_projects WHERE id = ?1`)
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, demo_url, release_feed_url, thumbnail_url FROM catalog_projects WHERE id = ?1`
+  )
     .bind(id)
-    .first<{ id: string; demo_url: string | null; thumbnail_url: string | null }>();
+    .first<{
+      id: string;
+      demo_url: string | null;
+      release_feed_url: string | null;
+      thumbnail_url: string | null;
+    }>();
   if (!existing) return c.json({ error: 'Project not found.' }, 404);
 
   if (body.capacity_weight !== undefined && !isValidWeight(body.capacity_weight)) {
@@ -3794,6 +4024,19 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
         return c.json({ error: 'demo_url must be a valid http(s) URL.' }, 400);
       }
       nextDemoUrl = verified;
+    }
+  }
+
+  let nextReleaseFeedUrl: string | null = existing.release_feed_url;
+  if (body.release_feed_url !== undefined) {
+    if (body.release_feed_url === null || body.release_feed_url.trim() === '') {
+      nextReleaseFeedUrl = null;
+    } else {
+      const verified = isPublicReleaseFeedUrl(body.release_feed_url);
+      if (!verified) {
+        return c.json({ error: 'release_feed_url must be a valid public http(s) URL.' }, 400);
+      }
+      nextReleaseFeedUrl = verified;
     }
   }
 
@@ -3836,15 +4079,16 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
          price_bdt = COALESCE(?5, price_bdt),
          renewal_bdt = COALESCE(?6, renewal_bdt),
          demo_url = ?7,
-         thumbnail_url = ?8,
-         github_repo = COALESCE(?9, github_repo),
-         github_workflow = COALESCE(?10, github_workflow),
-         bundle_version = COALESCE(?11, bundle_version),
-         domain_mode = COALESCE(?12, domain_mode),
-         release_notes_json = COALESCE(?13, release_notes_json),
-         is_active = COALESCE(?14, is_active),
-         updated_at = ?15
-     WHERE id = ?16`
+         release_feed_url = ?8,
+         thumbnail_url = ?9,
+         github_repo = COALESCE(?10, github_repo),
+         github_workflow = COALESCE(?11, github_workflow),
+         bundle_version = COALESCE(?12, bundle_version),
+         domain_mode = COALESCE(?13, domain_mode),
+         release_notes_json = COALESCE(?14, release_notes_json),
+         is_active = COALESCE(?15, is_active),
+         updated_at = ?16
+     WHERE id = ?17`
   )
     .bind(
       body.name ?? null,
@@ -3854,6 +4098,7 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
       body.price_bdt !== undefined ? Math.max(0, Math.round(body.price_bdt)) : null,
       body.renewal_bdt !== undefined ? Math.max(0, Math.round(body.renewal_bdt)) : null,
       nextDemoUrl,
+      nextReleaseFeedUrl,
       nextThumbUrl,
       body.github_repo ?? null,
       body.github_workflow ?? null,

@@ -1,4 +1,4 @@
-import { ArrowRight, Check, ExternalLink, Globe, Loader2, Lock, ShieldCheck, Tag } from 'lucide-react';
+import { ArrowRight, Check, ExternalLink, FileText, Globe, Loader2, Lock, ShieldCheck, Tag, X } from 'lucide-react';
 import { useState } from 'react';
 import {
   getActiveProductReleases,
@@ -11,6 +11,7 @@ import {
 } from '../../lib/types';
 import { MicroBadge } from './MotionPrimitives';
 import { PackagePreview } from './PackagePreview';
+import { ReleaseFeedReader } from './ReleaseFeedReader';
 import { ScrollReveal } from './ScrollReveal';
 import { formatBdt } from './StatusText';
 
@@ -35,6 +36,7 @@ export function CatalogView({
 }: CatalogViewProps) {
   const [tierFilter, setTierFilter] = useState<TierFilter>('all');
   const [selectedReleases, setSelectedReleases] = useState<Record<string, string>>({});
+  const [detailProject, setDetailProject] = useState<CatalogProject | null>(null);
 
   const activeProjects = projects.filter((p) => p.is_active);
   const filtered =
@@ -464,7 +466,16 @@ export function CatalogView({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setDetailProject(project)}
+                        aria-label={`View release updates for ${project.name}`}
+                        className="h-11 px-3 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.09] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <FileText className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                        Updates
+                      </button>
                       {demoHref && (
                         <a
                           href={demoHref}
@@ -536,6 +547,121 @@ export function CatalogView({
           </div>
         </section>
       </ScrollReveal>
+
+      {/* Product Details & Live Updates Modal */}
+      {detailProject && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="product-updates-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDetailProject(null);
+          }}
+        >
+          <div className="w-full sm:max-w-2xl rounded-t-2xl sm:rounded-2xl bg-[#0b0c12] border border-white/[0.1] max-h-[90vh] overflow-y-auto shadow-2xl">
+            <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-white/[0.08] sticky top-0 bg-[#0b0c12]/95 backdrop-blur-md z-10">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 id="product-updates-modal-title" className="text-base sm:text-lg font-bold text-white">
+                    {detailProject.name}
+                  </h2>
+                  <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/30 text-indigo-200">
+                    v{detailProject.bundle_version}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-0.5">{detailProject.tagline}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailProject(null)}
+                aria-label="Close product updates dialog"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                {detailProject.description}
+              </p>
+
+              <ReleaseFeedReader project={detailProject} compact />
+
+              {!safeHttpsUrl(detailProject.release_feed_url) && detailProject.releases.length > 0 && (
+                <div className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-3">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    Tracked Releases
+                  </h3>
+                  <ol className="relative ml-2 border-l border-white/[0.1] space-y-4">
+                    {detailProject.releases.map((rel, idx) => (
+                      <li key={`${detailProject.id}-modal-rel-${rel.version}`} className="relative pl-5">
+                        <span
+                          aria-hidden="true"
+                          className={`absolute -left-[5px] top-1.5 h-2 w-2 rounded-full ${
+                            idx === 0 ? 'bg-indigo-400' : 'bg-slate-600'
+                          }`}
+                        />
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <span className="font-mono text-xs font-semibold text-white">
+                            v{rel.version} · {rel.title}
+                          </span>
+                        </div>
+                        {rel.highlights.length > 0 && (
+                          <ul className="mt-1.5 space-y-1 text-xs text-slate-400 list-disc pl-4">
+                            {rel.highlights.map((h) => (
+                              <li key={h}>{h}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDetailProject(null);
+                    onGoReleases();
+                  }}
+                  className="text-xs font-medium text-indigo-300 hover:text-indigo-200 transition-colors"
+                >
+                  Open full Release Notes page →
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDetailProject(null)}
+                    className="h-9 px-3.5 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = detailProject;
+                      const selVer =
+                        getActiveProductReleases(target).find(
+                          (r) => r.id === selectedReleases[target.id]
+                        ) ?? getDefaultProductRelease(target);
+                      setDetailProject(null);
+                      onOrderProject(target, selVer?.id ?? null);
+                    }}
+                    className="awd-btn-primary h-9 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5"
+                  >
+                    Order Package
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
