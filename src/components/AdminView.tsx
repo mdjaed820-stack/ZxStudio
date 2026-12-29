@@ -650,7 +650,9 @@ export function AdminView({
   };
 
   const dedicatedDemoAccount =
-    accounts.find((a) => a.purpose === 'demo' && a.status === 'active') ?? null;
+    accounts.find(
+      (a) => a.purpose === 'demo' && (a.status === 'active' || a.status === 'full')
+    ) ?? null;
 
   const filteredGithubRepos = githubRepos.filter((r) => {
     if (!repoSearch.trim()) return true;
@@ -1071,36 +1073,43 @@ export function AdminView({
                             </span>
                             <div className="flex items-center gap-2 shrink-0 tabular-nums">
                               <span className="font-mono text-slate-300">
-                                {acct.purpose === 'demo' ? 'Demo Only' : `${acct.used_capacity}/${acct.max_capacity}w`}
+                                {acct.purpose === 'demo' ? 'Unlimited Builds' : `${acct.used_capacity}/${acct.max_capacity}w`}
                               </span>
-                              <AccountStatusText status={acct.status} />
+                              <AccountStatusText status={acct.purpose === 'demo' && acct.status === 'full' ? 'active' : acct.status} />
                             </div>
                           </div>
-                          <div className="grid grid-cols-5 gap-1">
-                            {[0, 20, 40, 60, 80].map((slotStart) => {
-                              const fill = Math.max(
-                                0,
-                                Math.min(100, ((acct.used_capacity - slotStart) / 20) * 100)
-                              );
-                              return (
-                                <div
-                                  key={slotStart}
-                                  className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden"
-                                >
+                          {acct.purpose === 'demo' ? (
+                            <div className="flex items-center justify-between text-[11px] text-violet-300/80 font-mono">
+                              <span>Demo web builds: unlimited</span>
+                              <span>∞ quota</span>
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-5 gap-1">
+                              {[0, 20, 40, 60, 80].map((slotStart) => {
+                                const fill = Math.max(
+                                  0,
+                                  Math.min(100, ((acct.used_capacity - slotStart) / 20) * 100)
+                                );
+                                return (
                                   <div
-                                    className={`h-full rounded-full ${
-                                      acct.used_capacity >= 100
-                                        ? 'bg-indigo-500'
-                                        : acct.used_capacity >= 50
-                                          ? 'bg-violet-500'
-                                          : 'bg-emerald-500'
-                                    }`}
-                                    style={{ width: `${fill}%` }}
-                                  />
-                                </div>
-                              );
-                            })}
-                          </div>
+                                    key={slotStart}
+                                    className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden"
+                                  >
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        acct.used_capacity >= 100
+                                          ? 'bg-indigo-500'
+                                          : acct.used_capacity >= 50
+                                            ? 'bg-violet-500'
+                                            : 'bg-emerald-500'
+                                      }`}
+                                      style={{ width: `${fill}%` }}
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
                         </li>
                       ))}
                     </ul>
@@ -1475,7 +1484,7 @@ export function AdminView({
                         {dedicatedDemoAccount.account_subdomain
                           ? ` (*.${dedicatedDemoAccount.account_subdomain}.workers.dev)`
                           : ''}{' '}
-                        — excluded from regular buyer Best-Fit orders.
+                        — unlimited demo web builds, excluded from regular buyer Best-Fit orders.
                       </span>
                     ) : (
                       <span>

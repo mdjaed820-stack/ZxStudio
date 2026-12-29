@@ -538,10 +538,17 @@ export function CfAccountManagerView({
 
                     {/* Dedicated Demo Notice OR 5-Slot Buyer Capacity Meter */}
                     {isDemoAccount ? (
-                      <div className="mt-4 rounded-xl bg-violet-950/30 border border-violet-500/25 p-3.5 text-xs text-violet-200/90 leading-relaxed">
-                        <strong className="text-violet-100">Excluded from Buyer Orders:</strong>{' '}
-                        Best-Fit packing never assigns paid customer deployments here. Used exclusively by 1-click{' '}
-                        <span className="font-medium text-white">Deploy / Refresh Live Demo</span> in Packages &amp; Demos.
+                      <div className="mt-4 rounded-xl bg-violet-950/30 border border-violet-500/25 p-3.5 text-xs text-violet-200/90 leading-relaxed space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-violet-100">Unlimited Demo Web Builds</span>
+                          <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-violet-500/20 border border-violet-400/35 text-violet-100">
+                            Limit: Unlimited
+                          </span>
+                        </div>
+                        <p>
+                          Demo accounts bypass all build count and capacity limits. Best-Fit buyer packing never assigns paid customer deployments here — used exclusively by 1-click{' '}
+                          <span className="font-medium text-white">Deploy / Refresh Live Demo</span> in Packages &amp; Demos.
+                        </p>
                       </div>
                     ) : (
                       <div className="mt-5">

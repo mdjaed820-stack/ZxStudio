@@ -1368,6 +1368,48 @@ export function useControlStore() {
         return { ok: false, message: 'Allocate a Cloudflare pool account first.' };
       }
 
+      const dispatchEndpoint =
+        reason === 'NS verified'
+          ? `/api/admin/deployments/${encodeURIComponent(deploymentId)}/verify-ns`
+          : `/api/admin/deployments/${encodeURIComponent(deploymentId)}/redeploy`;
+      let backendHandled = false;
+      try {
+        const res = await fetch(dispatchEndpoint, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          backendHandled = true;
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            active?: boolean;
+            error?: string;
+            status?: string;
+          };
+          if (!res.ok || data.ok === false) {
+            const errMsg =
+              data.error ??
+              (reason === 'NS verified' && data.active === false
+                ? `Nameservers are not active yet on Cloudflare (status: ${data.status ?? 'pending'}).`
+                : `Provisioning dispatch failed (HTTP ${res.status}).`);
+            const errNow = new Date().toISOString();
+            setState((prev) => ({
+              ...prev,
+              deployments: prev.deployments.map((d) =>
+                d.id === deploymentId ? { ...d, last_error: errMsg, updated_at: errNow } : d
+              ),
+              logs: appendLog(prev.logs, deploymentId, 'error', 'dispatch', errMsg),
+            }));
+            showNotice('error', errMsg);
+            return { ok: false, message: errMsg };
+          }
+        }
+      } catch {
+        // Offline / local preview fallback
+      }
+
       const project = state.projects.find((p) => p.id === target.project_id);
       const targetVersion = project?.bundle_version ?? '1.0.0';
       const rawJobToken = generateJobToken(24);
@@ -1400,11 +1442,15 @@ export function useControlStore() {
           deploymentId,
           'info',
           'dispatch',
-          `${reason} (-> v${targetVersion}): dispatched ${project?.github_workflow ?? 'provision.yml'} with 1-time job_token hash ${jobTokenHash.slice(0, 12)}… (zero CF secrets passed).`
+          `${reason} (-> v${targetVersion}): dispatched ${project?.github_workflow ?? 'provision.yml'} with assigned Cloudflare credentials (CLOUDFLARE_ACCOUNT_ID + redacted CLOUDFLARE_API_TOKEN) and 1-time job_token hash ${jobTokenHash.slice(0, 12)}….`
         ),
       }));
 
       showNotice('info', `${reason === 'Release upgrade' ? 'Upgrading' : 'Provisioning'} ${target.domain} to v${targetVersion}…`);
+
+      if (backendHandled) {
+        return { ok: true, message: 'Provisioning workflow dispatched.' };
+      }
 
       window.setTimeout(() => {
         const doneAt = new Date().toISOString();
@@ -1491,7 +1537,17 @@ export function useControlStore() {
         const ct = (res.headers.get('content-type') ?? '').toLowerCase();
         if (ct.includes('application/json') && !res.ok) {
           const data = (await res.json().catch(() => ({}))) as { error?: string };
-          return { ok: false, message: data.error ?? 'Failed to start site update.' };
+          const errMsg = data.error ?? 'Failed to start site update.';
+          const errNow = new Date().toISOString();
+          setState((prev) => ({
+            ...prev,
+            deployments: prev.deployments.map((d) =>
+              d.id === deploymentId ? { ...d, last_error: errMsg, updated_at: errNow } : d
+            ),
+            logs: appendLog(prev.logs, deploymentId, 'error', 'dispatch', errMsg),
+          }));
+          showNotice('error', errMsg);
+          return { ok: false, message: errMsg };
         }
       } catch {
         // Proceed gracefully if offline
@@ -1525,7 +1581,7 @@ export function useControlStore() {
           deploymentId,
           'info',
           'dispatch',
-          `${source === 'client' ? 'Client-initiated update' : 'Admin push update'} (v${fromVersion} -> v${targetVersion}): dispatched ${project?.github_workflow ?? 'provision.yml'} with 1-time job_token${preservedD1Id ? ` preserving D1 ${preservedD1Id}` : ''} (zero CF secrets passed).`
+          `${source === 'client' ? 'Client-initiated update' : 'Admin push update'} (v${fromVersion} -> v${targetVersion}): dispatched ${project?.github_workflow ?? 'provision.yml'} with assigned Cloudflare credentials (CLOUDFLARE_ACCOUNT_ID + redacted CLOUDFLARE_API_TOKEN) and 1-time job_token${preservedD1Id ? ` preserving D1 ${preservedD1Id}` : ''}.`
         ),
       }));
 

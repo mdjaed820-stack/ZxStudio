@@ -1,6 +1,6 @@
-# Auto Web Delivery — Zero-Leak Provisioning Workflow
+# Auto Web Delivery — Provisioning Workflow
 # Triggered dynamically via `workflow_dispatch` from the Master Control Panel.
-# Never reads CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID from GitHub Secrets.
+# Accepts assigned Cloudflare credentials from dispatch inputs and/or deploy-context.
 # Never hardcodes a Master Panel callback URL.
 
 name: Provision Auto Web Delivery Deployment
@@ -20,6 +20,21 @@ on:
         description: 'Dynamic Master Control Panel HTTPS origin URL'
         required: true
         type: string
+      CLOUDFLARE_API_TOKEN:
+        description: 'Assigned Cloudflare API Token passed by ZxStudio'
+        required: false
+        type: string
+        default: ''
+      CLOUDFLARE_ACCOUNT_ID:
+        description: 'Assigned Cloudflare Account ID passed by ZxStudio'
+        required: false
+        type: string
+        default: ''
+      d1_database_id:
+        description: 'Optional existing D1 Database UUID preserved on updates'
+        required: false
+        type: string
+        default: ''
       release_tag:
         description: 'Optional exact Git tag or branch name to check out and deploy'
         required: false
@@ -55,9 +70,18 @@ jobs:
           DEPLOYMENT_ID: ${{ inputs.deployment_id }}
           JOB_TOKEN: ${{ inputs.job_token }}
           CALLBACK_URL: ${{ inputs.callback_url }}
+          INPUT_CF_API_TOKEN: ${{ inputs.CLOUDFLARE_API_TOKEN }}
+          INPUT_CF_ACCOUNT_ID: ${{ inputs.CLOUDFLARE_ACCOUNT_ID }}
+          INPUT_D1_ID: ${{ inputs.d1_database_id }}
         run: |
           set -euo pipefail
           echo "::add-mask::${JOB_TOKEN}"
+          if [ -n "${INPUT_CF_API_TOKEN:-}" ]; then
+            echo "::add-mask::${INPUT_CF_API_TOKEN}"
+          fi
+          if [ -n "${INPUT_CF_ACCOUNT_ID:-}" ]; then
+            echo "::add-mask::${INPUT_CF_ACCOUNT_ID}"
+          fi
 
           PAYLOAD=$(jq -n --arg id "$DEPLOYMENT_ID" --arg tok "$JOB_TOKEN" '{deployment_id:$id, job_token:$tok}')
           HTTP_BODY=$(mktemp)
@@ -74,12 +98,15 @@ jobs:
             exit 1
           fi
 
-          CF_API_TOKEN=$(jq -r '.cf_api_token // .cloudflare_api_token // empty' "$HTTP_BODY")
-          CF_ACCOUNT_ID=$(jq -r '.cf_account_id // .cloudflare_account_id // empty' "$HTTP_BODY")
+          CTX_CF_API_TOKEN=$(jq -r '.cf_api_token // .cloudflare_api_token // empty' "$HTTP_BODY")
+          CTX_CF_ACCOUNT_ID=$(jq -r '.cf_account_id // .cloudflare_account_id // empty' "$HTTP_BODY")
+          CF_API_TOKEN="${CTX_CF_API_TOKEN:-${INPUT_CF_API_TOKEN:-}}"
+          CF_ACCOUNT_ID="${CTX_CF_ACCOUNT_ID:-${INPUT_CF_ACCOUNT_ID:-}}"
           WORKER_NAME=$(jq -r '.worker_name // .client_worker_name // empty' "$HTTP_BODY")
           CUSTOM_DOMAIN=$(jq -r '.custom_domain // .domain // empty' "$HTTP_BODY")
           D1_NAME=$(jq -r '.d1_database_name // .client_d1_name // empty' "$HTTP_BODY")
-          D1_ID=$(jq -r '.d1_database_id // .client_d1_id // empty' "$HTTP_BODY")
+          CTX_D1_ID=$(jq -r '.d1_database_id // .client_d1_id // empty' "$HTTP_BODY")
+          D1_ID="${CTX_D1_ID:-${INPUT_D1_ID:-}}"
           R2_PREFIX=$(jq -r '.r2_prefix // .master_r2_prefix // empty' "$HTTP_BODY")
           MASTER_R2_BUCKET=$(jq -r '.master_r2_bucket // "zxstudio-assets"' "$HTTP_BODY")
           ADMIN_SETUP_TOKEN=$(jq -r '.admin_setup_token // empty' "$HTTP_BODY")
@@ -92,13 +119,17 @@ jobs:
           fi
 
           # Immediately mask all sensitive credentials before writing to GITHUB_ENV
-          echo "::add-mask::${CF_API_TOKEN}"
-          echo "::add-mask::${CF_ACCOUNT_ID}"
+          if [ -n "$CF_API_TOKEN" ]; then
+            echo "::add-mask::${CF_API_TOKEN}"
+          fi
+          if [ -n "$CF_ACCOUNT_ID" ]; then
+            echo "::add-mask::${CF_ACCOUNT_ID}"
+          fi
           echo "::add-mask::${ADMIN_SETUP_TOKEN}"
 
           if [ -z "$CF_API_TOKEN" ] || [ -z "$CF_ACCOUNT_ID" ] || [ -z "$WORKER_NAME" ] || [ -z "$D1_NAME" ] || [ -z "$R2_PREFIX" ]; then
-            echo "DEPLOY_ERROR=Missing required credentials/fields from deploy-context." >> "$GITHUB_ENV"
-            echo "Missing required fields from deploy-context response." >&2
+            echo "DEPLOY_ERROR=Missing required credentials/fields from deploy-context or dispatch inputs." >> "$GITHUB_ENV"
+            echo "Missing required fields (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, WORKER_NAME, D1_NAME, or R2_PREFIX)." >&2
             exit 1
           fi
 

@@ -2921,23 +2921,28 @@ app.post('/api/client/request-update', async (c: AppContext) => {
     });
   }
 
-  const dispatched = await dispatchDeploymentJob(
-    c,
-    dep.id,
-    `Client-initiated update (${dep.deployed_version ?? 'unknown'} -> v${dep.bundle_version})`,
-    {
-      targetStatus: 'updating',
-      d1DatabaseId: dep.client_d1_id,
-    }
-  );
+  try {
+    const dispatched = await dispatchDeploymentJob(
+      c,
+      dep.id,
+      `Client-initiated update (${dep.deployed_version ?? 'unknown'} -> v${dep.bundle_version})`,
+      {
+        targetStatus: 'updating',
+        d1DatabaseId: dep.client_d1_id,
+      }
+    );
 
-  return c.json({
-    ok: true,
-    deployment_id: dep.id,
-    status: dispatched.status,
-    target_version: dep.bundle_version,
-    d1_database_id: dep.client_d1_id,
-  });
+    return c.json({
+      ok: true,
+      deployment_id: dep.id,
+      status: dispatched.status,
+      target_version: dep.bundle_version,
+      d1_database_id: dep.client_d1_id,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Provisioning dispatch aborted.';
+    return c.json({ ok: false, error: message }, 400);
+  }
 });
 
 // POST /api/orders — Create payment-gated order (custom domain or free preview subdomain) & initiate TakaPulse checkout
@@ -3638,22 +3643,27 @@ async function handleBuyerRequestUpdate(c: AppContext) {
     });
   }
 
-  const dispatched = await dispatchDeploymentJob(
-    c,
-    dep.id,
-    `Buyer-initiated update (${dep.deployed_version ?? 'unknown'} -> v${dep.bundle_version})`,
-    {
-      targetStatus: 'updating',
-      d1DatabaseId: dep.client_d1_id,
-    }
-  );
+  try {
+    const dispatched = await dispatchDeploymentJob(
+      c,
+      dep.id,
+      `Buyer-initiated update (${dep.deployed_version ?? 'unknown'} -> v${dep.bundle_version})`,
+      {
+        targetStatus: 'updating',
+        d1DatabaseId: dep.client_d1_id,
+      }
+    );
 
-  return c.json({
-    ok: true,
-    deployment_id: dep.id,
-    status: dispatched.status,
-    target_version: dep.bundle_version,
-  });
+    return c.json({
+      ok: true,
+      deployment_id: dep.id,
+      status: dispatched.status,
+      target_version: dep.bundle_version,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Provisioning dispatch aborted.';
+    return c.json({ ok: false, error: message }, 400);
+  }
 }
 app.post('/api/buyer/deployments/:id/request-update', verifyBuyerAuth, handleBuyerRequestUpdate);
 app.post('/api/orders/:id/request-update', verifyBuyerAuth, handleBuyerRequestUpdate);
@@ -4397,10 +4407,12 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       return c.json({ ok: false, error: 'Catalog package not found.' }, 404);
     }
 
+    // Demo accounts have unlimited demo web builds (never blocked by capacity/'full' status)
     const demoAccount = await c.env.MASTER_DB.prepare(
       `SELECT * FROM cf_accounts
-       WHERE COALESCE(purpose, 'production') = 'demo' AND status = 'active'
-       ORDER BY updated_at DESC
+       WHERE COALESCE(purpose, 'production') = 'demo'
+         AND status IN ('active', 'full')
+       ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC, updated_at DESC
        LIMIT 1`
     ).first<CfAccountRecord>();
 
@@ -4415,6 +4427,15 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       );
     }
 
+    // Auto-normalize legacy 'full' demo accounts back to 'active' since demo web builds are unlimited
+    if (demoAccount.status === 'full') {
+      await c.env.MASTER_DB.prepare(
+        `UPDATE cf_accounts SET status = 'active', updated_at = ?1 WHERE id = ?2`
+      )
+        .bind(nowIso(), demoAccount.id)
+        .run();
+    }
+
     if (!project.github_repo || !project.github_repo.trim()) {
       return c.json(
         {
@@ -4422,6 +4443,37 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
           error: `Package "${project.name}" is missing a GitHub repository (owner/repo). Edit the package and select a repository first.`,
         },
         400
+      );
+    }
+
+    const recordDemoCredentialFailure = async (errMsg: string) => {
+      try {
+        await c.env.MASTER_DB.prepare(
+          `UPDATE demo_deployments SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE project_id = ?3`
+        )
+          .bind(errMsg.slice(0, 500), nowIso(), project.id)
+          .run();
+      } catch {
+        // Non-fatal if no prior demo_deployments row exists yet
+      }
+      return c.json({ ok: false, error: errMsg }, 400);
+    };
+
+    const cleanDemoCfAccountId = (demoAccount.cf_account_id ?? '').trim();
+    const cleanDemoTokenEnc = (demoAccount.api_token_enc ?? '').trim();
+    if (!cleanDemoCfAccountId && !cleanDemoTokenEnc) {
+      return recordDemoCredentialFailure(
+        `Demo dispatch aborted: Dedicated Demo Account "${demoAccount.label}" is missing both cf_account_id (CLOUDFLARE_ACCOUNT_ID) and api_token_enc (CLOUDFLARE_API_TOKEN).`
+      );
+    }
+    if (!cleanDemoCfAccountId) {
+      return recordDemoCredentialFailure(
+        `Demo dispatch aborted: Dedicated Demo Account "${demoAccount.label}" has an empty cf_account_id (CLOUDFLARE_ACCOUNT_ID).`
+      );
+    }
+    if (!cleanDemoTokenEnc) {
+      return recordDemoCredentialFailure(
+        `Demo dispatch aborted: Dedicated Demo Account "${demoAccount.label}" has an empty api_token_enc (CLOUDFLARE_API_TOKEN).`
       );
     }
 
@@ -4441,20 +4493,22 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
     let rawCfToken: string;
     try {
       const encSecret = await resolveEncryptionSecret(c.env);
-      rawCfToken = await decryptToken(demoAccount.api_token_enc, encSecret);
+      rawCfToken = (await decryptToken(cleanDemoTokenEnc, encSecret)).trim();
     } catch (err) {
-      return c.json(
-        {
-          ok: false,
-          error: `Could not decrypt Dedicated Demo Account token for "${demoAccount.label}": ${
-            err instanceof Error ? err.message : 'decryption failed'
-          }. Re-save the account token in CF Pool Manager.`,
-        },
-        400
+      return recordDemoCredentialFailure(
+        `Demo dispatch aborted: could not decrypt api_token_enc (CLOUDFLARE_API_TOKEN) for Dedicated Demo Account "${demoAccount.label}": ${
+          err instanceof Error ? err.message : 'decryption failed'
+        }. Re-save the account token in CF Pool Manager.`
       );
     }
 
-    const verify = await verifyCloudflareAccount(rawCfToken, demoAccount.cf_account_id);
+    if (!rawCfToken) {
+      return recordDemoCredentialFailure(
+        `Demo dispatch aborted: decrypted CLOUDFLARE_API_TOKEN is empty for Dedicated Demo Account "${demoAccount.label}". Re-save the account token in CF Pool Manager.`
+      );
+    }
+
+    const verify = await verifyCloudflareAccount(rawCfToken, cleanDemoCfAccountId);
     if (!verify.ok) {
       return c.json(
         {
@@ -4604,6 +4658,8 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         deploymentId: demoJobId,
         jobToken,
         callbackUrl: callbackOrigin,
+        cloudflareApiToken: rawCfToken,
+        cloudflareAccountId: cleanDemoCfAccountId,
         d1DatabaseId: existingD1Id,
       });
     } catch (err) {
@@ -4638,12 +4694,14 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
     return c.json({
       ok: true,
       project_id: project.id,
+      is_demo: true,
+      demo_build_limit: 'unlimited',
       demo_url: demoUrl,
       worker_name: workerName,
       demo_account_label: demoAccount.label,
       demo_account_name: verify.account_name ?? demoAccount.label,
       github_dispatched: true,
-      message: `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" (${demoUrl}).`,
+      message: `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" (${demoUrl}) with unlimited demo builds.`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected error during live demo deployment.';
@@ -5515,7 +5573,16 @@ app.get('/api/admin/cf-accounts', verifyAdminAuth, async (c: AppContext) => {
                 created_at DESC`
     ).all<Record<string, unknown>>();
 
-    return c.json({ accounts: rows.results });
+    const accounts = rows.results.map((row) => {
+      const isDemoAcct = row.purpose === 'demo';
+      return {
+        ...row,
+        status: isDemoAcct && row.status === 'full' ? 'active' : row.status,
+        demo_build_limit: isDemoAcct ? 'unlimited' : null,
+      };
+    });
+
+    return c.json({ accounts });
   } catch (err) {
     return c.json(
       {
@@ -5690,7 +5757,16 @@ app.post('/api/admin/cf-accounts', verifyAdminAuth, async (c: AppContext) => {
       )
       .run();
 
-    return c.json({ ok: true, id, token_hint: hint, purpose }, 201);
+    return c.json(
+      {
+        ok: true,
+        id,
+        token_hint: hint,
+        purpose,
+        demo_build_limit: purpose === 'demo' ? 'unlimited' : null,
+      },
+      201
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to save Cloudflare account.';
     if (/UNIQUE constraint failed/i.test(msg)) {
@@ -5724,6 +5800,21 @@ app.patch('/api/admin/cf-accounts/:id', verifyAdminAuth, async (c: AppContext) =
       return c.json({ error: 'Invalid purpose. Use production or demo.' }, 400);
     }
 
+    const existing = await c.env.MASTER_DB.prepare(
+      `SELECT COALESCE(purpose, 'production') AS purpose, status FROM cf_accounts WHERE id = ?1 LIMIT 1`
+    )
+      .bind(id)
+      .first<{ purpose: string; status: string }>();
+
+    const effectivePurpose = body.purpose ?? existing?.purpose ?? 'production';
+    // Demo accounts have unlimited demo web builds and must never be capped/blocked with status='full'
+    let effectiveStatus: string | null = body.status ?? null;
+    if (effectivePurpose === 'demo') {
+      if (effectiveStatus === 'full' || (!effectiveStatus && existing?.status === 'full')) {
+        effectiveStatus = 'active';
+      }
+    }
+
     let nextEncrypted: string | null = null;
     let nextHint: string | null = null;
     if (body.api_token && body.api_token.trim().length > 0) {
@@ -5754,7 +5845,7 @@ app.patch('/api/admin/cf-accounts/:id', verifyAdminAuth, async (c: AppContext) =
         body.cf_account_id?.trim() || null,
         nextEncrypted,
         nextHint,
-        body.status ?? null,
+        effectiveStatus,
         body.purpose ?? null,
         body.notes !== undefined ? body.notes.trim() : null,
         nowIso(),
@@ -5762,7 +5853,11 @@ app.patch('/api/admin/cf-accounts/:id', verifyAdminAuth, async (c: AppContext) =
       )
       .run();
 
-    return c.json({ ok: true, token_hint: nextHint ?? undefined });
+    return c.json({
+      ok: true,
+      token_hint: nextHint ?? undefined,
+      demo_build_limit: effectivePurpose === 'demo' ? 'unlimited' : null,
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to update Cloudflare account.';
     if (/UNIQUE constraint failed/i.test(msg)) {
@@ -6571,20 +6666,26 @@ app.post('/api/admin/deployments/:id/push-update', verifyAdminAuth, async (c: Ap
   if (!row) return c.json({ error: 'Deployment not found.' }, 404);
   if (!row.cf_account_id) return c.json({ error: 'Allocate a Cloudflare pool account first.' }, 409);
 
-  const result = await dispatchDeploymentJob(
-    c,
-    deploymentId,
-    `Admin push update (${row.deployed_version ?? 'initial'} -> v${row.bundle_version})`,
-    {
-      targetStatus: 'updating',
-      d1DatabaseId: row.client_d1_id,
-    }
-  );
-  return c.json({ ...result, target_version: row.bundle_version, d1_database_id: row.client_d1_id });
+  try {
+    const result = await dispatchDeploymentJob(
+      c,
+      deploymentId,
+      `Admin push update (${row.deployed_version ?? 'initial'} -> v${row.bundle_version})`,
+      {
+        targetStatus: 'updating',
+        d1DatabaseId: row.client_d1_id,
+      }
+    );
+    return c.json({ ...result, target_version: row.bundle_version, d1_database_id: row.client_d1_id });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Provisioning dispatch aborted.';
+    return c.json({ ok: false, error: message }, 400);
+  }
 });
 
 /**
- * Helper to generate a 1-time SHA-256 hashed job_token and trigger GitHub Actions.
+ * Helper to generate a 1-time SHA-256 hashed job_token, read assigned Cloudflare credentials,
+ * and trigger GitHub Actions workflow_dispatch with CLOUDFLARE_API_TOKEN & CLOUDFLARE_ACCOUNT_ID.
  */
 async function dispatchDeploymentJob(
   c: AppContext,
@@ -6598,10 +6699,16 @@ async function dispatchDeploymentJob(
 ) {
   const row = await c.env.MASTER_DB.prepare(
     `SELECT d.id, d.domain_normalized, d.status, d.client_d1_id,
+            d.cf_account_id AS assigned_cf_account_row_id,
             d.product_release_id, d.release_tag, d.version_label,
-            p.github_repo, p.github_workflow, p.github_ref
+            p.github_repo, p.github_workflow, p.github_ref,
+            a.id AS pool_account_row_id,
+            a.label AS pool_account_label,
+            a.cf_account_id AS cloudflare_account_id,
+            a.api_token_enc AS cloudflare_api_token_enc
      FROM deployments d
      JOIN catalog_projects p ON p.id = d.project_id
+     LEFT JOIN cf_accounts a ON (a.id = d.cf_account_id OR a.cf_account_id = d.cf_account_id)
      WHERE d.id = ?1 LIMIT 1`
   )
     .bind(deploymentId)
@@ -6610,15 +6717,90 @@ async function dispatchDeploymentJob(
       domain_normalized: string;
       status: string;
       client_d1_id: string | null;
+      assigned_cf_account_row_id: string | null;
       product_release_id: string | null;
       release_tag: string | null;
       version_label: string | null;
       github_repo: string;
       github_workflow: string;
       github_ref: string;
+      pool_account_row_id: string | null;
+      pool_account_label: string | null;
+      cloudflare_account_id: string | null;
+      cloudflare_api_token_enc: string | null;
     }>();
 
   if (!row) throw new Error('Deployment not found.');
+
+  const failDispatch = async (errMsg: string): Promise<never> => {
+    try {
+      await writeLog(c, deploymentId, 'error', 'dispatch', errMsg);
+    } catch {
+      // Non-fatal log failure
+    }
+    try {
+      await c.env.MASTER_DB.prepare(
+        `UPDATE deployments SET last_error = ?1, updated_at = ?2 WHERE id = ?3`
+      )
+        .bind(errMsg.slice(0, 500), nowIso(), deploymentId)
+        .run();
+    } catch {
+      // Non-fatal error persistence failure
+    }
+    throw new Error(errMsg);
+  };
+
+  if (!row.assigned_cf_account_row_id || !row.pool_account_row_id) {
+    await failDispatch(
+      'Dispatch aborted: assigned Cloudflare pool account is missing (deployments.cf_account_id is empty or account record not found). Allocate a Cloudflare account before dispatching.'
+    );
+  }
+
+  const accountLabel = (row.pool_account_label ?? row.pool_account_row_id ?? 'unknown').trim();
+  const cleanCfAccountId = (row.cloudflare_account_id ?? '').trim();
+  const cleanCfTokenEnc = (row.cloudflare_api_token_enc ?? '').trim();
+
+  if (!cleanCfAccountId && !cleanCfTokenEnc) {
+    await failDispatch(
+      `Dispatch aborted: assigned Cloudflare account "${accountLabel}" is missing both cf_account_id (CLOUDFLARE_ACCOUNT_ID) and api_token_enc (CLOUDFLARE_API_TOKEN).`
+    );
+  }
+  if (!cleanCfAccountId) {
+    await failDispatch(
+      `Dispatch aborted: assigned Cloudflare account "${accountLabel}" has an empty cf_account_id (CLOUDFLARE_ACCOUNT_ID).`
+    );
+  }
+  if (!cleanCfTokenEnc) {
+    await failDispatch(
+      `Dispatch aborted: assigned Cloudflare account "${accountLabel}" has an empty api_token_enc (CLOUDFLARE_API_TOKEN).`
+    );
+  }
+
+  let cleanCfApiToken = '';
+  try {
+    const encSecret = await resolveEncryptionSecret(c.env);
+    cleanCfApiToken = (await decryptToken(cleanCfTokenEnc, encSecret)).trim();
+  } catch (err) {
+    await failDispatch(
+      `Dispatch aborted: failed to decrypt api_token_enc (CLOUDFLARE_API_TOKEN) for assigned Cloudflare account "${accountLabel}": ${
+        err instanceof Error ? err.message : 'decryption failed'
+      }. Re-save the API token in CF Pool Manager.`
+    );
+  }
+
+  if (!cleanCfApiToken) {
+    await failDispatch(
+      `Dispatch aborted: decrypted CLOUDFLARE_API_TOKEN is empty for assigned Cloudflare account "${accountLabel}". Re-save the API token in CF Pool Manager.`
+    );
+  }
+
+  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const githubToken = await resolveGithubDispatchToken(c.env, settingsMap);
+  if (!githubToken) {
+    await failDispatch(
+      'Dispatch aborted: GitHub Dispatch Token is not configured. Save a token in Admin -> Settings -> GitHub Integration.'
+    );
+  }
 
   const targetStatus = options?.targetStatus ?? 'provisioning';
   const existingD1Id = options?.d1DatabaseId ?? row.client_d1_id ?? null;
@@ -6640,37 +6822,37 @@ async function dispatchDeploymentJob(
     .bind(jobTokenHash, tokenExpiresAt, targetStatus, nowIso(), deploymentId)
     .run();
 
-  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
-  const githubToken = await resolveGithubDispatchToken(c.env, settingsMap);
-  if (!githubToken) {
-    throw new Error(
-      'GitHub Dispatch Token is not configured. Save a token in Admin -> Settings -> GitHub Integration.'
-    );
-  }
-
   const workflowFile =
     (row.github_workflow && row.github_workflow.trim()) ||
     settingsMap.github_default_workflow ||
     'provision.yml';
   const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
-  await triggerProvisionWorkflow({
-    githubToken,
-    repo: row.github_repo,
-    workflowFile,
-    ref: row.github_ref || 'main',
-    deploymentId,
-    jobToken,
-    callbackUrl: callbackOrigin,
-    d1DatabaseId: existingD1Id,
-    releaseTag: selectedReleaseTag,
-  });
+
+  try {
+    await triggerProvisionWorkflow({
+      githubToken,
+      repo: row.github_repo,
+      workflowFile,
+      ref: row.github_ref || 'main',
+      deploymentId,
+      jobToken,
+      callbackUrl: callbackOrigin,
+      cloudflareApiToken: cleanCfApiToken,
+      cloudflareAccountId: cleanCfAccountId,
+      d1DatabaseId: existingD1Id,
+      releaseTag: selectedReleaseTag,
+    });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'GitHub workflow dispatch rejected.';
+    await failDispatch(`GitHub dispatch failed for ${workflowFile} on ${row.github_repo}: ${errMsg}`);
+  }
 
   await writeLog(
     c,
     deploymentId,
     'info',
     'dispatch',
-    `${reason}: dispatched ${workflowFile}${selectedReleaseTag ? ` (release_tag=${selectedReleaseTag})` : ''} with 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''} (zero CF secrets passed).`
+    `${reason}: dispatched ${workflowFile}${selectedReleaseTag ? ` (release_tag=${selectedReleaseTag})` : ''} with assigned Cloudflare account "${accountLabel}" credentials (CLOUDFLARE_ACCOUNT_ID + redacted CLOUDFLARE_API_TOKEN) and 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''}.`
   );
   return { ok: true, status: targetStatus, release_tag: selectedReleaseTag };
 }
@@ -6705,16 +6887,26 @@ app.post('/api/admin/deployments/:id/verify-ns', verifyAdminAuth, async (c: AppC
     .run();
 
   await writeLog(c, deploymentId, 'success', 'dns', 'Nameservers verified active on Cloudflare.');
-  const dispatched = await dispatchDeploymentJob(c, deploymentId, 'NS verified');
-  return c.json({ ...dispatched, active: true });
+  try {
+    const dispatched = await dispatchDeploymentJob(c, deploymentId, 'NS verified');
+    return c.json({ ...dispatched, active: true });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Provisioning dispatch aborted.';
+    return c.json({ ok: false, active: true, error: message }, 400);
+  }
 });
 
 // POST /api/admin/deployments/:id/redeploy
 app.post('/api/admin/deployments/:id/redeploy', verifyAdminAuth, async (c: AppContext) => {
   const deploymentId = c.req.param('id') ?? '';
   if (!deploymentId) return c.json({ error: 'Deployment ID is required.' }, 400);
-  const result = await dispatchDeploymentJob(c, deploymentId, 'Manual re-deploy');
-  return c.json(result);
+  try {
+    const result = await dispatchDeploymentJob(c, deploymentId, 'Manual re-deploy');
+    return c.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Provisioning dispatch aborted.';
+    return c.json({ ok: false, error: message }, 400);
+  }
 });
 
 // POST /api/admin/deployments/:id/suspend
@@ -7093,6 +7285,7 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
     return c.json({
       deployment_id: record.id,
       is_demo: isDemo,
+      build_limit: isDemo ? 'unlimited' : null,
       // Canonical required fields
       cf_api_token: cfApiToken,
       cf_account_id: cfAccountId,

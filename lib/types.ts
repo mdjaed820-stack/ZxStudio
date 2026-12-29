@@ -114,6 +114,7 @@ export interface CfAccountRecord {
   used_capacity: number;
   status: CfAccountStatus;
   purpose?: CfAccountPurpose;
+  demo_build_limit?: 'unlimited' | null;
   notes?: string | null;
   last_checked_at?: string | null;
   created_at: string;
@@ -559,6 +560,17 @@ export function selectBestFitAccount<
     .sort((a, b) => a.max_capacity - a.used_capacity - (b.max_capacity - b.used_capacity));
 
   return candidates[0] ?? null;
+}
+
+/**
+ * Demo accounts bypass all finite build count / capacity quotas (unlimited demo web builds)
+ * as long as the account is not explicitly disabled or flagged.
+ */
+export function isDemoAccountAvailable(
+  acct: Pick<CfAccountRecord, 'purpose' | 'status'> | null | undefined
+): boolean {
+  if (!acct) return false;
+  return acct.purpose === 'demo' && acct.status !== 'disabled' && acct.status !== 'flagged';
 }
 
 export function getTierLabel(weight: CapacityWeight): string {
