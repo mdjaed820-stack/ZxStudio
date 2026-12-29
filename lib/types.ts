@@ -88,6 +88,10 @@ export interface CatalogProject {
   renewal_bdt: number;
   billing_days: number;
   demo_url: string | null;
+  demo_branded_subdomain?: string | null;
+  demo_managed_domain_id?: string | null;
+  demo_dns_status?: SubdomainDnsStatus | null;
+  demo_dns_error?: string | null;
   release_feed_url?: string | null;
   thumbnail_url?: string | null;
   github_repo: string;
@@ -213,6 +217,7 @@ export interface DeploymentRecord {
   ssl_detail?: string | null;
   branded_subdomain?: string | null;
   cf_dns_record_id?: string | null;
+  managed_domain_id?: string | null;
   subdomain_dns_status?: SubdomainDnsStatus | null;
   subdomain_dns_error?: string | null;
   expires_at: string | null;
@@ -222,6 +227,28 @@ export interface DeploymentRecord {
 
 export type SubdomainDnsStatus = 'live_ssl_active' | 'propagating' | 'dns_error';
 export type SubdomainStatusBadge = 'Live & SSL Active' | 'Propagating' | 'DNS Error';
+
+export interface ManagedDomainRecord {
+  id: string;
+  domain_name: string;
+  zone_id: string;
+  default_cname_target: string;
+  has_dns_api_token: boolean;
+  dns_api_token_hint: string | null;
+  allow_for_demo: boolean;
+  allow_for_reseller: boolean;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicManagedDomainOption {
+  id: string;
+  domain_name: string;
+  allow_for_demo: boolean;
+  allow_for_reseller: boolean;
+  is_active: boolean;
+}
 
 export interface MasterDomainConfig {
   master_domain: string;
@@ -1120,5 +1147,152 @@ export function generateSubdomainLabel(rawPrefix?: string | null, randomSuffix?:
 
   return combined.replace(/-$/, '') || `store-${suffix}`;
 }
+
+// ---------------------------------------------------------------------------
+// Strict Root Domain Protection (Subdomain-Only Enforcement)
+// ---------------------------------------------------------------------------
+
+export const PROTECTED_ROOT_DOMAINS = ['jahid.one'] as const;
+
+export const ROOT_DOMAIN_BLOCKED_ERROR =
+  'Root domain cannot be used directly. Only subdomains are allowed.';
+
+function normalizeRootList(extraManagedRoots?: Iterable<string | null | undefined>): Set<string> {
+  const roots = new Set<string>(PROTECTED_ROOT_DOMAINS);
+  if (extraManagedRoots) {
+    for (const raw of extraManagedRoots) {
+      if (!raw || typeof raw !== 'string') continue;
+      const cleaned = raw
+        .trim()
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .replace(/\/.*$/, '')
+        .replace(/^www\./, '')
+        .replace(/\.+$/, '');
+      if (cleaned) roots.add(cleaned);
+    }
+  }
+  return roots;
+}
+
+export function isProtectedRootDomain(
+  rawHost: string | null | undefined,
+  managedDomainNames?: Iterable<string | null | undefined>
+): boolean {
+  if (!rawHost || typeof rawHost !== 'string') return false;
+  const cleaned = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split('/')[0]
+    ?.split('?')[0]
+    ?.split('#')[0]
+    ?.split(':')[0]
+    ?.replace(/^www\./, '')
+    .replace(/\.+$/, '');
+  if (!cleaned) return false;
+  const protectedRoots = normalizeRootList(managedDomainNames);
+  return protectedRoots.has(cleaned);
+}
+
+export function validateHostAgainstProtectedRoots(
+  rawHost: string,
+  managedDomainNames?: Iterable<string | null | undefined>
+): {
+  valid: boolean;
+  normalized: string;
+  matchedManagedRoot: string | null;
+  subdomainLabel: string | null;
+  error?: string;
+} {
+  const domCheck = normalizeDomain(rawHost);
+  if (!domCheck.valid) {
+    return {
+      valid: false,
+      normalized: '',
+      matchedManagedRoot: null,
+      subdomainLabel: null,
+      error: domCheck.error,
+    };
+  }
+
+  const protectedRoots = normalizeRootList(managedDomainNames);
+  const host = domCheck.normalized;
+
+  if (protectedRoots.has(host)) {
+    return {
+      valid: false,
+      normalized: host,
+      matchedManagedRoot: host,
+      subdomainLabel: null,
+      error: ROOT_DOMAIN_BLOCKED_ERROR,
+    };
+  }
+
+  for (const root of protectedRoots) {
+    if (host.endsWith(`.${root}`)) {
+      const prefix = host.slice(0, -(root.length + 1));
+      if (!prefix || prefix.startsWith('.') || prefix.endsWith('.')) {
+        return {
+          valid: false,
+          normalized: host,
+          matchedManagedRoot: root,
+          subdomainLabel: null,
+          error: ROOT_DOMAIN_BLOCKED_ERROR,
+        };
+      }
+      return {
+        valid: true,
+        normalized: host,
+        matchedManagedRoot: root,
+        subdomainLabel: prefix,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    normalized: host,
+    matchedManagedRoot: null,
+    subdomainLabel: null,
+  };
+}
+
+export function normalizeCustomSubdomainLabel(rawLabel: string): {
+  valid: boolean;
+  label: string;
+  error?: string;
+} {
+  const cleaned = (rawLabel ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
+  if (!cleaned) {
+    return {
+      valid: false,
+      label: '',
+      error: 'Enter a valid subdomain label (letters, numbers, and hyphens).',
+    };
+  }
+  if (cleaned.length < 2 || cleaned.length > 48) {
+    return {
+      valid: false,
+      label: '',
+      error: 'Subdomain prefix must be between 2 and 48 characters.',
+    };
+  }
+  if (cleaned === 'www') {
+    return {
+      valid: false,
+      label: '',
+      error: ROOT_DOMAIN_BLOCKED_ERROR,
+    };
+  }
+  return { valid: true, label: cleaned };
+}
+
 
 

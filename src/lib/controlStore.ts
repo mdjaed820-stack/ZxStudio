@@ -13,9 +13,11 @@ import {
   normalizeCnameTargetHost,
   normalizeDomain,
   normalizePreviewSlug,
+  PROTECTED_ROOT_DOMAINS,
   resolveSafeSupportChannels,
   safeHttpsUrl,
   selectBestFitAccount,
+  validateHostAgainstProtectedRoots,
   validateTrxId,
   type BotIntroButton,
   type BotIntroConfig,
@@ -36,10 +38,12 @@ import {
   type FleetRolloutSiteState,
   type LogLevel,
   type LogStage,
+  type ManagedDomainRecord,
   type MasterDomainConfig,
   type PaymentMethod,
   type PaymentProvider,
   type ProductRelease,
+  type PublicManagedDomainOption,
   type ReleaseEntry,
   type ResellerDeploymentUsage,
   type SubdomainDnsStatus,
@@ -142,9 +146,20 @@ export interface GithubReposResult {
   error?: string;
 }
 
+export interface DeployDemoOptions {
+  domain_mode?: 'auto_subdomain' | 'custom_domain';
+  managed_domain_id?: string | null;
+  subdomain_prefix?: string;
+  custom_domain?: string;
+  demo_ttl_hours?: number;
+}
+
 export interface DeployDemoResult {
   ok: boolean;
   demo_url?: string;
+  branded_subdomain?: string | null;
+  managed_domain_id?: string | null;
+  subdomain_dns_status?: SubdomainDnsStatus | null;
   worker_name?: string;
   demo_account_label?: string;
   github_dispatched?: boolean;
@@ -209,6 +224,28 @@ export interface MasterDomainTestResult {
   error?: string;
 }
 
+export interface CreateManagedDomainInput {
+  domain_name: string;
+  zone_id: string;
+  dns_api_token?: string;
+  copy_token_from_domain_id?: string;
+  default_cname_target?: string;
+  allow_for_demo?: boolean;
+  allow_for_reseller?: boolean;
+  is_active?: boolean;
+}
+
+export interface UpdateManagedDomainInput {
+  domain_name?: string;
+  zone_id?: string;
+  dns_api_token?: string;
+  copy_token_from_domain_id?: string;
+  default_cname_target?: string;
+  allow_for_demo?: boolean;
+  allow_for_reseller?: boolean;
+  is_active?: boolean;
+}
+
 export interface SubdomainDnsCheckResult {
   ok: boolean;
   branded_subdomain?: string | null;
@@ -230,6 +267,11 @@ export function useControlStore() {
   const [usageLoading, setUsageLoading] = useState<boolean>(false);
   const [centralPushResults, setCentralPushResults] = useState<CentralUpdateHostResult[]>([]);
   const [isCentralPushing, setIsCentralPushing] = useState<boolean>(false);
+  const [managedDomains, setManagedDomains] = useState<ManagedDomainRecord[]>([]);
+  const [publicManagedDomains, setPublicManagedDomains] = useState<PublicManagedDomainOption[]>([]);
+  const [protectedRootDomains, setProtectedRootDomains] = useState<string[]>([
+    ...PROTECTED_ROOT_DOMAINS,
+  ]);
 
   // Purge any legacy browser-cached demo/mock state on startup and hydrate live public branding, catalog & session
   useEffect(() => {
@@ -315,6 +357,35 @@ export function useControlStore() {
       .finally(() => {
         if (active) setAuthChecked(true);
       });
+
+    fetch('/api/managed-domains/public', { credentials: 'include' })
+      .then(async (res) => {
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return (await res.json()) as {
+          domains?: PublicManagedDomainOption[];
+          protected_roots?: string[];
+        };
+      })
+      .then((data) => {
+        if (!active || !data) return;
+        if (Array.isArray(data.domains)) {
+          setPublicManagedDomains(data.domains);
+        }
+        const roots = new Set<string>(PROTECTED_ROOT_DOMAINS);
+        if (Array.isArray(data.protected_roots)) {
+          for (const r of data.protected_roots) {
+            if (typeof r === 'string' && r.trim()) roots.add(r.trim().toLowerCase());
+          }
+        }
+        if (Array.isArray(data.domains)) {
+          for (const d of data.domains) {
+            if (d?.domain_name) roots.add(d.domain_name.trim().toLowerCase());
+          }
+        }
+        setProtectedRootDomains(Array.from(roots));
+      })
+      .catch(() => {});
 
     return () => {
       active = false;
@@ -411,7 +482,7 @@ export function useControlStore() {
 
   const refreshAdminData = useCallback(async () => {
     try {
-      const [projRes, relRes, acctRes, depRes, buyerRes, logRes, setRes] = await Promise.all([
+      const [projRes, relRes, acctRes, depRes, buyerRes, logRes, setRes, domRes] = await Promise.all([
         fetch('/api/admin/projects', { credentials: 'include' }),
         fetch('/api/admin/releases', { credentials: 'include' }),
         fetch('/api/admin/cf-accounts', { credentials: 'include' }),
@@ -419,6 +490,7 @@ export function useControlStore() {
         fetch('/api/admin/buyers', { credentials: 'include' }),
         fetch('/api/admin/logs', { credentials: 'include' }),
         fetch('/api/admin/settings', { credentials: 'include' }),
+        fetch('/api/admin/managed-domains', { credentials: 'include' }),
       ]);
 
       const readJson = async <T,>(res: Response): Promise<T | null> => {
@@ -427,17 +499,28 @@ export function useControlStore() {
         return (await res.json().catch(() => null)) as T | null;
       };
 
-      const [projData, relData, acctData, depData, buyerData, logData, setData] = await Promise.all([
-        readJson<{ projects?: CatalogProject[] }>(projRes),
-        readJson<{ releases?: TrackedReleaseRecord[] }>(relRes),
-        readJson<{ accounts?: CfAccountRecord[] }>(acctRes),
-        readJson<{ deployments?: DeploymentRecord[] }>(depRes),
-        readJson<{ buyers?: Buyer[] }>(buyerRes),
-        readJson<{ logs?: DeploymentLog[] }>(logRes),
-        readJson<{
-          settings?: Partial<SystemSettings>;
-        }>(setRes),
-      ]);
+      const [projData, relData, acctData, depData, buyerData, logData, setData, domData] =
+        await Promise.all([
+          readJson<{ projects?: CatalogProject[] }>(projRes),
+          readJson<{ releases?: TrackedReleaseRecord[] }>(relRes),
+          readJson<{ accounts?: CfAccountRecord[] }>(acctRes),
+          readJson<{ deployments?: DeploymentRecord[] }>(depRes),
+          readJson<{ buyers?: Buyer[] }>(buyerRes),
+          readJson<{ logs?: DeploymentLog[] }>(logRes),
+          readJson<{
+            settings?: Partial<SystemSettings>;
+          }>(setRes),
+          readJson<{ domains?: ManagedDomainRecord[] }>(domRes),
+        ]);
+
+      if (Array.isArray(domData?.domains)) {
+        setManagedDomains(domData.domains);
+        const roots = new Set<string>(PROTECTED_ROOT_DOMAINS);
+        for (const d of domData.domains) {
+          if (d?.domain_name) roots.add(d.domain_name.trim().toLowerCase());
+        }
+        setProtectedRootDomains(Array.from(roots));
+      }
 
       setState((prev) => {
         const nextReleases = Array.isArray(relData?.releases)
@@ -562,6 +645,13 @@ export function useControlStore() {
         const domainCheck = normalizeDomain(input.domain);
         if (!domainCheck.valid) {
           return { ok: false, message: domainCheck.error ?? 'Invalid domain.' };
+        }
+        const rootGuard = validateHostAgainstProtectedRoots(
+          domainCheck.normalized,
+          protectedRootDomains
+        );
+        if (!rootGuard.valid) {
+          return { ok: false, message: rootGuard.error };
         }
         normalizedDomain = domainCheck.normalized;
       }
@@ -746,6 +836,7 @@ export function useControlStore() {
     },
     [
       currentUser,
+      protectedRootDomains,
       state.deployments,
       state.projects,
       state.settings.takapulse_gateway_url,
@@ -919,6 +1010,14 @@ export function useControlStore() {
         return { ok: false, message: domainCheck.error ?? 'Enter a valid custom domain.' };
       }
 
+      const rootGuard = validateHostAgainstProtectedRoots(
+        domainCheck.normalized,
+        protectedRootDomains
+      );
+      if (!rootGuard.valid) {
+        return { ok: false, message: rootGuard.error };
+      }
+
       const duplicate = state.deployments.find(
         (d) =>
           d.id !== deploymentId &&
@@ -1001,7 +1100,14 @@ export function useControlStore() {
         zoneId,
       };
     },
-    [state.deployments, state.settings.ns_deadline_hours, refreshAdminData, refreshBuyerOrders, showNotice]
+    [
+      protectedRootDomains,
+      state.deployments,
+      state.settings.ns_deadline_hours,
+      refreshAdminData,
+      refreshBuyerOrders,
+      showNotice,
+    ]
   );
 
   const removeCustomDomain = useCallback(
@@ -3698,18 +3804,42 @@ export function useControlStore() {
   }, []);
 
   const deployProjectDemo = useCallback(
-    async (projectId: string): Promise<DeployDemoResult> => {
+    async (projectId: string, options?: DeployDemoOptions): Promise<DeployDemoResult> => {
+      if (options?.domain_mode === 'custom_domain') {
+        const rawCustom = (options.custom_domain ?? '').trim();
+        if (!rawCustom) {
+          return { ok: false, message: 'Enter a custom domain or subdomain for the demo build.' };
+        }
+        const rootGuard = validateHostAgainstProtectedRoots(rawCustom, protectedRootDomains);
+        if (!rootGuard.valid) {
+          return { ok: false, message: rootGuard.error };
+        }
+      }
+
       try {
         const res = await fetch(`/api/admin/projects/${encodeURIComponent(projectId)}/deploy-demo`, {
           method: 'POST',
           credentials: 'include',
-          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            domain_mode: options?.domain_mode ?? 'auto_subdomain',
+            managed_domain_id: options?.managed_domain_id || undefined,
+            subdomain_prefix: options?.subdomain_prefix?.trim() || undefined,
+            custom_domain: options?.custom_domain?.trim() || undefined,
+            demo_ttl_hours: options?.demo_ttl_hours,
+          }),
         });
         const ct = (res.headers.get('content-type') ?? '').toLowerCase();
         if (ct.includes('application/json')) {
           const data = (await res.json().catch(() => ({}))) as {
             ok?: boolean;
             demo_url?: string;
+            branded_subdomain?: string | null;
+            managed_domain_id?: string | null;
+            subdomain_dns_status?: SubdomainDnsStatus | null;
             worker_name?: string;
             demo_account_label?: string;
             github_dispatched?: boolean;
@@ -3722,12 +3852,31 @@ export function useControlStore() {
             return { ok: false, message: errMsg };
           }
 
-          if (data.demo_url) {
+          if (data.demo_url || data.branded_subdomain) {
             const now = new Date().toISOString();
             setState((prev) => ({
               ...prev,
               projects: prev.projects.map((p) =>
-                p.id === projectId ? { ...p, demo_url: data.demo_url!, updated_at: now } : p
+                p.id === projectId
+                  ? {
+                      ...p,
+                      demo_url: data.demo_url ?? p.demo_url,
+                      demo_branded_subdomain:
+                        data.branded_subdomain !== undefined
+                          ? data.branded_subdomain
+                          : p.demo_branded_subdomain,
+                      demo_managed_domain_id:
+                        data.managed_domain_id !== undefined
+                          ? data.managed_domain_id
+                          : p.demo_managed_domain_id,
+                      demo_dns_status:
+                        data.subdomain_dns_status !== undefined
+                          ? data.subdomain_dns_status
+                          : p.demo_dns_status,
+                      demo_dns_error: null,
+                      updated_at: now,
+                    }
+                  : p
               ),
             }));
           }
@@ -3741,6 +3890,9 @@ export function useControlStore() {
           return {
             ok: true,
             demo_url: data.demo_url,
+            branded_subdomain: data.branded_subdomain ?? null,
+            managed_domain_id: data.managed_domain_id ?? null,
+            subdomain_dns_status: data.subdomain_dns_status ?? null,
             worker_name: data.worker_name,
             demo_account_label: data.demo_account_label,
             github_dispatched: data.github_dispatched,
@@ -3756,7 +3908,7 @@ export function useControlStore() {
         return { ok: false, message: errMsg };
       }
     },
-    [showNotice]
+    [protectedRootDomains, showNotice]
   );
 
   const saveSettings = useCallback(
@@ -4498,6 +4650,299 @@ export function useControlStore() {
     []
   );
 
+  const syncProtectedRootsFromPool = useCallback((domains: ManagedDomainRecord[]) => {
+    const roots = new Set<string>(PROTECTED_ROOT_DOMAINS);
+    for (const d of domains) {
+      if (d?.domain_name) roots.add(d.domain_name.trim().toLowerCase());
+    }
+    setProtectedRootDomains(Array.from(roots));
+    setPublicManagedDomains(
+      domains
+        .filter((d) => d.is_active && d.has_dns_api_token)
+        .map((d) => ({
+          id: d.id,
+          domain_name: d.domain_name,
+          allow_for_demo: d.allow_for_demo,
+          allow_for_reseller: d.allow_for_reseller,
+        }))
+    );
+  }, []);
+
+  const fetchManagedDomains = useCallback(
+    async (): Promise<{ ok: boolean; domains?: ManagedDomainRecord[]; error?: string }> => {
+      try {
+        const res = await fetch('/api/admin/managed-domains', { credentials: 'include' });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          return { ok: false, error: 'Managed Domains API is unavailable in offline preview.' };
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          domains?: ManagedDomainRecord[];
+          error?: string;
+        };
+        if (!res.ok || !Array.isArray(data.domains)) {
+          return { ok: false, error: data.error ?? 'Failed to load Managed Domains Pool.' };
+        }
+        setManagedDomains(data.domains);
+        syncProtectedRootsFromPool(data.domains);
+        return { ok: true, domains: data.domains };
+      } catch {
+        return { ok: false, error: 'Network error while loading Managed Domains Pool.' };
+      }
+    },
+    [syncProtectedRootsFromPool]
+  );
+
+  const createManagedDomain = useCallback(
+    async (
+      input: CreateManagedDomainInput
+    ): Promise<ActionResult & { domain?: ManagedDomainRecord }> => {
+      const domCheck = normalizeDomain(input.domain_name);
+      if (!domCheck.valid) {
+        return {
+          ok: false,
+          message: domCheck.error ?? 'Enter a valid base domain (e.g., jahid.one).',
+        };
+      }
+      const cleanZoneId = (input.zone_id ?? '').trim();
+      if (!/^[a-fA-F0-9]{16,64}$/.test(cleanZoneId)) {
+        return { ok: false, message: 'Cloudflare Zone ID must be a valid hexadecimal ID.' };
+      }
+      const cnameCheck = normalizeCnameTargetHost(input.default_cname_target);
+      if (!cnameCheck.valid) {
+        return { ok: false, message: cnameCheck.error ?? 'Invalid Default CNAME Target.' };
+      }
+      const rawToken = (input.dns_api_token ?? '').trim();
+      const reuseId = (input.copy_token_from_domain_id ?? '').trim();
+      if (!rawToken && !reuseId) {
+        return {
+          ok: false,
+          message: 'Provide a Cloudflare DNS API Token or select an existing domain to reuse its account token.',
+        };
+      }
+
+      try {
+        const res = await fetch('/api/admin/managed-domains', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            domain_name: domCheck.normalized,
+            zone_id: cleanZoneId,
+            dns_api_token: rawToken || undefined,
+            copy_token_from_domain_id: reuseId || undefined,
+            default_cname_target: cnameCheck.host,
+            allow_for_demo: input.allow_for_demo !== false,
+            allow_for_reseller: input.allow_for_reseller !== false,
+            is_active: input.is_active !== false,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            domain?: ManagedDomainRecord;
+            error?: string;
+          };
+          if (!res.ok || !data.domain) {
+            return { ok: false, message: data.error ?? 'Failed to add domain to pool.' };
+          }
+          setManagedDomains((prev) => {
+            const next = [data.domain!, ...prev.filter((d) => d.id !== data.domain!.id)];
+            syncProtectedRootsFromPool(next);
+            return next;
+          });
+          showNotice('success', `Added ${data.domain.domain_name} to Managed Domains Pool.`);
+          return {
+            ok: true,
+            message: `Added ${data.domain.domain_name} to Managed Domains Pool.`,
+            domain: data.domain,
+          };
+        }
+      } catch {
+        // Offline preview fallback below
+      }
+
+      const now = new Date().toISOString();
+      const source = reuseId ? managedDomains.find((d) => d.id === reuseId) : null;
+      const localRecord: ManagedDomainRecord = {
+        id: makeId('mdom'),
+        domain_name: domCheck.normalized,
+        zone_id: cleanZoneId,
+        default_cname_target: cnameCheck.host,
+        has_dns_api_token: Boolean(rawToken || source?.has_dns_api_token),
+        dns_api_token_hint: rawToken ? getTokenHint(rawToken) : (source?.dns_api_token_hint ?? null),
+        allow_for_demo: input.allow_for_demo !== false,
+        allow_for_reseller: input.allow_for_reseller !== false,
+        is_active: input.is_active !== false,
+        created_at: now,
+        updated_at: now,
+      };
+      setManagedDomains((prev) => {
+        const next = [localRecord, ...prev];
+        syncProtectedRootsFromPool(next);
+        return next;
+      });
+      showNotice('success', `Added ${localRecord.domain_name} to Managed Domains Pool.`);
+      return {
+        ok: true,
+        message: `Added ${localRecord.domain_name} to Managed Domains Pool.`,
+        domain: localRecord,
+      };
+    },
+    [managedDomains, showNotice, syncProtectedRootsFromPool]
+  );
+
+  const updateManagedDomain = useCallback(
+    async (
+      id: string,
+      input: UpdateManagedDomainInput
+    ): Promise<ActionResult & { domain?: ManagedDomainRecord }> => {
+      try {
+        const res = await fetch(`/api/admin/managed-domains/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify(input),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            domain?: ManagedDomainRecord;
+            error?: string;
+          };
+          if (!res.ok || !data.domain) {
+            return { ok: false, message: data.error ?? 'Failed to update managed domain.' };
+          }
+          setManagedDomains((prev) => {
+            const next = prev.map((d) => (d.id === id ? data.domain! : d));
+            syncProtectedRootsFromPool(next);
+            return next;
+          });
+          showNotice('success', `Updated ${data.domain.domain_name}.`);
+          return { ok: true, message: `Updated ${data.domain.domain_name}.`, domain: data.domain };
+        }
+      } catch {
+        // Offline fallback below
+      }
+
+      const now = new Date().toISOString();
+      let updated: ManagedDomainRecord | undefined;
+      setManagedDomains((prev) => {
+        const next = prev.map((d) => {
+          if (d.id !== id) return d;
+          updated = {
+            ...d,
+            domain_name: input.domain_name ? normalizeDomain(input.domain_name).normalized : d.domain_name,
+            zone_id: input.zone_id ?? d.zone_id,
+            default_cname_target: input.default_cname_target ?? d.default_cname_target,
+            allow_for_demo: input.allow_for_demo ?? d.allow_for_demo,
+            allow_for_reseller: input.allow_for_reseller ?? d.allow_for_reseller,
+            is_active: input.is_active ?? d.is_active,
+            updated_at: now,
+          };
+          return updated;
+        });
+        syncProtectedRootsFromPool(next);
+        return next;
+      });
+      return { ok: true, message: 'Managed domain updated.', domain: updated };
+    },
+    [showNotice, syncProtectedRootsFromPool]
+  );
+
+  const deleteManagedDomain = useCallback(
+    async (id: string): Promise<ActionResult> => {
+      try {
+        const res = await fetch(`/api/admin/managed-domains/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? 'Failed to remove managed domain.' };
+          }
+        }
+      } catch {
+        // Offline fallback
+      }
+
+      setManagedDomains((prev) => {
+        const next = prev.filter((d) => d.id !== id);
+        syncProtectedRootsFromPool(next);
+        return next;
+      });
+      showNotice('info', 'Domain removed from Managed Domains Pool.');
+      return { ok: true, message: 'Domain removed from Managed Domains Pool.' };
+    },
+    [showNotice, syncProtectedRootsFromPool]
+  );
+
+  const testManagedDomainConnection = useCallback(
+    async (input: {
+      id?: string;
+      domain_name?: string;
+      zone_id?: string;
+      dns_api_token?: string;
+      copy_token_from_domain_id?: string;
+    }): Promise<MasterDomainTestResult> => {
+      const endpoint = input.id
+        ? `/api/admin/managed-domains/${encodeURIComponent(input.id)}/test`
+        : '/api/admin/managed-domains/test';
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            id: input.id,
+            domain_name: input.domain_name?.trim() || undefined,
+            zone_id: input.zone_id?.trim() || undefined,
+            dns_api_token: input.dns_api_token?.trim() || undefined,
+            copy_token_from_domain_id: input.copy_token_from_domain_id?.trim() || undefined,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          return {
+            ok: false,
+            error: 'Live Cloudflare DNS verification requires the deployed Worker API.',
+          };
+        }
+        const data = (await res.json().catch(() => ({}))) as MasterDomainTestResult;
+        if (!res.ok || !data.ok) {
+          return {
+            ok: false,
+            zone_name: data.zone_name,
+            zone_status: data.zone_status,
+            error: data.error ?? 'Cloudflare DNS connection test failed.',
+          };
+        }
+        return data;
+      } catch {
+        return { ok: false, error: 'Network error while testing Cloudflare DNS connection.' };
+      }
+    },
+    []
+  );
+
   const checkSubdomainDns = useCallback(
     async (deploymentId: string): Promise<SubdomainDnsCheckResult> => {
       try {
@@ -4727,6 +5172,14 @@ export function useControlStore() {
     fetchMasterDomain,
     saveMasterDomain,
     testMasterDomainConnection,
+    managedDomains,
+    publicManagedDomains,
+    protectedRootDomains,
+    fetchManagedDomains,
+    createManagedDomain,
+    updateManagedDomain,
+    deleteManagedDomain,
+    testManagedDomainConnection,
     checkSubdomainDns,
     saveSettings,
     runCronMaintenance,

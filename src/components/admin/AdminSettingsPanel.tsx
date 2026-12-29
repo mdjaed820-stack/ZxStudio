@@ -34,21 +34,22 @@ import {
   type DeploymentLog,
   type DeploymentRecord,
   type LogStage,
-  type MasterDomainConfig,
+  type ManagedDomainRecord,
   type SystemSettings,
 } from '../../../lib/types';
 import type {
   ActionResult,
+  CreateManagedDomainInput,
   GithubTestResult,
   MasterDomainTestResult,
   SaveBotIntroInput,
-  SaveMasterDomainInput,
   SaveSettingsInput,
   TakaPulsePaymentSettings,
+  UpdateManagedDomainInput,
 } from '../../lib/controlStore';
 import { formatRelativeDate } from '../StatusText';
 import { BotIntroSettingsCard } from './BotIntroSettingsCard';
-import { MasterDomainSettingsCard } from './MasterDomainSettingsCard';
+import { ManagedDomainsPoolCard } from './ManagedDomainsPoolCard';
 
 interface AdminSettingsPanelProps {
   settings: SystemSettings;
@@ -75,18 +76,26 @@ interface AdminSettingsPanelProps {
   onSaveBotIntro?: (
     input: SaveBotIntroInput
   ) => Promise<ActionResult & { config?: BotIntroConfig }>;
-  onFetchMasterDomain?: () => Promise<{
+  managedDomains?: ManagedDomainRecord[];
+  onFetchManagedDomains?: () => Promise<{
     ok: boolean;
-    config?: MasterDomainConfig;
+    domains?: ManagedDomainRecord[];
     error?: string;
   }>;
-  onSaveMasterDomain?: (
-    input: SaveMasterDomainInput
-  ) => Promise<ActionResult & { config?: MasterDomainConfig }>;
-  onTestMasterDomain?: (input?: {
-    master_domain?: string;
-    cloudflare_zone_id?: string;
-    cloudflare_dns_api_token?: string;
+  onCreateManagedDomain?: (
+    input: CreateManagedDomainInput
+  ) => Promise<ActionResult & { domain?: ManagedDomainRecord }>;
+  onUpdateManagedDomain?: (
+    id: string,
+    input: UpdateManagedDomainInput
+  ) => Promise<ActionResult & { domain?: ManagedDomainRecord }>;
+  onDeleteManagedDomain?: (id: string) => Promise<ActionResult>;
+  onTestManagedDomain?: (input: {
+    id?: string;
+    domain_name?: string;
+    zone_id?: string;
+    dns_api_token?: string;
+    copy_token_from_domain_id?: string;
   }) => Promise<MasterDomainTestResult>;
   onUploadBrandAsset?: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
   onRemoveBrandAsset?: (target: 'logo' | 'favicon') => Promise<ActionResult>;
@@ -123,9 +132,12 @@ export function AdminSettingsPanel({
   onSavePaymentSettings,
   onFetchBotIntro,
   onSaveBotIntro,
-  onFetchMasterDomain,
-  onSaveMasterDomain,
-  onTestMasterDomain,
+  managedDomains = [],
+  onFetchManagedDomains,
+  onCreateManagedDomain,
+  onUpdateManagedDomain,
+  onDeleteManagedDomain,
+  onTestManagedDomain,
   onUploadBrandAsset,
   onRemoveBrandAsset,
   onTestGithubConnection,
@@ -649,12 +661,14 @@ export function AdminSettingsPanel({
         )}
       </form>
 
-      {/* DEDICATED CLOUDFLARE MASTER DOMAIN CONFIGURATION CARD */}
-      <MasterDomainSettingsCard
-        settings={settings}
-        onFetchMasterDomain={onFetchMasterDomain}
-        onSaveMasterDomain={onSaveMasterDomain}
-        onTestMasterDomain={onTestMasterDomain}
+      {/* DEDICATED CLOUDFLARE MANAGED DOMAINS POOL CARD */}
+      <ManagedDomainsPoolCard
+        managedDomains={managedDomains}
+        onFetchManagedDomains={onFetchManagedDomains}
+        onCreateManagedDomain={onCreateManagedDomain}
+        onUpdateManagedDomain={onUpdateManagedDomain}
+        onDeleteManagedDomain={onDeleteManagedDomain}
+        onTestManagedDomain={onTestManagedDomain}
       />
 
       {/* DEDICATED CUSTOM INTRODUCTION & TELEGRAM BOT BRANDING CARD */}

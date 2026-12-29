@@ -53,10 +53,14 @@ import {
   makeR2Prefix,
   normalizeBotIdSlug,
   normalizeCnameTargetHost,
+  normalizeCustomSubdomainLabel,
   normalizeDomain,
   normalizePreviewSlug,
+  PROTECTED_ROOT_DOMAINS,
   resolveSafeSupportChannels,
+  ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
+  validateHostAgainstProtectedRoots,
   validateTrxId,
   type BotIntroButton,
   type BotIntroConfig,
@@ -72,8 +76,10 @@ import {
   type HonoAppEnv,
   type LogLevel,
   type LogStage,
+  type ManagedDomainRecord,
   type MasterDomainConfig,
   type PaymentMethod,
+  type PublicManagedDomainOption,
   type SubdomainDnsStatus,
   type TierName,
 } from '../lib/types';
@@ -614,6 +620,24 @@ async function ensureSchema(
       )
       .run();
 
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS managed_domains (
+           id                   TEXT PRIMARY KEY,
+           domain_name          TEXT NOT NULL UNIQUE,
+           zone_id              TEXT NOT NULL,
+           dns_api_token_enc    TEXT NOT NULL DEFAULT '',
+           dns_api_token_hint   TEXT,
+           default_cname_target TEXT NOT NULL DEFAULT '',
+           allow_for_demo       INTEGER NOT NULL DEFAULT 1,
+           allow_for_reseller   INTEGER NOT NULL DEFAULT 1,
+           is_active            INTEGER NOT NULL DEFAULT 1,
+           created_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
     // 2. Safely add any missing columns to pre-existing tables (never drops or overwrites data)
     const alterStatements = [
       // cf_accounts
@@ -690,6 +714,7 @@ async function ensureSchema(
       `ALTER TABLE deployments ADD COLUMN ssl_detail TEXT`,
       `ALTER TABLE deployments ADD COLUMN branded_subdomain TEXT`,
       `ALTER TABLE deployments ADD COLUMN cf_dns_record_id TEXT`,
+      `ALTER TABLE deployments ADD COLUMN managed_domain_id TEXT`,
       `ALTER TABLE deployments ADD COLUMN subdomain_dns_status TEXT DEFAULT 'propagating'`,
       `ALTER TABLE deployments ADD COLUMN subdomain_dns_error TEXT`,
       `ALTER TABLE deployments ADD COLUMN expires_at TEXT`,
@@ -701,6 +726,8 @@ async function ensureSchema(
       `ALTER TABLE demo_deployments ADD COLUMN workers_dev_url TEXT NOT NULL DEFAULT ''`,
       `ALTER TABLE demo_deployments ADD COLUMN branded_subdomain TEXT`,
       `ALTER TABLE demo_deployments ADD COLUMN cf_dns_record_id TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN managed_domain_id TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN custom_domain TEXT`,
       `ALTER TABLE demo_deployments ADD COLUMN subdomain_dns_status TEXT DEFAULT 'propagating'`,
       `ALTER TABLE demo_deployments ADD COLUMN subdomain_dns_error TEXT`,
       `ALTER TABLE demo_deployments ADD COLUMN expires_at TEXT`,
@@ -728,10 +755,13 @@ async function ensureSchema(
       `CREATE INDEX IF NOT EXISTS idx_deployments_expiry ON deployments (status, expires_at)`,
       `CREATE INDEX IF NOT EXISTS idx_deployments_account ON deployments (cf_account_id, status)`,
       `CREATE INDEX IF NOT EXISTS idx_deployments_branded_subdomain ON deployments (branded_subdomain)`,
+      `CREATE INDEX IF NOT EXISTS idx_deployments_managed_domain ON deployments (managed_domain_id)`,
       `CREATE INDEX IF NOT EXISTS idx_deploy_logs_dep ON deployment_logs (deployment_id, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_support_tickets_buyer ON support_tickets (buyer_id, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_demo_deployments_project ON demo_deployments (project_id, updated_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_demo_deployments_expires ON demo_deployments (expires_at, status)`,
+      `CREATE INDEX IF NOT EXISTS idx_demo_deployments_managed_domain ON demo_deployments (managed_domain_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_managed_domains_active_flags ON managed_domains (is_active, allow_for_demo, allow_for_reseller)`,
       `CREATE INDEX IF NOT EXISTS idx_reseller_usage_dep_period ON reseller_usage_metrics (deployment_id, period_type, period_key)`,
       `CREATE INDEX IF NOT EXISTS idx_bot_intro_configs_updated ON bot_intro_configs (updated_at DESC)`,
     ];
@@ -1107,45 +1137,340 @@ function serializePublicMasterDomainConfig(
   };
 }
 
+interface ManagedDomainDbRow {
+  id: string;
+  domain_name: string;
+  zone_id: string;
+  dns_api_token_enc: string;
+  dns_api_token_hint: string | null;
+  default_cname_target: string;
+  allow_for_demo: number;
+  allow_for_reseller: number;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ManagedDomainRuntimeRecord extends ManagedDomainRecord {
+  api_token: string;
+  dns_api_token_enc: string;
+}
+
+function serializeManagedDomainRow(row: ManagedDomainDbRow): ManagedDomainRecord {
+  return {
+    id: row.id,
+    domain_name: row.domain_name,
+    zone_id: row.zone_id,
+    default_cname_target: row.default_cname_target || '',
+    has_dns_api_token: Boolean(row.dns_api_token_enc && row.dns_api_token_enc.trim()),
+    dns_api_token_hint: row.dns_api_token_hint ?? null,
+    allow_for_demo: row.allow_for_demo === 1,
+    allow_for_reseller: row.allow_for_reseller === 1,
+    is_active: row.is_active === 1,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+/**
+ * One-time non-destructive migration of legacy single master_domain setting into managed_domains pool.
+ */
+async function ensureLegacyMasterDomainMigrated(env: HonoAppEnv['Bindings']): Promise<void> {
+  if (!env.MASTER_DB) return;
+  try {
+    const countRow = await env.MASTER_DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM managed_domains`
+    ).first<{ cnt: number }>();
+    if ((countRow?.cnt ?? 0) > 0) return;
+
+    const settingsMap = await readSettingsMap(env.MASTER_DB);
+    const legacyDomain = (settingsMap.master_domain || env.MASTER_DOMAIN || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\.$/, '');
+    const legacyZone = (settingsMap.cloudflare_zone_id || env.CLOUDFLARE_ZONE_ID || '').trim();
+    if (!legacyDomain || !legacyZone) return;
+
+    let tokenEnc = (settingsMap.cloudflare_dns_api_token_enc || '').trim();
+    let tokenHint = settingsMap.cloudflare_dns_api_token_hint || null;
+    if (!tokenEnc && env.CLOUDFLARE_DNS_API_TOKEN?.trim()) {
+      const aesSecret = await resolveEncryptionSecret(env);
+      tokenEnc = await encryptToken(env.CLOUDFLARE_DNS_API_TOKEN.trim(), aesSecret);
+      tokenHint = getTokenHint(env.CLOUDFLARE_DNS_API_TOKEN.trim());
+    }
+    const ts = nowIso();
+    await env.MASTER_DB.prepare(
+      `INSERT OR IGNORE INTO managed_domains (
+         id, domain_name, zone_id, dns_api_token_enc, dns_api_token_hint,
+         default_cname_target, allow_for_demo, allow_for_reseller, is_active, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, 1, ?7, ?7)`
+    )
+      .bind(
+        newId('mdom'),
+        legacyDomain,
+        legacyZone,
+        tokenEnc,
+        tokenHint,
+        (settingsMap.default_cname_target || env.DEFAULT_CNAME_TARGET || '').trim().toLowerCase(),
+        ts
+      )
+      .run();
+  } catch {
+    // Non-fatal legacy migration check
+  }
+}
+
+async function hydrateManagedDomainRuntime(
+  env: HonoAppEnv['Bindings'],
+  row: ManagedDomainDbRow
+): Promise<ManagedDomainRuntimeRecord> {
+  let apiToken = (env.CLOUDFLARE_DNS_API_TOKEN ?? '').trim();
+  if (row.dns_api_token_enc && row.dns_api_token_enc.trim()) {
+    try {
+      const aesSecret = await resolveEncryptionSecret(env);
+      const decrypted = (await decryptToken(row.dns_api_token_enc, aesSecret)).trim();
+      if (decrypted) apiToken = decrypted;
+    } catch {
+      // Fallback to env token if decryption fails
+    }
+  }
+  return {
+    ...serializeManagedDomainRow(row),
+    api_token: apiToken,
+    dns_api_token_enc: row.dns_api_token_enc || '',
+  };
+}
+
+async function listManagedDomains(env: HonoAppEnv['Bindings']): Promise<ManagedDomainRecord[]> {
+  if (!env.MASTER_DB) return [];
+  await ensureLegacyMasterDomainMigrated(env);
+  const rows = await env.MASTER_DB.prepare(
+    `SELECT * FROM managed_domains ORDER BY is_active DESC, created_at ASC`
+  ).all<ManagedDomainDbRow>();
+  return rows.results.map(serializeManagedDomainRow);
+}
+
+async function getProtectedManagedRootNames(env: HonoAppEnv['Bindings']): Promise<string[]> {
+  const roots = new Set<string>(PROTECTED_ROOT_DOMAINS);
+  if (env.MASTER_DOMAIN?.trim()) {
+    roots.add(env.MASTER_DOMAIN.trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, ''));
+  }
+  if (!env.MASTER_DB) return Array.from(roots);
+  try {
+    await ensureLegacyMasterDomainMigrated(env);
+    const rows = await env.MASTER_DB.prepare(
+      `SELECT domain_name FROM managed_domains`
+    ).all<{ domain_name: string }>();
+    for (const r of rows.results) {
+      if (r.domain_name) {
+        roots.add(r.domain_name.trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, ''));
+      }
+    }
+    const legacySetting = await env.MASTER_DB.prepare(
+      `SELECT value FROM settings WHERE key = 'master_domain' LIMIT 1`
+    ).first<{ value: string | null }>();
+    if (legacySetting?.value?.trim()) {
+      roots.add(legacySetting.value.trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, ''));
+    }
+  } catch {
+    // Keep built-in protected roots (jahid.one) even on DB error
+  }
+  return Array.from(roots);
+}
+
+async function resolveManagedDomainById(
+  env: HonoAppEnv['Bindings'],
+  managedDomainId: string | null | undefined
+): Promise<ManagedDomainRuntimeRecord | null> {
+  const id = (managedDomainId ?? '').trim();
+  if (!id || !env.MASTER_DB) return null;
+  await ensureLegacyMasterDomainMigrated(env);
+  const row = await env.MASTER_DB.prepare(
+    `SELECT * FROM managed_domains WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<ManagedDomainDbRow>();
+  if (!row) return null;
+  return hydrateManagedDomainRuntime(env, row);
+}
+
+async function resolveManagedDomainByRootName(
+  env: HonoAppEnv['Bindings'],
+  domainName: string | null | undefined
+): Promise<ManagedDomainRuntimeRecord | null> {
+  const clean = (domainName ?? '').trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
+  if (!clean || !env.MASTER_DB) return null;
+  await ensureLegacyMasterDomainMigrated(env);
+  const row = await env.MASTER_DB.prepare(
+    `SELECT * FROM managed_domains WHERE LOWER(domain_name) = ?1 LIMIT 1`
+  )
+    .bind(clean)
+    .first<ManagedDomainDbRow>();
+  if (!row) return null;
+  return hydrateManagedDomainRuntime(env, row);
+}
+
+async function pickActiveManagedDomainForPurpose(
+  env: HonoAppEnv['Bindings'],
+  purpose: 'demo' | 'reseller',
+  preferredDomainId?: string | null
+): Promise<ManagedDomainRuntimeRecord | null> {
+  if (!env.MASTER_DB) return null;
+  await ensureLegacyMasterDomainMigrated(env);
+
+  if (preferredDomainId && preferredDomainId.trim()) {
+    const preferred = await resolveManagedDomainById(env, preferredDomainId.trim());
+    if (
+      preferred &&
+      preferred.is_active &&
+      preferred.api_token &&
+      ((purpose === 'demo' && preferred.allow_for_demo) ||
+        (purpose === 'reseller' && preferred.allow_for_reseller))
+    ) {
+      return preferred;
+    }
+    return null;
+  }
+
+  const sql =
+    purpose === 'demo'
+      ? `SELECT * FROM managed_domains WHERE is_active = 1 AND allow_for_demo = 1 ORDER BY created_at ASC`
+      : `SELECT * FROM managed_domains WHERE is_active = 1 AND allow_for_reseller = 1 ORDER BY created_at ASC`;
+
+  const rows = await env.MASTER_DB.prepare(sql).all<ManagedDomainDbRow>();
+  for (const row of rows.results) {
+    const hydrated = await hydrateManagedDomainRuntime(env, row);
+    if (hydrated.zone_id && hydrated.api_token) {
+      return hydrated;
+    }
+  }
+  return null;
+}
+
 interface ProvisionSubdomainOutcome {
   configured: boolean;
   ok: boolean;
   fqdn: string | null;
   live_url: string | null;
   record_id: string | null;
+  managed_domain_id: string | null;
   dns_status: SubdomainDnsStatus;
   error?: string;
 }
 
 /**
- * Generates a collision-free branded subdomain (e.g. `store-abc12.yourdomain.com`)
+ * Generates (or validates) a collision-free branded subdomain under an active Managed Domain Pool entry
  * and creates a proxied Cloudflare CNAME record (`proxied: true`) so SSL is provisioned automatically.
+ * Enforces strict Root Domain Protection so bare roots like `jahid.one` can never be assigned.
  */
 async function provisionAutomatedBrandedSubdomain(
   env: HonoAppEnv['Bindings'],
   options: {
+    purpose?: 'demo' | 'reseller';
+    managedDomainId?: string | null;
     prefix?: string | null;
+    exactSubdomainLabel?: string | null;
+    exactFqdn?: string | null;
     targetUrlOrHost?: string | null;
     comment?: string;
   }
 ): Promise<ProvisionSubdomainOutcome> {
-  const cfg = await resolveMasterDomainRuntimeConfig(env);
-  if (!cfg.enabled) {
+  const purpose = options.purpose ?? 'reseller';
+  const protectedRoots = await getProtectedManagedRootNames(env);
+
+  let selectedDomain: ManagedDomainRuntimeRecord | null = null;
+  let exactPrefixToUse: string | null = null;
+
+  if (options.exactFqdn && options.exactFqdn.trim()) {
+    const hostCheck = validateHostAgainstProtectedRoots(options.exactFqdn, protectedRoots);
+    if (!hostCheck.valid) {
+      return {
+        configured: true,
+        ok: false,
+        fqdn: null,
+        live_url: null,
+        record_id: null,
+        managed_domain_id: null,
+        dns_status: 'dns_error',
+        error: hostCheck.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
+      };
+    }
+    if (hostCheck.matchedManagedRoot) {
+      selectedDomain = await resolveManagedDomainByRootName(env, hostCheck.matchedManagedRoot);
+      if (!selectedDomain || !selectedDomain.is_active) {
+        return {
+          configured: true,
+          ok: false,
+          fqdn: hostCheck.normalized,
+          live_url: null,
+          record_id: null,
+          managed_domain_id: selectedDomain?.id ?? null,
+          dns_status: 'dns_error',
+          error: `Managed domain "${hostCheck.matchedManagedRoot}" is not active in the Managed Domains Pool.`,
+        };
+      }
+      if (
+        (purpose === 'demo' && !selectedDomain.allow_for_demo) ||
+        (purpose === 'reseller' && !selectedDomain.allow_for_reseller)
+      ) {
+        return {
+          configured: true,
+          ok: false,
+          fqdn: hostCheck.normalized,
+          live_url: null,
+          record_id: null,
+          managed_domain_id: selectedDomain.id,
+          dns_status: 'dns_error',
+          error: `Managed domain "${selectedDomain.domain_name}" is not enabled for ${purpose} builds.`,
+        };
+      }
+      exactPrefixToUse = hostCheck.subdomainLabel;
+    }
+  } else {
+    selectedDomain = await pickActiveManagedDomainForPurpose(
+      env,
+      purpose,
+      options.managedDomainId ?? null
+    );
+  }
+
+  // Fallback to legacy single master domain config if pool is empty and no specific managed domain ID was requested
+  let zoneId = selectedDomain?.zone_id ?? '';
+  let apiToken = selectedDomain?.api_token ?? '';
+  let rootDomain = selectedDomain?.domain_name ?? '';
+  let defaultCnameTarget = selectedDomain?.default_cname_target ?? '';
+  let managedDomainId: string | null = selectedDomain?.id ?? null;
+
+  if (!selectedDomain && !options.managedDomainId) {
+    const legacy = await resolveMasterDomainRuntimeConfig(env);
+    if (legacy.enabled) {
+      zoneId = legacy.cloudflare_zone_id;
+      apiToken = legacy.api_token;
+      rootDomain = legacy.master_domain;
+      defaultCnameTarget = legacy.default_cname_target;
+    }
+  }
+
+  if (!rootDomain || !zoneId || !apiToken) {
     return {
       configured: false,
       ok: false,
       fqdn: null,
       live_url: null,
       record_id: null,
+      managed_domain_id: null,
       dns_status: 'propagating',
+      error: options.managedDomainId
+        ? 'Selected managed domain is inactive or missing Cloudflare DNS credentials.'
+        : undefined,
     };
   }
 
   const rawTarget = (options.targetUrlOrHost ?? '').trim();
   const normalizedTarget = rawTarget
     ? getPublicSiteHost(rawTarget).toLowerCase().replace(/\.$/, '')
-    : cfg.default_cname_target;
-  const cnameTarget = normalizedTarget || cfg.default_cname_target;
+    : defaultCnameTarget;
+  const cnameTarget = normalizedTarget || defaultCnameTarget;
 
   if (!cnameTarget) {
     return {
@@ -1154,36 +1479,102 @@ async function provisionAutomatedBrandedSubdomain(
       fqdn: null,
       live_url: null,
       record_id: null,
+      managed_domain_id: managedDomainId,
       dns_status: 'dns_error',
       error: 'No worker host or Default CNAME Target is available for subdomain routing.',
     };
   }
 
-  // Generate unique subdomain label with D1 collision check
-  let fqdn = `${generateSubdomainLabel(options.prefix)}.${cfg.master_domain}`;
-  if (env.MASTER_DB) {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const candidate = `${generateSubdomainLabel(options.prefix)}.${cfg.master_domain}`;
+  let fqdn = '';
+  const requestedExactLabel = exactPrefixToUse ?? (options.exactSubdomainLabel ?? '').trim();
+  if (requestedExactLabel) {
+    const labelCheck = normalizeCustomSubdomainLabel(requestedExactLabel);
+    if (!labelCheck.valid) {
+      return {
+        configured: true,
+        ok: false,
+        fqdn: null,
+        live_url: null,
+        record_id: null,
+        managed_domain_id: managedDomainId,
+        dns_status: 'dns_error',
+        error: labelCheck.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
+      };
+    }
+    fqdn = `${labelCheck.label}.${rootDomain}`;
+    const finalRootGuard = validateHostAgainstProtectedRoots(fqdn, protectedRoots);
+    if (!finalRootGuard.valid) {
+      return {
+        configured: true,
+        ok: false,
+        fqdn: null,
+        live_url: null,
+        record_id: null,
+        managed_domain_id: managedDomainId,
+        dns_status: 'dns_error',
+        error: finalRootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
+      };
+    }
+    if (env.MASTER_DB) {
       const existingDep = await env.MASTER_DB.prepare(
-        `SELECT id FROM deployments WHERE branded_subdomain = ?1 OR domain_normalized = ?1 LIMIT 1`
+        `SELECT id FROM deployments WHERE (branded_subdomain = ?1 OR domain_normalized = ?1) AND status != 'cancelled_ns_expired' LIMIT 1`
       )
-        .bind(candidate)
+        .bind(fqdn)
         .first<{ id: string }>();
-      const existingDemo = await env.MASTER_DB.prepare(
-        `SELECT id FROM demo_deployments WHERE branded_subdomain = ?1 LIMIT 1`
-      )
-        .bind(candidate)
-        .first<{ id: string }>();
-      if (!existingDep && !existingDemo) {
-        fqdn = candidate;
-        break;
+      if (existingDep) {
+        return {
+          configured: true,
+          ok: false,
+          fqdn,
+          live_url: null,
+          record_id: null,
+          managed_domain_id: managedDomainId,
+          dns_status: 'dns_error',
+          error: `Subdomain "${fqdn}" is already assigned to another active host.`,
+        };
+      }
+    }
+  } else {
+    // Generate unique subdomain label with D1 collision check
+    fqdn = `${generateSubdomainLabel(options.prefix)}.${rootDomain}`;
+    if (env.MASTER_DB) {
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const candidate = `${generateSubdomainLabel(options.prefix)}.${rootDomain}`;
+        const existingDep = await env.MASTER_DB.prepare(
+          `SELECT id FROM deployments WHERE branded_subdomain = ?1 OR domain_normalized = ?1 LIMIT 1`
+        )
+          .bind(candidate)
+          .first<{ id: string }>();
+        const existingDemo = await env.MASTER_DB.prepare(
+          `SELECT id FROM demo_deployments WHERE branded_subdomain = ?1 LIMIT 1`
+        )
+          .bind(candidate)
+          .first<{ id: string }>();
+        if (!existingDep && !existingDemo) {
+          fqdn = candidate;
+          break;
+        }
       }
     }
   }
 
+  // Final defense-in-depth check: never allow creating a record on the bare root domain
+  if (fqdn === rootDomain || !fqdn.endsWith(`.${rootDomain}`)) {
+    return {
+      configured: true,
+      ok: false,
+      fqdn: null,
+      live_url: null,
+      record_id: null,
+      managed_domain_id: managedDomainId,
+      dns_status: 'dns_error',
+      error: ROOT_DOMAIN_BLOCKED_ERROR,
+    };
+  }
+
   const created = await createProxiedCnameRecord(
-    cfg.api_token,
-    cfg.cloudflare_zone_id,
+    apiToken,
+    zoneId,
     fqdn,
     cnameTarget,
     options.comment ?? 'ZxStudio automated subdomain'
@@ -1196,6 +1587,7 @@ async function provisionAutomatedBrandedSubdomain(
       fqdn,
       live_url: null,
       record_id: null,
+      managed_domain_id: managedDomainId,
       dns_status: 'dns_error',
       error: created.error ?? 'Failed to create proxied Cloudflare CNAME record.',
     };
@@ -1207,24 +1599,62 @@ async function provisionAutomatedBrandedSubdomain(
     fqdn,
     live_url: `https://${fqdn}`,
     record_id: created.record_id,
+    managed_domain_id: managedDomainId,
     dns_status: created.proxied ? 'live_ssl_active' : 'propagating',
   };
 }
 
 /**
- * Deletes an orphaned Master Domain CNAME record (`DELETE /client/v4/zones/{zone_id}/dns_records/{record_id}`).
+ * Deletes an orphaned Managed Domain CNAME record (`DELETE /client/v4/zones/{zone_id}/dns_records/{record_id}`)
+ * using the matching domain's credentials from the Managed Domains Pool (or legacy master domain fallback).
  */
 async function cleanupAutomatedSubdomainDnsRecord(
   env: HonoAppEnv['Bindings'],
-  recordId: string | null | undefined
+  recordId: string | null | undefined,
+  managedDomainId?: string | null,
+  brandedSubdomainFqdn?: string | null
 ): Promise<{ ok: boolean; deleted: boolean; error?: string }> {
   const cleanRecordId = (recordId ?? '').trim();
   if (!cleanRecordId) return { ok: true, deleted: false };
-  const cfg = await resolveMasterDomainRuntimeConfig(env);
-  if (!cfg.cloudflare_zone_id || !cfg.api_token) {
-    return { ok: false, deleted: false, error: 'Master Domain Zone ID or DNS API token is not configured.' };
+
+  let zoneId = '';
+  let apiToken = '';
+
+  if (managedDomainId && managedDomainId.trim()) {
+    const dom = await resolveManagedDomainById(env, managedDomainId);
+    if (dom && dom.zone_id && dom.api_token) {
+      zoneId = dom.zone_id;
+      apiToken = dom.api_token;
+    }
   }
-  const res = await deleteCloudflareDnsRecord(cfg.api_token, cfg.cloudflare_zone_id, cleanRecordId);
+
+  // If managed_domain_id was not stored, attempt to match by subdomain suffix against pool entries
+  if ((!zoneId || !apiToken) && brandedSubdomainFqdn && env.MASTER_DB) {
+    const lowerFqdn = brandedSubdomainFqdn.trim().toLowerCase();
+    const allDomains = await env.MASTER_DB.prepare(`SELECT * FROM managed_domains`).all<ManagedDomainDbRow>();
+    for (const row of allDomains.results) {
+      if (lowerFqdn.endsWith(`.${row.domain_name.toLowerCase()}`)) {
+        const hydrated = await hydrateManagedDomainRuntime(env, row);
+        if (hydrated.zone_id && hydrated.api_token) {
+          zoneId = hydrated.zone_id;
+          apiToken = hydrated.api_token;
+          break;
+        }
+      }
+    }
+  }
+
+  // Final fallback to legacy single master domain config
+  if (!zoneId || !apiToken) {
+    const cfg = await resolveMasterDomainRuntimeConfig(env);
+    zoneId = cfg.cloudflare_zone_id;
+    apiToken = cfg.api_token;
+  }
+
+  if (!zoneId || !apiToken) {
+    return { ok: false, deleted: false, error: 'Managed Domain Zone ID or DNS API token is not configured.' };
+  }
+  const res = await deleteCloudflareDnsRecord(apiToken, zoneId, cleanRecordId);
   return { ok: res.ok, deleted: res.deleted, error: res.error };
 }
 
@@ -3562,9 +3992,10 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
     }
     targetDomain = slugCheck.fullDomain;
   } else {
-    const domainCheck = normalizeDomain(body.domain ?? '');
+    const protectedRoots = await getProtectedManagedRootNames(c.env);
+    const domainCheck = validateHostAgainstProtectedRoots(body.domain ?? '', protectedRoots);
     if (!domainCheck.valid) {
-      return c.json({ error: domainCheck.error }, 400);
+      return c.json({ error: domainCheck.error ?? ROOT_DOMAIN_BLOCKED_ERROR }, 400);
     }
     targetDomain = domainCheck.normalized;
   }
@@ -3847,7 +4278,7 @@ async function handleListBuyerOrders(c: AppContext) {
               d.payment_method, d.payment_sender, d.payment_trx_id, d.payment_verified_at, d.status,
               d.cf_nameservers_json, d.ns_verified_at, d.ns_deadline_at,
               d.ssl_status, d.ssl_last_checked_at, d.ssl_detail,
-              d.branded_subdomain, d.cf_dns_record_id, d.subdomain_dns_status, d.subdomain_dns_error,
+              d.branded_subdomain, d.cf_dns_record_id, d.managed_domain_id, d.subdomain_dns_status, d.subdomain_dns_error,
               d.deployed_version, d.live_url, d.admin_setup_url, d.admin_setup_used_at,
               d.expires_at, d.created_at, d.updated_at
        FROM deployments d
@@ -3884,18 +4315,19 @@ async function attachCustomDomainToDeployment(
   actor: 'buyer' | 'admin',
   buyerId?: string
 ): Promise<Response> {
-  const domainCheck = normalizeDomain(rawDomain);
+  const protectedRoots = await getProtectedManagedRootNames(c.env);
+  const domainCheck = validateHostAgainstProtectedRoots(rawDomain, protectedRoots);
   if (!domainCheck.valid) {
-    return c.json({ error: domainCheck.error }, 400);
+    return c.json({ error: domainCheck.error ?? ROOT_DOMAIN_BLOCKED_ERROR }, 400);
   }
 
   const orderQuery = buyerId
     ? c.env.MASTER_DB.prepare(
-        `SELECT id, domain_normalized, status, cf_account_id, payment_verified_at, workers_dev_url
+        `SELECT id, domain_normalized, status, cf_account_id, payment_verified_at, workers_dev_url, cf_dns_record_id, managed_domain_id, branded_subdomain
          FROM deployments WHERE id = ?1 AND buyer_id = ?2 LIMIT 1`
       ).bind(deploymentId, buyerId)
     : c.env.MASTER_DB.prepare(
-        `SELECT id, domain_normalized, status, cf_account_id, payment_verified_at, workers_dev_url
+        `SELECT id, domain_normalized, status, cf_account_id, payment_verified_at, workers_dev_url, cf_dns_record_id, managed_domain_id, branded_subdomain
          FROM deployments WHERE id = ?1 LIMIT 1`
       ).bind(deploymentId);
 
@@ -3906,16 +4338,92 @@ async function attachCustomDomainToDeployment(
     cf_account_id: string | null;
     payment_verified_at: string | null;
     workers_dev_url: string | null;
+    cf_dns_record_id: string | null;
+    managed_domain_id: string | null;
+    branded_subdomain: string | null;
   }>();
 
   if (!order) return c.json({ error: 'Order not found.' }, 404);
 
   const dup = await c.env.MASTER_DB.prepare(
-    `SELECT id FROM deployments WHERE domain_normalized = ?1 AND id != ?2 AND status != 'cancelled_ns_expired' LIMIT 1`
+    `SELECT id FROM deployments WHERE (domain_normalized = ?1 OR branded_subdomain = ?1) AND id != ?2 AND status != 'cancelled_ns_expired' LIMIT 1`
   )
     .bind(domainCheck.normalized, deploymentId)
     .first<{ id: string }>();
   if (dup) return c.json({ error: 'This domain is already connected to another order.' }, 409);
+
+  // If the user attached a subdomain of a Managed Domains Pool root (e.g. myshop.jahid.one),
+  // provision the proxied CNAME directly in that pool domain's Cloudflare zone instead of adding a new zone.
+  if (domainCheck.matchedManagedRoot) {
+    const subRes = await provisionAutomatedBrandedSubdomain(c.env, {
+      purpose: 'reseller',
+      exactFqdn: domainCheck.normalized,
+      targetUrlOrHost: order.workers_dev_url,
+      comment: `ZxStudio reseller subdomain (${deploymentId})`,
+    });
+    if (!subRes.ok || !subRes.fqdn) {
+      return c.json(
+        { error: subRes.error ?? 'Failed to provision subdomain under managed domain pool.' },
+        400
+      );
+    }
+
+    if (order.cf_dns_record_id && order.cf_dns_record_id !== subRes.record_id) {
+      await cleanupAutomatedSubdomainDnsRecord(
+        c.env,
+        order.cf_dns_record_id,
+        order.managed_domain_id,
+        order.branded_subdomain
+      );
+    }
+
+    const ts = nowIso();
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments
+       SET domain = ?1,
+           domain_normalized = ?1,
+           buyer_domain = ?1,
+           branded_subdomain = ?1,
+           cf_dns_record_id = ?2,
+           managed_domain_id = ?3,
+           subdomain_dns_status = ?4,
+           subdomain_dns_error = NULL,
+           live_url = ?5,
+           is_preview_subdomain = 0,
+           updated_at = ?6
+       WHERE id = ?7`
+    )
+      .bind(
+        subRes.fqdn,
+        subRes.record_id,
+        subRes.managed_domain_id,
+        subRes.dns_status,
+        `https://${subRes.fqdn}`,
+        ts,
+        deploymentId
+      )
+      .run();
+
+    await writeLog(
+      c,
+      deploymentId,
+      'success',
+      'dns',
+      `${actor === 'admin' ? 'Admin' : 'Reseller'} attached managed subdomain ${subRes.fqdn} (record ${subRes.record_id}) with automatic Cloudflare SSL.`
+    );
+
+    return c.json({
+      ok: true,
+      domain: subRes.fqdn,
+      branded_subdomain: subRes.fqdn,
+      cf_dns_record_id: subRes.record_id,
+      managed_domain_id: subRes.managed_domain_id,
+      subdomain_dns_status: subRes.dns_status,
+      status: order.status,
+      nameservers: [],
+      zone_id: null,
+    });
+  }
 
   let nameservers: string[] = [];
   let zoneId: string | null = null;
@@ -4830,21 +5338,53 @@ app.post('/api/buyer/tickets', verifyBuyerAuth, async (c: AppContext) => {
 // GET /api/admin/projects
 app.get('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
   await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
-  const [rows, releasesMap, productReleasesMap] = await Promise.all([
+  const [rows, releasesMap, productReleasesMap, demoRows] = await Promise.all([
     c.env.MASTER_DB.prepare(
       `SELECT * FROM catalog_projects ORDER BY capacity_weight DESC, created_at DESC`
     ).all<Record<string, unknown>>(),
     loadReleasesByProjectMap(c.env.MASTER_DB),
     loadProductReleasesByProjectMap(c.env.MASTER_DB, false),
+    c.env.MASTER_DB.prepare(
+      `SELECT project_id, branded_subdomain, managed_domain_id, subdomain_dns_status, subdomain_dns_error, updated_at
+       FROM demo_deployments ORDER BY updated_at DESC`
+    )
+      .all<{
+        project_id: string;
+        branded_subdomain: string | null;
+        managed_domain_id: string | null;
+        subdomain_dns_status: SubdomainDnsStatus | null;
+        subdomain_dns_error: string | null;
+      }>()
+      .catch(() => ({ results: [] })),
   ]);
+
+  const latestDemoByProject = new Map<
+    string,
+    {
+      branded_subdomain: string | null;
+      managed_domain_id: string | null;
+      subdomain_dns_status: SubdomainDnsStatus | null;
+      subdomain_dns_error: string | null;
+    }
+  >();
+  for (const d of demoRows.results) {
+    if (d.project_id && !latestDemoByProject.has(d.project_id)) {
+      latestDemoByProject.set(d.project_id, d);
+    }
+  }
 
   return c.json({
     projects: rows.results.map((r: Record<string, unknown>) => {
       const pid = String(r.id ?? '');
       const rels = releasesMap.get(pid) ?? [];
       const prodRels = productReleasesMap.get(pid) ?? [];
+      const demoMeta = latestDemoByProject.get(pid);
       return {
         ...r,
+        demo_branded_subdomain: demoMeta?.branded_subdomain ?? null,
+        demo_managed_domain_id: demoMeta?.managed_domain_id ?? null,
+        demo_dns_status: demoMeta?.subdomain_dns_status ?? null,
+        demo_dns_error: demoMeta?.subdomain_dns_error ?? null,
         release_feed_url:
           typeof r.release_feed_url === 'string' ? safeHttpsUrl(r.release_feed_url) : null,
         thumbnail_url:
@@ -5291,13 +5831,22 @@ app.delete('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => 
   // Clean up any orphaned Cloudflare DNS CNAME records for demo hosts belonging to this package
   try {
     const demoDnsRows = await c.env.MASTER_DB.prepare(
-      `SELECT cf_dns_record_id FROM demo_deployments WHERE project_id = ?1 AND cf_dns_record_id IS NOT NULL`
+      `SELECT cf_dns_record_id, managed_domain_id, branded_subdomain FROM demo_deployments WHERE project_id = ?1 AND cf_dns_record_id IS NOT NULL`
     )
       .bind(id)
-      .all<{ cf_dns_record_id: string | null }>();
+      .all<{
+        cf_dns_record_id: string | null;
+        managed_domain_id: string | null;
+        branded_subdomain: string | null;
+      }>();
     for (const row of demoDnsRows.results) {
       if (row.cf_dns_record_id) {
-        await cleanupAutomatedSubdomainDnsRecord(c.env, row.cf_dns_record_id);
+        await cleanupAutomatedSubdomainDnsRecord(
+          c.env,
+          row.cf_dns_record_id,
+          row.managed_domain_id,
+          row.branded_subdomain
+        );
       }
     }
   } catch {
@@ -5546,7 +6095,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
     }
 
     const existingDemo = await c.env.MASTER_DB.prepare(
-      `SELECT id, client_d1_id, branded_subdomain, cf_dns_record_id, subdomain_dns_status
+      `SELECT id, client_d1_id, branded_subdomain, cf_dns_record_id, managed_domain_id, custom_domain, subdomain_dns_status
        FROM demo_deployments WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1`
     )
       .bind(project.id)
@@ -5555,44 +6104,118 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         client_d1_id: string | null;
         branded_subdomain: string | null;
         cf_dns_record_id: string | null;
+        managed_domain_id: string | null;
+        custom_domain: string | null;
         subdomain_dns_status: SubdomainDnsStatus | null;
       }>();
 
     const demoBody = (await c.req.json().catch(() => ({}))) as {
+      domain_mode?: 'auto_subdomain' | 'custom_domain';
+      managed_domain_id?: string;
       subdomain_prefix?: string;
+      custom_domain?: string;
       demo_ttl_hours?: number;
     };
+    const requestedDomainMode: 'auto_subdomain' | 'custom_domain' =
+      demoBody.domain_mode === 'custom_domain' || (demoBody.custom_domain && demoBody.custom_domain.trim())
+        ? 'custom_domain'
+        : 'auto_subdomain';
+    const requestedManagedDomainId = (demoBody.managed_domain_id ?? '').trim() || null;
     const customPrefix = (demoBody.subdomain_prefix ?? '').trim();
+    const rawCustomDomain = (demoBody.custom_domain ?? '').trim();
     const demoExpiresAt =
       typeof demoBody.demo_ttl_hours === 'number' && demoBody.demo_ttl_hours > 0
         ? addHoursIso(Math.min(720, Math.max(1, Math.round(demoBody.demo_ttl_hours))))
         : null;
 
-    // Automatically create a proxied branded subdomain (e.g., demo-shop-ab12c.yourdomain.com) when Master Domain is configured
+    const protectedRoots = await getProtectedManagedRootNames(c.env);
+
     let brandedSubdomain: string | null = existingDemo?.branded_subdomain ?? null;
     let cfDnsRecordId: string | null = existingDemo?.cf_dns_record_id ?? null;
+    let managedDomainId: string | null = existingDemo?.managed_domain_id ?? null;
+    let customDomainValue: string | null = existingDemo?.custom_domain ?? null;
     let subdomainDnsStatus: SubdomainDnsStatus = existingDemo?.subdomain_dns_status ?? 'propagating';
     let subdomainDnsError: string | null = null;
 
-    if (!cfDnsRecordId || customPrefix) {
+    if (requestedDomainMode === 'custom_domain') {
+      if (!rawCustomDomain) {
+        return c.json({ ok: false, error: 'Enter a custom domain or subdomain for the demo build.' }, 400);
+      }
+      const hostCheck = validateHostAgainstProtectedRoots(rawCustomDomain, protectedRoots);
+      if (!hostCheck.valid) {
+        return c.json(
+          { ok: false, error: hostCheck.error ?? ROOT_DOMAIN_BLOCKED_ERROR },
+          400
+        );
+      }
+
+      if (hostCheck.matchedManagedRoot) {
+        // Custom subdomain under a managed pool domain (e.g. myshop.jahid.one) -> auto-create proxied CNAME in its zone
+        const subResult = await provisionAutomatedBrandedSubdomain(c.env, {
+          purpose: 'demo',
+          exactFqdn: hostCheck.normalized,
+          targetUrlOrHost: demoUrl,
+          comment: `ZxStudio custom demo subdomain (${project.slug})`,
+        });
+        if (!subResult.ok || !subResult.fqdn || !subResult.record_id) {
+          return c.json(
+            { ok: false, error: subResult.error ?? 'Failed to provision custom subdomain under managed domain.' },
+            400
+          );
+        }
+        if (cfDnsRecordId && cfDnsRecordId !== subResult.record_id) {
+          await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId, managedDomainId, brandedSubdomain);
+        }
+        brandedSubdomain = subResult.fqdn;
+        cfDnsRecordId = subResult.record_id;
+        managedDomainId = subResult.managed_domain_id;
+        customDomainValue = subResult.fqdn;
+        subdomainDnsStatus = subResult.dns_status;
+        subdomainDnsError = null;
+      } else {
+        // External custom domain for demo build (e.g. demo.clientbrand.com)
+        if (cfDnsRecordId) {
+          await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId, managedDomainId, brandedSubdomain);
+        }
+        brandedSubdomain = hostCheck.normalized;
+        cfDnsRecordId = null;
+        managedDomainId = null;
+        customDomainValue = hostCheck.normalized;
+        subdomainDnsStatus = 'propagating';
+        subdomainDnsError = null;
+      }
+    } else if (!cfDnsRecordId || customPrefix || requestedManagedDomainId) {
       const subResult = await provisionAutomatedBrandedSubdomain(c.env, {
-        prefix: customPrefix || `demo-${safeSlug}`,
+        purpose: 'demo',
+        managedDomainId: requestedManagedDomainId,
+        prefix: customPrefix ? undefined : `demo-${safeSlug}`,
+        exactSubdomainLabel: customPrefix || undefined,
         targetUrlOrHost: demoUrl,
         comment: `ZxStudio demo host (${project.slug})`,
       });
       if (subResult.configured) {
         if (subResult.ok && subResult.fqdn && subResult.record_id) {
           if (cfDnsRecordId && cfDnsRecordId !== subResult.record_id) {
-            await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId);
+            await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId, managedDomainId, brandedSubdomain);
           }
           brandedSubdomain = subResult.fqdn;
           cfDnsRecordId = subResult.record_id;
+          managedDomainId = subResult.managed_domain_id;
+          customDomainValue = null;
           subdomainDnsStatus = subResult.dns_status;
           subdomainDnsError = null;
         } else {
+          if (subResult.error === ROOT_DOMAIN_BLOCKED_ERROR) {
+            return c.json({ ok: false, error: ROOT_DOMAIN_BLOCKED_ERROR }, 400);
+          }
           subdomainDnsStatus = 'dns_error';
           subdomainDnsError = subResult.error ?? 'Failed to provision branded demo subdomain.';
         }
+      } else if (requestedManagedDomainId) {
+        return c.json(
+          { ok: false, error: subResult.error ?? 'Selected managed domain is unavailable for demo builds.' },
+          400
+        );
       }
     }
 
@@ -5617,15 +6240,17 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         'workers_dev_url = ?4',
         'branded_subdomain = ?5',
         'cf_dns_record_id = ?6',
-        'subdomain_dns_status = ?7',
-        'subdomain_dns_error = ?8',
-        'expires_at = ?9',
+        'managed_domain_id = ?7',
+        'custom_domain = ?8',
+        'subdomain_dns_status = ?9',
+        'subdomain_dns_error = ?10',
+        'expires_at = ?11',
         "status = 'provisioning'",
-        'job_token_hash = ?10',
-        'job_token_expires = ?11',
+        'job_token_hash = ?12',
+        'job_token_expires = ?13',
         'job_token_used_at = NULL',
         'last_error = NULL',
-        'updated_at = ?12',
+        'updated_at = ?14',
       ];
       const binds: Array<string | null> = [
         demoAccount.id,
@@ -5634,6 +6259,8 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         demoUrl,
         brandedSubdomain,
         cfDnsRecordId,
+        managedDomainId,
+        customDomainValue,
         subdomainDnsStatus,
         subdomainDnsError,
         demoExpiresAt,
@@ -5666,6 +6293,8 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         'workers_dev_url',
         'branded_subdomain',
         'cf_dns_record_id',
+        'managed_domain_id',
+        'custom_domain',
         'subdomain_dns_status',
         'subdomain_dns_error',
         'expires_at',
@@ -5686,6 +6315,8 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         demoUrl,
         brandedSubdomain,
         cfDnsRecordId,
+        managedDomainId,
+        customDomainValue,
         subdomainDnsStatus,
         subdomainDnsError,
         demoExpiresAt,
@@ -5753,7 +6384,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       );
     }
 
-    // Persist generated live demo URL (branded subdomain if configured, otherwise workers.dev) back to catalog_projects in D1
+    // Persist generated live demo URL (branded subdomain/custom domain if configured, otherwise workers.dev) back to catalog_projects in D1
     await c.env.MASTER_DB.prepare(
       `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
     )
@@ -5768,6 +6399,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       demo_url: publicDemoUrl,
       branded_subdomain: brandedSubdomain,
       cf_dns_record_id: cfDnsRecordId,
+      managed_domain_id: managedDomainId,
       subdomain_dns_status: subdomainDnsStatus,
       worker_name: workerName,
       demo_account_label: demoAccount.label,
@@ -6385,27 +7017,381 @@ app.post('/api/admin/master-domain/test', verifyAdminAuth, async (c: AppContext)
   });
 });
 
-// POST /api/admin/deployments/:id/check-subdomain-dns — Live check of Master Domain proxied CNAME record status
+// GET /api/managed-domains/public — Public-safe list of active Managed Domains Pool entries & protected roots (ZERO secrets)
+app.get('/api/managed-domains/public', async (c: AppContext) => {
+  const all = await listManagedDomains(c.env);
+  const protectedRoots = await getProtectedManagedRootNames(c.env);
+  const domains: PublicManagedDomainOption[] = all
+    .filter((d) => d.is_active)
+    .map((d) => ({
+      id: d.id,
+      domain_name: d.domain_name,
+      allow_for_demo: d.allow_for_demo,
+      allow_for_reseller: d.allow_for_reseller,
+      is_active: d.is_active,
+    }));
+  c.header('Cache-Control', 'no-store');
+  return c.json({ ok: true, domains, protected_roots: protectedRoots });
+});
+
+// GET /api/admin/managed-domains — List all Managed Domains Pool records (never returns raw DNS API token)
+app.get('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) => {
+  const domains = await listManagedDomains(c.env);
+  c.header('Cache-Control', 'no-store');
+  return c.json({ ok: true, domains });
+});
+
+// POST /api/admin/managed-domains — Add a base domain to the Managed Domains Pool (supports reusing token from same CF account)
+app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    domain_name?: string;
+    zone_id?: string;
+    dns_api_token?: string;
+    copy_token_from_domain_id?: string;
+    default_cname_target?: string;
+    allow_for_demo?: boolean;
+    allow_for_reseller?: boolean;
+    is_active?: boolean;
+  };
+
+  const domCheck = normalizeDomain(body.domain_name ?? '');
+  if (!domCheck.valid) {
+    return c.json({ error: domCheck.error ?? 'Enter a valid base domain (e.g., jahid.one).' }, 400);
+  }
+  const cleanZoneId = (body.zone_id ?? '').trim();
+  if (!cleanZoneId || !/^[a-fA-F0-9]{16,64}$/.test(cleanZoneId)) {
+    return c.json({ error: 'Cloudflare Zone ID must be a valid 32-character hexadecimal ID.' }, 400);
+  }
+
+  const cnameCheck = normalizeCnameTargetHost(body.default_cname_target);
+  if (!cnameCheck.valid) {
+    return c.json({ error: cnameCheck.error ?? 'Invalid Default CNAME Target hostname.' }, 400);
+  }
+
+  const duplicate = await c.env.MASTER_DB.prepare(
+    `SELECT id FROM managed_domains WHERE LOWER(domain_name) = ?1 LIMIT 1`
+  )
+    .bind(domCheck.normalized)
+    .first<{ id: string }>();
+  if (duplicate) {
+    return c.json({ error: `"${domCheck.normalized}" already exists in the Managed Domains Pool.` }, 409);
+  }
+
+  let tokenEnc = '';
+  let tokenHint: string | null = null;
+  const rawToken = (body.dns_api_token ?? '').trim();
+
+  if (rawToken) {
+    if (rawToken.length < 8) {
+      return c.json({ error: 'Cloudflare DNS API Token looks too short.' }, 400);
+    }
+    const aesSecret = await resolveEncryptionSecret(c.env);
+    tokenEnc = await encryptToken(rawToken, aesSecret);
+    tokenHint = getTokenHint(rawToken);
+  } else if (body.copy_token_from_domain_id && body.copy_token_from_domain_id.trim()) {
+    const sourceRow = await c.env.MASTER_DB.prepare(
+      `SELECT dns_api_token_enc, dns_api_token_hint FROM managed_domains WHERE id = ?1 LIMIT 1`
+    )
+      .bind(body.copy_token_from_domain_id.trim())
+      .first<{ dns_api_token_enc: string; dns_api_token_hint: string | null }>();
+    if (!sourceRow || !sourceRow.dns_api_token_enc) {
+      return c.json({ error: 'Selected source domain does not have a saved Cloudflare DNS API token to reuse.' }, 400);
+    }
+    tokenEnc = sourceRow.dns_api_token_enc;
+    tokenHint = sourceRow.dns_api_token_hint;
+  } else {
+    return c.json(
+      { error: 'Provide a Cloudflare DNS API Token or choose an existing domain to reuse its token.' },
+      400
+    );
+  }
+
+  const id = newId('mdom');
+  const ts = nowIso();
+  const allowDemo = body.allow_for_demo === false ? 0 : 1;
+  const allowReseller = body.allow_for_reseller === false ? 0 : 1;
+  const isActive = body.is_active === false ? 0 : 1;
+
+  await c.env.MASTER_DB.prepare(
+    `INSERT INTO managed_domains (
+       id, domain_name, zone_id, dns_api_token_enc, dns_api_token_hint,
+       default_cname_target, allow_for_demo, allow_for_reseller, is_active, created_at, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)`
+  )
+    .bind(
+      id,
+      domCheck.normalized,
+      cleanZoneId,
+      tokenEnc,
+      tokenHint,
+      cnameCheck.host,
+      allowDemo,
+      allowReseller,
+      isActive,
+      ts
+    )
+    .run();
+
+  const created = await c.env.MASTER_DB.prepare(
+    `SELECT * FROM managed_domains WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<ManagedDomainDbRow>();
+
+  return c.json(
+    {
+      ok: true,
+      domain: created ? serializeManagedDomainRow(created) : null,
+    },
+    201
+  );
+});
+
+async function handleUpdateManagedDomain(c: AppContext) {
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Managed domain ID is required.' }, 400);
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT * FROM managed_domains WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<ManagedDomainDbRow>();
+  if (!existing) return c.json({ error: 'Managed domain not found.' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    domain_name?: string;
+    zone_id?: string;
+    dns_api_token?: string;
+    copy_token_from_domain_id?: string;
+    default_cname_target?: string;
+    allow_for_demo?: boolean;
+    allow_for_reseller?: boolean;
+    is_active?: boolean;
+  };
+
+  let nextDomainName = existing.domain_name;
+  if (body.domain_name !== undefined) {
+    const domCheck = normalizeDomain(body.domain_name);
+    if (!domCheck.valid) {
+      return c.json({ error: domCheck.error ?? 'Enter a valid base domain.' }, 400);
+    }
+    if (domCheck.normalized !== existing.domain_name) {
+      const dup = await c.env.MASTER_DB.prepare(
+        `SELECT id FROM managed_domains WHERE LOWER(domain_name) = ?1 AND id != ?2 LIMIT 1`
+      )
+        .bind(domCheck.normalized, id)
+        .first<{ id: string }>();
+      if (dup) {
+        return c.json({ error: `"${domCheck.normalized}" already exists in the Managed Domains Pool.` }, 409);
+      }
+      nextDomainName = domCheck.normalized;
+    }
+  }
+
+  let nextZoneId = existing.zone_id;
+  if (body.zone_id !== undefined) {
+    const cleanZone = body.zone_id.trim();
+    if (!cleanZone || !/^[a-fA-F0-9]{16,64}$/.test(cleanZone)) {
+      return c.json({ error: 'Cloudflare Zone ID must be a valid 32-character hexadecimal ID.' }, 400);
+    }
+    nextZoneId = cleanZone;
+  }
+
+  let nextCnameTarget = existing.default_cname_target || '';
+  if (body.default_cname_target !== undefined) {
+    const cnameCheck = normalizeCnameTargetHost(body.default_cname_target);
+    if (!cnameCheck.valid) {
+      return c.json({ error: cnameCheck.error ?? 'Invalid Default CNAME Target hostname.' }, 400);
+    }
+    nextCnameTarget = cnameCheck.host;
+  }
+
+  let nextTokenEnc = existing.dns_api_token_enc;
+  let nextTokenHint = existing.dns_api_token_hint;
+  const rawToken = (body.dns_api_token ?? '').trim();
+  if (rawToken) {
+    if (rawToken.length < 8) {
+      return c.json({ error: 'Cloudflare DNS API Token looks too short.' }, 400);
+    }
+    const aesSecret = await resolveEncryptionSecret(c.env);
+    nextTokenEnc = await encryptToken(rawToken, aesSecret);
+    nextTokenHint = getTokenHint(rawToken);
+  } else if (body.copy_token_from_domain_id && body.copy_token_from_domain_id.trim()) {
+    const src = await c.env.MASTER_DB.prepare(
+      `SELECT dns_api_token_enc, dns_api_token_hint FROM managed_domains WHERE id = ?1 LIMIT 1`
+    )
+      .bind(body.copy_token_from_domain_id.trim())
+      .first<{ dns_api_token_enc: string; dns_api_token_hint: string | null }>();
+    if (!src || !src.dns_api_token_enc) {
+      return c.json({ error: 'Source domain has no saved Cloudflare DNS API token to reuse.' }, 400);
+    }
+    nextTokenEnc = src.dns_api_token_enc;
+    nextTokenHint = src.dns_api_token_hint;
+  }
+
+  const nextAllowDemo = body.allow_for_demo === undefined ? existing.allow_for_demo : body.allow_for_demo ? 1 : 0;
+  const nextAllowReseller =
+    body.allow_for_reseller === undefined ? existing.allow_for_reseller : body.allow_for_reseller ? 1 : 0;
+  const nextIsActive = body.is_active === undefined ? existing.is_active : body.is_active ? 1 : 0;
+  const ts = nowIso();
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE managed_domains
+     SET domain_name = ?1,
+         zone_id = ?2,
+         dns_api_token_enc = ?3,
+         dns_api_token_hint = ?4,
+         default_cname_target = ?5,
+         allow_for_demo = ?6,
+         allow_for_reseller = ?7,
+         is_active = ?8,
+         updated_at = ?9
+     WHERE id = ?10`
+  )
+    .bind(
+      nextDomainName,
+      nextZoneId,
+      nextTokenEnc,
+      nextTokenHint,
+      nextCnameTarget,
+      nextAllowDemo,
+      nextAllowReseller,
+      nextIsActive,
+      ts,
+      id
+    )
+    .run();
+
+  const updated = await c.env.MASTER_DB.prepare(
+    `SELECT * FROM managed_domains WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<ManagedDomainDbRow>();
+
+  return c.json({
+    ok: true,
+    domain: updated ? serializeManagedDomainRow(updated) : null,
+  });
+}
+
+app.put('/api/admin/managed-domains/:id', verifyAdminAuth, handleUpdateManagedDomain);
+app.patch('/api/admin/managed-domains/:id', verifyAdminAuth, handleUpdateManagedDomain);
+
+// DELETE /api/admin/managed-domains/:id — Remove a base domain from the Managed Domains Pool
+app.delete('/api/admin/managed-domains/:id', verifyAdminAuth, async (c: AppContext) => {
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Managed domain ID is required.' }, 400);
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, domain_name FROM managed_domains WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{ id: string; domain_name: string }>();
+  if (!existing) return c.json({ error: 'Managed domain not found.' }, 404);
+
+  await c.env.MASTER_DB.prepare(`DELETE FROM managed_domains WHERE id = ?1`).bind(id).run();
+  return c.json({ ok: true, deleted_id: id, domain_name: existing.domain_name });
+});
+
+// POST /api/admin/managed-domains/test & /api/admin/managed-domains/:id/test — Live Cloudflare Zone + DNS Edit verification
+async function handleTestManagedDomain(c: AppContext) {
+  const paramId = (c.req.param('id') ?? '').trim();
+  const body = (await c.req.json().catch(() => ({}))) as {
+    id?: string;
+    domain_name?: string;
+    zone_id?: string;
+    dns_api_token?: string;
+    copy_token_from_domain_id?: string;
+  };
+
+  const targetId = paramId || (body.id ?? '').trim();
+  const saved = targetId ? await resolveManagedDomainById(c.env, targetId) : null;
+
+  const rawDomain = (body.domain_name ?? saved?.domain_name ?? '').trim();
+  const domainCheck = rawDomain ? normalizeDomain(rawDomain) : { valid: true, normalized: '' };
+  if (rawDomain && !domainCheck.valid) {
+    return c.json({ ok: false, error: domainCheck.error ?? 'Invalid domain name.' }, 400);
+  }
+
+  const zoneId = (body.zone_id ?? saved?.zone_id ?? '').trim();
+  let token = (body.dns_api_token ?? '').trim();
+  if (!token && body.copy_token_from_domain_id?.trim()) {
+    const src = await resolveManagedDomainById(c.env, body.copy_token_from_domain_id.trim());
+    token = src?.api_token ?? '';
+  }
+  if (!token && saved?.api_token) {
+    token = saved.api_token;
+  }
+
+  if (!zoneId) {
+    return c.json({ ok: false, error: 'Cloudflare Zone ID is required to test DNS connection.' }, 400);
+  }
+  if (!token) {
+    return c.json(
+      { ok: false, error: 'Cloudflare DNS API Token is missing. Paste a token or reuse an existing domain token.' },
+      400
+    );
+  }
+
+  const result = await verifyCloudflareMasterZone(token, zoneId, domainCheck.normalized || undefined);
+  if (!result.ok) {
+    return c.json(
+      { ok: false, error: result.error, zone_name: result.zone_name, zone_status: result.zone_status },
+      400
+    );
+  }
+
+  return c.json({
+    ok: true,
+    zone_id: result.zone_id,
+    zone_name: result.zone_name,
+    zone_status: result.zone_status,
+    dns_permission_verified: result.dns_permission_verified,
+  });
+}
+
+app.post('/api/admin/managed-domains/test', verifyAdminAuth, handleTestManagedDomain);
+app.post('/api/admin/managed-domains/:id/test', verifyAdminAuth, handleTestManagedDomain);
+
+// POST /api/admin/deployments/:id/check-subdomain-dns — Live check of Managed Domain proxied CNAME record status
 app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, async (c: AppContext) => {
   const id = (c.req.param('id') ?? '').trim();
   if (!id) return c.json({ error: 'Deployment ID is required.' }, 400);
 
   const dep = await c.env.MASTER_DB.prepare(
-    `SELECT id, branded_subdomain, cf_dns_record_id FROM deployments WHERE id = ?1 LIMIT 1`
+    `SELECT id, branded_subdomain, cf_dns_record_id, managed_domain_id FROM deployments WHERE id = ?1 LIMIT 1`
   )
     .bind(id)
-    .first<{ id: string; branded_subdomain: string | null; cf_dns_record_id: string | null }>();
+    .first<{
+      id: string;
+      branded_subdomain: string | null;
+      cf_dns_record_id: string | null;
+      managed_domain_id: string | null;
+    }>();
   if (!dep) return c.json({ error: 'Deployment not found.' }, 404);
   if (!dep.cf_dns_record_id) {
-    return c.json({ ok: false, status: 'dns_error', detail: 'No Master Domain DNS record is attached to this host.' }, 400);
+    return c.json({ ok: false, status: 'dns_error', detail: 'No Managed Domain DNS record is attached to this host.' }, 400);
   }
 
-  const cfg = await resolveMasterDomainRuntimeConfig(c.env);
-  if (!cfg.cloudflare_zone_id || !cfg.api_token) {
-    return c.json({ ok: false, status: 'dns_error', detail: 'Master Domain Cloudflare DNS credentials are not configured.' }, 400);
+  let zoneId = '';
+  let apiToken = '';
+  if (dep.managed_domain_id) {
+    const dom = await resolveManagedDomainById(c.env, dep.managed_domain_id);
+    if (dom) {
+      zoneId = dom.zone_id;
+      apiToken = dom.api_token;
+    }
+  }
+  if (!zoneId || !apiToken) {
+    const cfg = await resolveMasterDomainRuntimeConfig(c.env);
+    zoneId = cfg.cloudflare_zone_id;
+    apiToken = cfg.api_token;
+  }
+  if (!zoneId || !apiToken) {
+    return c.json({ ok: false, status: 'dns_error', detail: 'Managed Domain Cloudflare DNS credentials are not configured.' }, 400);
   }
 
-  const check = await checkSubdomainDnsRecordStatus(cfg.api_token, cfg.cloudflare_zone_id, dep.cf_dns_record_id);
+  const check = await checkSubdomainDnsRecordStatus(apiToken, zoneId, dep.cf_dns_record_id);
   const ts = nowIso();
   await c.env.MASTER_DB.prepare(
     `UPDATE deployments
@@ -7573,7 +8559,7 @@ async function handleDeleteOrderOrHost(c: AppContext) {
   if (!id) return c.json({ error: 'Order ID is required.' }, 400);
 
   const existing = await c.env.MASTER_DB.prepare(
-    `SELECT id, domain_normalized, branded_subdomain, cf_dns_record_id, cf_account_id, capacity_weight, status
+    `SELECT id, domain_normalized, branded_subdomain, cf_dns_record_id, managed_domain_id, cf_account_id, capacity_weight, status
      FROM deployments WHERE id = ?1 LIMIT 1`
   )
     .bind(id)
@@ -7582,6 +8568,7 @@ async function handleDeleteOrderOrHost(c: AppContext) {
       domain_normalized: string;
       branded_subdomain: string | null;
       cf_dns_record_id: string | null;
+      managed_domain_id: string | null;
       cf_account_id: string | null;
       capacity_weight: number;
       status: string;
@@ -7591,10 +8578,15 @@ async function handleDeleteOrderOrHost(c: AppContext) {
     return c.json({ error: 'Order not found.' }, 404);
   }
 
-  // Clean up orphaned Master Domain CNAME record in Cloudflare DNS (`DELETE /zones/{zone_id}/dns_records/{record_id}`)
+  // Clean up orphaned Managed Domain CNAME record in Cloudflare DNS (`DELETE /zones/{zone_id}/dns_records/{record_id}`)
   let dnsCleaned = false;
   if (existing.cf_dns_record_id) {
-    const cleanup = await cleanupAutomatedSubdomainDnsRecord(c.env, existing.cf_dns_record_id);
+    const cleanup = await cleanupAutomatedSubdomainDnsRecord(
+      c.env,
+      existing.cf_dns_record_id,
+      existing.managed_domain_id,
+      existing.branded_subdomain
+    );
     dnsCleaned = cleanup.deleted;
   }
 
@@ -7810,7 +8802,7 @@ async function allocateBestFitAndCreateZone(
     const expiresAt = addDaysIso(deployment.billing_days || 30);
     const ts = nowIso();
 
-    // Automatically create a clean branded proxied subdomain (e.g. store-abc12.yourdomain.com) on the Master Domain Zone
+    // Automatically create a clean branded proxied subdomain (e.g. store-abc12.jahid.one) using an active Managed Domains Pool entry
     const requestedPrefix =
       deployment.domain_normalized &&
       !deployment.domain_normalized.includes('.workers.dev') &&
@@ -7818,6 +8810,7 @@ async function allocateBestFitAndCreateZone(
         ? deployment.domain_normalized.replace(/\.preview-app\.com$/i, '')
         : 'store';
     const subProvision = await provisionAutomatedBrandedSubdomain(c.env, {
+      purpose: 'reseller',
       prefix: requestedPrefix,
       targetUrlOrHost: workersDevUrl,
       comment: `ZxStudio reseller host (${deployment.id})`,
@@ -7825,6 +8818,7 @@ async function allocateBestFitAndCreateZone(
 
     const brandedSubdomain = subProvision.ok ? subProvision.fqdn : null;
     const cfDnsRecordId = subProvision.ok ? subProvision.record_id : null;
+    const managedDomainId = subProvision.ok ? subProvision.managed_domain_id : null;
     const subdomainDnsStatus: SubdomainDnsStatus | null = subProvision.configured
       ? subProvision.dns_status
       : null;
@@ -7846,20 +8840,21 @@ async function allocateBestFitAndCreateZone(
              workers_dev_url = ?3,
              branded_subdomain = ?4,
              cf_dns_record_id = ?5,
-             subdomain_dns_status = ?6,
-             subdomain_dns_error = ?7,
-             live_url = ?8,
-             client_worker_name = ?9,
-             client_d1_name = ?10,
-             deployed_version = COALESCE(?11, deployed_version),
-             ns_verified_at = ?12,
+             managed_domain_id = ?6,
+             subdomain_dns_status = ?7,
+             subdomain_dns_error = ?8,
+             live_url = ?9,
+             client_worker_name = ?10,
+             client_d1_name = ?11,
+             deployed_version = COALESCE(?12, deployed_version),
+             ns_verified_at = ?13,
              ns_deadline_at = NULL,
-             expires_at = ?13,
-             payment_verified_at = ?12,
-             payment_verified_by = ?14,
+             expires_at = ?14,
+             payment_verified_at = ?13,
+             payment_verified_by = ?15,
              status = 'live',
-             updated_at = ?12
-         WHERE id = ?15`
+             updated_at = ?13
+         WHERE id = ?16`
       )
         .bind(
           account.id,
@@ -7867,6 +8862,7 @@ async function allocateBestFitAndCreateZone(
           workersDevUrl,
           brandedSubdomain,
           cfDnsRecordId,
+          managedDomainId,
           subdomainDnsStatus,
           subdomainDnsError,
           publicUrl,
@@ -7924,17 +8920,18 @@ async function allocateBestFitAndCreateZone(
            workers_dev_url = ?4,
            branded_subdomain = COALESCE(?5, branded_subdomain),
            cf_dns_record_id = COALESCE(?6, cf_dns_record_id),
-           subdomain_dns_status = COALESCE(?7, subdomain_dns_status),
-           subdomain_dns_error = ?8,
-           client_worker_name = COALESCE(client_worker_name, ?9),
-           client_d1_name = COALESCE(client_d1_name, ?10),
-           ns_deadline_at = ?11,
-           expires_at = ?12,
-           payment_verified_at = ?13,
-           payment_verified_by = ?14,
+           managed_domain_id = COALESCE(?7, managed_domain_id),
+           subdomain_dns_status = COALESCE(?8, subdomain_dns_status),
+           subdomain_dns_error = ?9,
+           client_worker_name = COALESCE(client_worker_name, ?10),
+           client_d1_name = COALESCE(client_d1_name, ?11),
+           ns_deadline_at = ?12,
+           expires_at = ?13,
+           payment_verified_at = ?14,
+           payment_verified_by = ?15,
            status = 'awaiting_ns',
-           updated_at = ?13
-       WHERE id = ?15`
+           updated_at = ?14
+       WHERE id = ?16`
     )
       .bind(
         account.id,
@@ -7943,6 +8940,7 @@ async function allocateBestFitAndCreateZone(
         workersDevUrl,
         brandedSubdomain,
         cfDnsRecordId,
+        managedDomainId,
         subdomainDnsStatus,
         subdomainDnsError,
         workerName,
@@ -9671,7 +10669,7 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
   let cleanedSubdomainRecords = 0;
   try {
     const expiredDemos = await env.MASTER_DB.prepare(
-      `SELECT id, branded_subdomain, cf_dns_record_id
+      `SELECT id, branded_subdomain, cf_dns_record_id, managed_domain_id
        FROM demo_deployments
        WHERE expires_at IS NOT NULL
          AND expires_at <= ?1
@@ -9679,11 +10677,21 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
        LIMIT 25`
     )
       .bind(ts)
-      .all<{ id: string; branded_subdomain: string | null; cf_dns_record_id: string }>();
+      .all<{
+        id: string;
+        branded_subdomain: string | null;
+        cf_dns_record_id: string;
+        managed_domain_id: string | null;
+      }>();
 
     for (const demo of expiredDemos.results) {
       try {
-        const res = await cleanupAutomatedSubdomainDnsRecord(env, demo.cf_dns_record_id);
+        const res = await cleanupAutomatedSubdomainDnsRecord(
+          env,
+          demo.cf_dns_record_id,
+          demo.managed_domain_id,
+          demo.branded_subdomain
+        );
         if (res.deleted) {
           await env.MASTER_DB.prepare(
             `UPDATE demo_deployments
@@ -9704,16 +10712,26 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
     }
 
     const cancelledSubs = await env.MASTER_DB.prepare(
-      `SELECT id, branded_subdomain, cf_dns_record_id
+      `SELECT id, branded_subdomain, cf_dns_record_id, managed_domain_id
        FROM deployments
        WHERE status = 'cancelled_ns_expired'
          AND cf_dns_record_id IS NOT NULL
        LIMIT 25`
-    ).all<{ id: string; branded_subdomain: string | null; cf_dns_record_id: string }>();
+    ).all<{
+      id: string;
+      branded_subdomain: string | null;
+      cf_dns_record_id: string;
+      managed_domain_id: string | null;
+    }>();
 
     for (const dep of cancelledSubs.results) {
       try {
-        const res = await cleanupAutomatedSubdomainDnsRecord(env, dep.cf_dns_record_id);
+        const res = await cleanupAutomatedSubdomainDnsRecord(
+          env,
+          dep.cf_dns_record_id,
+          dep.managed_domain_id,
+          dep.branded_subdomain
+        );
         if (res.deleted) {
           await env.MASTER_DB.prepare(
             `UPDATE deployments

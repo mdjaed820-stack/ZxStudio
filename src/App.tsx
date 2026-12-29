@@ -225,6 +225,7 @@ export default function App() {
             deployments={store.deployments}
             tickets={store.tickets}
             settings={store.settings}
+            protectedRootDomains={store.protectedRootDomains}
             usageByDeployment={store.resellerUsage}
             usageLoading={store.usageLoading}
             onRefreshUsage={store.refreshResellerUsage}
@@ -403,6 +404,13 @@ export default function App() {
             onSavePaymentSettings={store.savePaymentSettings}
             onFetchBotIntro={store.fetchBotIntro}
             onSaveBotIntro={store.saveBotIntro}
+            managedDomains={store.managedDomains}
+            protectedRootDomains={store.protectedRootDomains}
+            onFetchManagedDomains={store.fetchManagedDomains}
+            onCreateManagedDomain={store.createManagedDomain}
+            onUpdateManagedDomain={store.updateManagedDomain}
+            onDeleteManagedDomain={store.deleteManagedDomain}
+            onTestManagedDomain={store.testManagedDomainConnection}
             onFetchMasterDomain={store.fetchMasterDomain}
             onSaveMasterDomain={store.saveMasterDomain}
             onTestMasterDomain={store.testMasterDomainConnection}
@@ -433,6 +441,7 @@ export default function App() {
           initialReleaseId={orderModalReleaseId}
           projects={store.projects}
           settings={store.settings}
+          protectedRootDomains={store.protectedRootDomains}
           onClose={() => setOrderModalOpen(false)}
           onRequireSignIn={() => {
             setOrderModalOpen(false);

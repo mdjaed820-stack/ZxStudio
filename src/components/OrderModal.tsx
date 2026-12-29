@@ -10,7 +10,9 @@ import {
   normalizeDomain,
   normalizePreviewSlug,
   PREVIEW_SUBDOMAIN_ROOT,
+  PROTECTED_ROOT_DOMAINS,
   safeHttpsUrl,
+  validateHostAgainstProtectedRoots,
   type Buyer,
   type CatalogProject,
   type PaymentMethod,
@@ -26,6 +28,7 @@ interface OrderModalProps {
   initialReleaseId?: string | null;
   projects: CatalogProject[];
   settings: SystemSettings;
+  protectedRootDomains?: string[];
   onClose: () => void;
   onRequireSignIn?: () => void;
   onSubmitOrder: (input: {
@@ -53,6 +56,7 @@ export function OrderModal({
   initialReleaseId,
   projects,
   settings,
+  protectedRootDomains = [...PROTECTED_ROOT_DOMAINS],
   onClose,
   onRequireSignIn,
   onSubmitOrder,
@@ -111,7 +115,20 @@ export function OrderModal({
   const effectivePriceBdt = selectedRelease ? selectedRelease.price_bdt : (currentProject?.price_bdt ?? 0);
   const isFreeInstantAddress = currentProject?.domain_mode === 'free_subdomain';
   const domainPreview =
-    !isFreeInstantAddress && domainMode === 'custom' && domain.trim() ? normalizeDomain(domain) : null;
+    !isFreeInstantAddress && domainMode === 'custom' && domain.trim()
+      ? (() => {
+          const base = normalizeDomain(domain);
+          if (!base.valid) return base;
+          const rootGuard = validateHostAgainstProtectedRoots(
+            base.normalized,
+            protectedRootDomains
+          );
+          if (!rootGuard.valid) {
+            return { valid: false, normalized: base.normalized, error: rootGuard.error };
+          }
+          return base;
+        })()
+      : null;
   const slugPreview =
     !isFreeInstantAddress && domainMode === 'preview' && previewSlug.trim() ? normalizePreviewSlug(previewSlug) : null;
   const demoHref = safeHttpsUrl(currentProject?.demo_url);
@@ -132,6 +149,13 @@ export function OrderModal({
     }
 
     const usePreview = !isFreeInstantAddress && domainMode === 'preview';
+    if (!isFreeInstantAddress && !usePreview) {
+      const rootGuard = validateHostAgainstProtectedRoots(domain, protectedRootDomains);
+      if (!rootGuard.valid) {
+        setError(rootGuard.error);
+        return;
+      }
+    }
     const result = onSubmitOrder({
       projectId: currentProject.id,
       productReleaseId: selectedRelease?.id ?? null,

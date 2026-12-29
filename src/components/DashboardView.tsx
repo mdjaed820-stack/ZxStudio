@@ -26,7 +26,9 @@ import {
   getSubdomainStatusBadge,
   isUpgradeAvailable,
   normalizeDomain,
+  PROTECTED_ROOT_DOMAINS,
   safeHttpsUrl,
+  validateHostAgainstProtectedRoots,
   type Buyer,
   type CatalogProject,
   type DeploymentRecord,
@@ -55,6 +57,7 @@ interface DashboardViewProps {
   deployments: DeploymentRecord[];
   tickets: SupportTicketRecord[];
   settings: SystemSettings;
+  protectedRootDomains?: string[];
   usageByDeployment?: Record<string, ResellerDeploymentUsage>;
   usageLoading?: boolean;
   onRefreshUsage?: () => Promise<void> | void;
@@ -172,6 +175,7 @@ export function DashboardView({
   deployments,
   tickets,
   settings,
+  protectedRootDomains = [...PROTECTED_ROOT_DOMAINS],
   usageByDeployment = {},
   usageLoading = false,
   onRefreshUsage,
@@ -331,7 +335,12 @@ export function DashboardView({
   const handleAttachDomain = (e: FormEvent, deploymentId: string) => {
     e.preventDefault();
     setAttachError(null);
-    const res = onAttachCustomDomain(deploymentId, attachDomainInput);
+    const rootGuard = validateHostAgainstProtectedRoots(attachDomainInput, protectedRootDomains);
+    if (!rootGuard.valid) {
+      setAttachError(rootGuard.error);
+      return;
+    }
+    const res = onAttachCustomDomain(deploymentId, rootGuard.normalized);
     if (!res.ok) {
       setAttachError(res.message);
       return;
@@ -555,7 +564,18 @@ export function DashboardView({
             const orderTickets = tickets.filter((t) => t.deployment_id === dep.id);
             const attachPreview =
               attachingId === dep.id && attachDomainInput.trim()
-                ? normalizeDomain(attachDomainInput)
+                ? (() => {
+                    const base = normalizeDomain(attachDomainInput);
+                    if (!base.valid) return base;
+                    const rootGuard = validateHostAgainstProtectedRoots(
+                      base.normalized,
+                      protectedRootDomains
+                    );
+                    if (!rootGuard.valid) {
+                      return { valid: false, normalized: base.normalized, error: rootGuard.error };
+                    }
+                    return base;
+                  })()
                 : null;
 
             const hasCustomDomain = Boolean(

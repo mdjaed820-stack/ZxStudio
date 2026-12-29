@@ -40,7 +40,9 @@ import {
   getSubdomainStatusBadge,
   isSafeBrandAssetUrl,
   normalizeDomain,
+  PROTECTED_ROOT_DOMAINS,
   safeHttpsUrl,
+  validateHostAgainstProtectedRoots,
   type BotIntroConfig,
   type Buyer,
   type CapacityWeight,
@@ -54,6 +56,7 @@ import {
   type DeploymentRecord,
   type DomainMode,
   type FleetRolloutSiteState,
+  type ManagedDomainRecord,
   type MasterDomainConfig,
   type SystemSettings,
   type TrackedReleaseRecord,
@@ -61,6 +64,8 @@ import {
 import type {
   ActionResult,
   CfAccountTestResult,
+  CreateManagedDomainInput,
+  DeployDemoOptions,
   DeployDemoResult,
   GithubRepoOption,
   GithubReposResult,
@@ -72,9 +77,11 @@ import type {
   SaveSettingsInput,
   SubdomainDnsCheckResult,
   TakaPulsePaymentSettings,
+  UpdateManagedDomainInput,
 } from '../lib/controlStore';
 import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
 import { AdminSettingsPanel } from './admin/AdminSettingsPanel';
+import { DemoBuildModal } from './admin/DemoBuildModal';
 import { BlueprintsView } from './BlueprintsView';
 import { CfAccountManagerView } from './CfAccountManagerView';
 import { DocsView } from './DocsView';
@@ -178,7 +185,10 @@ interface AdminViewProps {
     is_active: boolean;
     product_releases?: ProductReleaseDraft[];
   }) => Promise<ActionResult> | ActionResult;
-  onDeployProjectDemo: (projectId: string) => Promise<DeployDemoResult>;
+  onDeployProjectDemo: (
+    projectId: string,
+    options?: DeployDemoOptions
+  ) => Promise<DeployDemoResult>;
   onUploadProjectThumbnail: (projectId: string, dataUrl: string) => Promise<ActionResult>;
   onRemoveProjectThumbnail: (projectId: string) => Promise<ActionResult>;
   onToggleProjectActive: (projectId: string) => void;
@@ -226,6 +236,28 @@ interface AdminViewProps {
   onSaveBotIntro?: (
     input: SaveBotIntroInput
   ) => Promise<ActionResult & { config?: BotIntroConfig }>;
+  managedDomains?: ManagedDomainRecord[];
+  protectedRootDomains?: string[];
+  onFetchManagedDomains?: () => Promise<{
+    ok: boolean;
+    domains?: ManagedDomainRecord[];
+    error?: string;
+  }>;
+  onCreateManagedDomain?: (
+    input: CreateManagedDomainInput
+  ) => Promise<ActionResult & { domain?: ManagedDomainRecord }>;
+  onUpdateManagedDomain?: (
+    id: string,
+    input: UpdateManagedDomainInput
+  ) => Promise<ActionResult & { domain?: ManagedDomainRecord }>;
+  onDeleteManagedDomain?: (id: string) => Promise<ActionResult>;
+  onTestManagedDomain?: (input: {
+    id?: string;
+    domain_name?: string;
+    zone_id?: string;
+    dns_api_token?: string;
+    copy_token_from_domain_id?: string;
+  }) => Promise<MasterDomainTestResult>;
   onFetchMasterDomain?: () => Promise<{
     ok: boolean;
     config?: MasterDomainConfig;
@@ -356,9 +388,13 @@ export function AdminView({
   onSavePaymentSettings,
   onFetchBotIntro,
   onSaveBotIntro,
-  onFetchMasterDomain,
-  onSaveMasterDomain,
-  onTestMasterDomain,
+  managedDomains = [],
+  protectedRootDomains = [...PROTECTED_ROOT_DOMAINS],
+  onFetchManagedDomains,
+  onCreateManagedDomain,
+  onUpdateManagedDomain,
+  onDeleteManagedDomain,
+  onTestManagedDomain,
   onCheckSubdomainDns,
   onSaveSettings,
   onRunCron,
@@ -408,8 +444,9 @@ export function AdminView({
   const [repoSearch, setRepoSearch] = useState('');
   const [showRepoPicker, setShowRepoPicker] = useState(false);
 
-  // 1-Click Live Demo Deployment state per package
+  // Live Demo Deployment modal & busy state per package
   const [deployingDemoId, setDeployingDemoId] = useState<string | null>(null);
+  const [demoBuildProject, setDemoBuildProject] = useState<CatalogProject | null>(null);
 
   // Quick Package Photo Editor Modal State
   const [photoProject, setPhotoProject] = useState<CatalogProject | null>(null);
@@ -699,13 +736,17 @@ export function AdminView({
     }
   };
 
-  const handleDeployProjectDemo = async (proj: CatalogProject) => {
-    setDeployingDemoId(proj.id);
+  const handleDeployProjectDemo = async (
+    projectId: string,
+    options?: DeployDemoOptions
+  ): Promise<DeployDemoResult> => {
+    setDeployingDemoId(projectId);
     try {
-      const res = await onDeployProjectDemo(proj.id);
+      const res = await onDeployProjectDemo(projectId, options);
       showInlineToast(res.ok ? 'success' : 'error', res.message);
+      return res;
     } finally {
-      setDeployingDemoId((prev) => (prev === proj.id ? null : prev));
+      setDeployingDemoId((prev) => (prev === projectId ? null : prev));
     }
   };
 
@@ -758,6 +799,11 @@ export function AdminView({
     const check = normalizeDomain(addDomainInput);
     if (!check.valid) {
       setAddDomainError(check.error ?? 'Enter a valid custom domain.');
+      return;
+    }
+    const rootGuard = validateHostAgainstProtectedRoots(check.normalized, protectedRootDomains);
+    if (!rootGuard.valid) {
+      setAddDomainError(rootGuard.error);
       return;
     }
     const res = onAddCustomDomain(addDomainTarget.id, check.normalized);
@@ -1894,15 +1940,34 @@ export function AdminView({
                               </td>
                               <td className="py-3.5 px-4 text-xs whitespace-nowrap">
                                 {demoHref ? (
-                                  <a
-                                    href={demoHref}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 font-mono"
-                                  >
-                                    {demoHref.replace(/^https?:\/\//, '')}
-                                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                  </a>
+                                  <div className="flex flex-col items-start gap-1">
+                                    <a
+                                      href={demoHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 font-mono"
+                                    >
+                                      {demoHref.replace(/^https?:\/\//, '')}
+                                      <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                    </a>
+                                    {(p.demo_branded_subdomain || p.demo_dns_status) && (() => {
+                                      const demoBadge = getSubdomainStatusBadge(p.demo_dns_status);
+                                      return (
+                                        <span
+                                          title={p.demo_dns_error ?? undefined}
+                                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                            demoBadge.tone === 'emerald'
+                                              ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                                              : demoBadge.tone === 'rose'
+                                                ? 'border-rose-500/35 bg-rose-500/15 text-rose-300'
+                                                : 'border-amber-500/35 bg-amber-500/15 text-amber-300'
+                                          }`}
+                                        >
+                                          {demoBadge.label}
+                                        </span>
+                                      );
+                                    })()}
+                                  </div>
                                 ) : (
                                   <span className="text-slate-500">Optional · Not set</span>
                                 )}
@@ -1927,10 +1992,10 @@ export function AdminView({
                                   <button
                                     type="button"
                                     disabled={isDeployingDemo}
-                                    onClick={() => void handleDeployProjectDemo(p)}
+                                    onClick={() => setDemoBuildProject(p)}
                                     title={
                                       dedicatedDemoAccount
-                                        ? `Deploy live demo onto ${dedicatedDemoAccount.label}`
+                                        ? `Deploy live demo onto ${dedicatedDemoAccount.label} (Auto Subdomain or Custom Domain)`
                                         : 'Configure a Dedicated Demo Account in CF Pool Manager first'
                                     }
                                     className="h-8 px-2.5 rounded-md border border-violet-400/35 bg-violet-500/15 hover:bg-violet-500/25 text-xs font-medium text-violet-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-60"
@@ -2043,9 +2108,12 @@ export function AdminView({
               onSavePaymentSettings={onSavePaymentSettings}
               onFetchBotIntro={onFetchBotIntro}
               onSaveBotIntro={onSaveBotIntro}
-              onFetchMasterDomain={onFetchMasterDomain}
-              onSaveMasterDomain={onSaveMasterDomain}
-              onTestMasterDomain={onTestMasterDomain}
+              managedDomains={managedDomains}
+              onFetchManagedDomains={onFetchManagedDomains}
+              onCreateManagedDomain={onCreateManagedDomain}
+              onUpdateManagedDomain={onUpdateManagedDomain}
+              onDeleteManagedDomain={onDeleteManagedDomain}
+              onTestManagedDomain={onTestManagedDomain}
               onUploadBrandAsset={onUploadBrandAsset}
               onRemoveBrandAsset={onRemoveBrandAsset}
               onTestGithubConnection={onTestGithubConnection}
@@ -3048,6 +3116,18 @@ export function AdminView({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Modal: Deploy Demo Web Build (Auto Subdomain or Custom Subdomain / Custom Domain) */}
+      {demoBuildProject && (
+        <DemoBuildModal
+          project={projects.find((p) => p.id === demoBuildProject.id) ?? demoBuildProject}
+          managedDomains={managedDomains}
+          protectedRootDomains={protectedRootDomains}
+          dedicatedDemoAccount={dedicatedDemoAccount}
+          onDeploy={handleDeployProjectDemo}
+          onClose={() => setDemoBuildProject(null)}
+        />
       )}
     </div>
   );
