@@ -88,6 +88,7 @@ export interface CatalogProject {
   renewal_bdt: number;
   billing_days: number;
   demo_url: string | null;
+  release_feed_url?: string | null;
   thumbnail_url?: string | null;
   github_repo: string;
   github_workflow: string;
@@ -100,6 +101,28 @@ export interface CatalogProject {
   is_active: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface ExternalReleaseFeedItem {
+  version: string;
+  date: string | null;
+  title: string;
+  summary: string | null;
+  badge: string | null;
+  theme_version: string | null;
+  changes: string[];
+  breaking: boolean;
+  d1_migration_required: boolean;
+}
+
+export interface ExternalReleaseFeedData {
+  configured: boolean;
+  ok: boolean;
+  feed_url: string;
+  latest_version: string | null;
+  updated_at: string | null;
+  releases: ExternalReleaseFeedItem[];
+  fetched_at: string;
 }
 
 export interface CfAccountRecord {

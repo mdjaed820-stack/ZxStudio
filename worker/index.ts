@@ -4195,7 +4195,7 @@ function buildUsageBucket(
 }
 
 async function incrementResellerUsage(
-  db: D1Database,
+  db: D1DatabaseLike,
   deploymentId: string,
   capacityWeight: number,
   delta: { api_requests?: number; bandwidth_mb?: number; topup_count?: number }
@@ -5046,7 +5046,11 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
 
   let syncedProductReleases: Array<ReturnType<typeof mapProductReleaseDbRow>> | undefined;
   if (Array.isArray(body.product_releases)) {
-    const syncRes = await syncProjectProductReleases(c.env.MASTER_DB, id, body.product_releases);
+    const syncRes = await syncProjectProductReleases(
+      c.env.MASTER_DB,
+      existing.id,
+      body.product_releases
+    );
     if (!syncRes.ok) {
       return c.json({ error: syncRes.error ?? 'Invalid release version data.' }, 400);
     }
