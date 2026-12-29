@@ -235,6 +235,10 @@ export interface ManagedDomainRecord {
   default_cname_target: string;
   has_dns_api_token: boolean;
   dns_api_token_hint: string | null;
+  router_account_id: string;
+  router_kv_namespace_id: string;
+  has_router_api_token: boolean;
+  router_api_token_hint: string | null;
   allow_for_demo: boolean;
   allow_for_reseller: boolean;
   is_active: boolean;
@@ -256,6 +260,10 @@ export interface MasterDomainConfig {
   default_cname_target: string;
   has_dns_api_token: boolean;
   dns_api_token_hint: string | null;
+  router_account_id?: string;
+  router_kv_namespace_id?: string;
+  has_router_api_token?: boolean;
+  router_api_token_hint?: string | null;
   enabled: boolean;
 }
 
@@ -510,6 +518,9 @@ export interface WorkerBindings {
   CLOUDFLARE_ZONE_ID?: string;   // Optional env fallback for master domain Cloudflare Zone ID
   CLOUDFLARE_DNS_API_TOKEN?: string; // Optional env fallback for master domain Edit zone DNS token
   DEFAULT_CNAME_TARGET?: string; // Optional fallback CNAME target host
+  ROUTER_ACCOUNT_ID?: string;    // Optional env fallback for Reverse Proxy Router Cloudflare Account ID
+  ROUTER_KV_NAMESPACE_ID?: string; // Optional env fallback for ROUTES_KV namespace ID
+  ROUTER_API_TOKEN?: string;     // Optional env fallback for Workers KV Storage: Edit token
 }
 
 export interface AuthUser {

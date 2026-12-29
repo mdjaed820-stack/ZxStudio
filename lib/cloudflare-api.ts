@@ -593,7 +593,7 @@ export interface CloudflareDnsRecordResult {
   content?: string;
   proxied?: boolean;
   updated?: boolean;
-  routing_mode?: 'worker_custom_domain' | 'dns_cname_proxied' | 'dns_cname_only';
+  routing_mode?: 'router_kv' | 'worker_custom_domain' | 'dns_cname_proxied' | 'dns_cname_only';
   error?: string;
 }
 
@@ -663,10 +663,382 @@ export function parseWorkerCustomDomainRef(
   return { isWorkerDomain: true, accountId: null, domainId: parts[0] || '' };
 }
 
+export function formatRouterKvRouteRef(
+  accountId: string,
+  namespaceId: string,
+  subdomainFqdn: string
+): string {
+  return `kvroute:${accountId.trim()}:${namespaceId.trim()}:${subdomainFqdn.trim().toLowerCase().replace(/\.$/, '')}`;
+}
+
+export function parseRouterKvRouteRef(
+  recordId: string
+):
+  | { isRouterKv: true; accountId: string; namespaceId: string; fqdn: string }
+  | { isRouterKv: false } {
+  const trimmed = recordId.trim();
+  if (!trimmed.startsWith('kvroute:')) return { isRouterKv: false };
+  const parts = trimmed.slice(8).split(':');
+  if (parts.length >= 3 && parts[0] && parts[1] && parts[2]) {
+    return {
+      isRouterKv: true,
+      accountId: parts[0].trim(),
+      namespaceId: parts[1].trim(),
+      fqdn: parts.slice(2).join(':').trim().toLowerCase().replace(/\.$/, ''),
+    };
+  }
+  return { isRouterKv: false };
+}
+
+export async function verifyRouterKvNamespace(
+  apiToken: string,
+  accountId: string,
+  namespaceId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const cleanToken = apiToken.trim();
+  const cleanAccountId = accountId.trim();
+  const cleanNamespaceId = namespaceId.trim();
+
+  if (!/^[a-fA-F0-9]{16,64}$/.test(cleanAccountId)) {
+    return { ok: false, error: 'Router Account ID must be a valid 32-character hexadecimal ID.' };
+  }
+  if (!/^[a-fA-F0-9]{16,64}$/.test(cleanNamespaceId)) {
+    return { ok: false, error: 'Router KV Namespace ID must be a valid 32-character hexadecimal ID.' };
+  }
+  if (!cleanToken || cleanToken.length < 8) {
+    return { ok: false, error: 'A valid Router API Token (Workers KV Storage: Edit) is required.' };
+  }
+
+  try {
+    const res = await fetch(
+      `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/storage/kv/namespaces/${encodeURIComponent(cleanNamespaceId)}/keys?limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${cleanToken}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    const payload = (await res.json().catch(() => null)) as CfEnvelope<unknown[]> | null;
+    if (!res.ok || !payload?.success) {
+      const cfErrors = Array.isArray(payload?.errors)
+        ? payload!.errors
+            .map((e) => (e?.code ? `[${e.code}] ${e.message}` : e?.message))
+            .filter(Boolean)
+            .join('; ')
+        : '';
+      return {
+        ok: false,
+        error:
+          cfErrors ||
+          `Cloudflare rejected ROUTES_KV credentials (HTTP ${res.status}). Ensure token has "Account -> Workers KV Storage -> Edit".`,
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to reach Cloudflare Workers KV API.',
+    };
+  }
+}
+
+/**
+ * Writes/overwrites a subdomain -> origin URL mapping directly in the Reverse Proxy Router's `ROUTES_KV` namespace:
+ *   PUT /client/v4/accounts/{account_id}/storage/kv/namespaces/{namespace_id}/values/{full_subdomain}
+ * Body is plain-text `https://<verified-live-output-hostname>`.
+ * Strictly blocks bare root domains (such as `jahid.one`).
+ */
+export async function upsertRouterKvRoute(options: {
+  apiToken: string;
+  accountId: string;
+  namespaceId: string;
+  subdomainFqdn: string;
+  targetOriginUrl: string;
+  rootDomain?: string | null;
+  existingRecordId?: string | null;
+  zoneId?: string | null;
+  zoneApiToken?: string | null;
+  workerApiToken?: string | null;
+}): Promise<CloudflareDnsRecordResult> {
+  const cleanToken = options.apiToken.trim();
+  const cleanAccountId = options.accountId.trim();
+  const cleanNamespaceId = options.namespaceId.trim();
+  const cleanSubdomain = options.subdomainFqdn.trim().toLowerCase().replace(/\.$/, '');
+  const cleanTargetHost = extractCleanOutputHostname(options.targetOriginUrl, cleanSubdomain);
+
+  if (!cleanToken || !cleanAccountId || !cleanNamespaceId || !cleanSubdomain || !cleanTargetHost) {
+    return {
+      ok: false,
+      error: 'Router Account ID, ROUTES_KV Namespace ID, Router API token, subdomain, and valid live output URL are required.',
+    };
+  }
+
+  let resolvedRoot = options.rootDomain?.trim().toLowerCase().replace(/\.$/, '') || null;
+  if (!resolvedRoot && options.zoneId?.trim() && options.zoneApiToken?.trim()) {
+    const zoneDetails = await fetchZoneDetails(options.zoneApiToken, options.zoneId);
+    resolvedRoot = zoneDetails?.name || null;
+  }
+
+  // Strict Root Domain Protection: never write or overwrite a bare root domain in ROUTES_KV
+  if (!isStrictSubdomainHost(cleanSubdomain, resolvedRoot)) {
+    return {
+      ok: false,
+      error: 'Root domain cannot be used directly. Only subdomains are allowed.',
+    };
+  }
+
+  // Clean up any legacy per-subdomain DNS CNAME or Workers Custom Domain record so it does not shadow the wildcard proxy route
+  const cleanZoneId = options.zoneId?.trim() || '';
+  const cleanZoneToken = options.zoneApiToken?.trim() || '';
+  if (cleanZoneId && cleanZoneToken) {
+    const storedId = (options.existingRecordId ?? '').trim();
+    if (storedId && !storedId.startsWith('kvroute:')) {
+      await deleteCloudflareDnsRecord(
+        cleanZoneToken,
+        cleanZoneId,
+        storedId,
+        options.workerApiToken
+      ).catch(() => {});
+    }
+    const exactDnsRecords = await queryCloudflareDnsRecordsByName(
+      cleanZoneToken,
+      cleanZoneId,
+      cleanSubdomain
+    );
+    for (const rec of exactDnsRecords) {
+      await deleteCloudflareDnsRecord(cleanZoneToken, cleanZoneId, rec.id).catch(() => {});
+    }
+  }
+
+  const originValue = `https://${cleanTargetHost}`;
+
+  try {
+    const res = await fetch(
+      `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/storage/kv/namespaces/${encodeURIComponent(cleanNamespaceId)}/values/${encodeURIComponent(cleanSubdomain)}`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${cleanToken}`,
+          'Content-Type': 'text/plain; charset=utf-8',
+        },
+        body: originValue,
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+
+    const payload = (await res.json().catch(() => null)) as CfEnvelope<unknown> | null;
+    if (!res.ok || payload?.success === false) {
+      const cfErrors = Array.isArray(payload?.errors)
+        ? payload!.errors
+            .map((e) => (e?.code ? `[${e.code}] ${e.message}` : e?.message))
+            .filter(Boolean)
+            .join('; ')
+        : '';
+      return {
+        ok: false,
+        error: cfErrors || `Cloudflare ROUTES_KV write failed (HTTP ${res.status}).`,
+      };
+    }
+
+    return {
+      ok: true,
+      record_id: formatRouterKvRouteRef(cleanAccountId, cleanNamespaceId, cleanSubdomain),
+      name: cleanSubdomain,
+      content: originValue,
+      proxied: true,
+      updated: true,
+      routing_mode: 'router_kv',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to reach Cloudflare Workers KV API.',
+    };
+  }
+}
+
+/**
+ * Deletes a subdomain entry from the Reverse Proxy Router's `ROUTES_KV` namespace:
+ *   DELETE /client/v4/accounts/{account_id}/storage/kv/namespaces/{namespace_id}/values/{full_subdomain}
+ */
+export async function deleteRouterKvRoute(options: {
+  apiToken: string;
+  accountId: string;
+  namespaceId: string;
+  subdomainFqdn: string;
+}): Promise<{ ok: boolean; deleted: boolean; alreadyGone?: boolean; error?: string }> {
+  const cleanToken = options.apiToken.trim();
+  const cleanAccountId = options.accountId.trim();
+  const cleanNamespaceId = options.namespaceId.trim();
+  const cleanSubdomain = options.subdomainFqdn.trim().toLowerCase().replace(/\.$/, '');
+
+  if (!cleanToken || !cleanAccountId || !cleanNamespaceId || !cleanSubdomain) {
+    return { ok: false, deleted: false, error: 'Missing Router KV credentials or subdomain key.' };
+  }
+  if (!isStrictSubdomainHost(cleanSubdomain)) {
+    return { ok: false, deleted: false, error: 'Root domain keys cannot be deleted from ROUTES_KV.' };
+  }
+
+  try {
+    const res = await fetch(
+      `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/storage/kv/namespaces/${encodeURIComponent(cleanNamespaceId)}/values/${encodeURIComponent(cleanSubdomain)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${cleanToken}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+
+    if (res.status === 404) {
+      return { ok: true, deleted: true, alreadyGone: true };
+    }
+
+    const payload = (await res.json().catch(() => null)) as CfEnvelope<unknown> | null;
+    if (!res.ok || payload?.success === false) {
+      const code = payload?.errors?.[0]?.code;
+      if (code === 10009) {
+        return { ok: true, deleted: true, alreadyGone: true };
+      }
+      return {
+        ok: false,
+        deleted: false,
+        error: formatCfApiErrors(
+          payload?.errors,
+          `Cloudflare ROUTES_KV delete failed (HTTP ${res.status}).`
+        ),
+      };
+    }
+
+    return { ok: true, deleted: true };
+  } catch (err) {
+    return {
+      ok: false,
+      deleted: false,
+      error: err instanceof Error ? err.message : 'Failed to delete ROUTES_KV route.',
+    };
+  }
+}
+
+const STRICT_FQDN_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/**
+ * Extracts a clean lowercase hostname from a live deployment output URL or host string
+ * (strips protocol, credentials, port, paths, query, hash, and trailing dot).
+ * Returns `null` if empty, invalid, or equal to `forbiddenHostname` (prevents circular CNAMEs).
+ */
+export function extractCleanOutputHostname(
+  rawUrlOrHost: string | null | undefined,
+  forbiddenHostname?: string | null
+): string | null {
+  const raw = typeof rawUrlOrHost === 'string' ? rawUrlOrHost.trim() : '';
+  if (!raw || raw.toLowerCase() === 'null' || raw.toLowerCase() === 'undefined') {
+    return null;
+  }
+
+  let candidate = raw;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      candidate = parsed.hostname;
+    } catch {
+      candidate = candidate.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+    }
+  } else {
+    candidate = candidate.split(/[/?#]/)[0] ?? '';
+  }
+
+  const host = candidate
+    .replace(/^[^@]*@/, '')
+    .replace(/:\d+$/, '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, '');
+
+  if (!host || host.length > 253 || !host.includes('.') || !STRICT_FQDN_REGEX.test(host)) {
+    return null;
+  }
+
+  const forbidden = (forbiddenHostname ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(/\.$/, '');
+  if (forbidden && host === forbidden) {
+    return null;
+  }
+
+  return host;
+}
+
+/**
+ * Checks that `hostname` is strictly a subdomain (never a bare root/apex domain).
+ */
+export function isStrictSubdomainHost(
+  hostname: string,
+  rootDomain?: string | null
+): boolean {
+  const cleanHost = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!cleanHost || !STRICT_FQDN_REGEX.test(cleanHost)) return false;
+
+  const cleanRoot = (rootDomain ?? '').trim().toLowerCase().replace(/\.$/, '');
+  if (cleanRoot) {
+    return cleanHost !== cleanRoot && cleanHost.endsWith(`.${cleanRoot}`);
+  }
+
+  const labels = cleanHost.split('.').filter(Boolean);
+  return labels.length >= 3;
+}
+
+/**
+ * Queries Cloudflare Workers API to verify a deployed Worker script actually exists on `cfAccountId`
+ * and resolves its live `<worker>.<account_subdomain>.workers.dev` output hostname.
+ */
+export async function resolveWorkerOutputHostnameFromCloudflare(
+  apiToken: string,
+  cfAccountId: string,
+  workerName: string
+): Promise<string | null> {
+  const cleanToken = apiToken.trim();
+  const cleanAccountId = cfAccountId.trim();
+  const cleanWorker = workerName.trim().toLowerCase();
+  if (!cleanToken || !cleanAccountId || !cleanWorker) return null;
+
+  try {
+    // Verify the Worker script actually exists on this account before trusting its workers.dev host
+    const scriptRes = await fetch(
+      `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/workers/scripts/${encodeURIComponent(cleanWorker)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${cleanToken}`,
+        },
+        signal: AbortSignal.timeout(6000),
+      }
+    );
+    if (!scriptRes.ok) {
+      return null;
+    }
+
+    const accountSub = await fetchAccountWorkersSubdomain(cleanToken, cleanAccountId);
+    if (!accountSub) return null;
+    return extractCleanOutputHostname(`${cleanWorker}.${accountSub}.workers.dev`);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Attaches a subdomain under a managed zone directly to a Worker in the SAME Cloudflare account
  * using the Workers Custom Domain API (`PUT /client/v4/accounts/{account_id}/workers/domains`).
- * This completely avoids `Error 1014: CNAME Cross-User Banned` on proxied `*.workers.dev` CNAMEs.
+ * Enforces strict subdomain-only protection and removes existing DNS records before binding.
  */
 export async function attachWorkerCustomDomain(options: {
   workerApiToken?: string | null;
@@ -676,6 +1048,8 @@ export async function attachWorkerCustomDomain(options: {
   hostname: string;
   service: string;
   environment?: string;
+  existingRecordId?: string | null;
+  rootDomain?: string | null;
 }): Promise<CloudflareDnsRecordResult> {
   const cleanAccountId = options.accountId.trim();
   const cleanZoneId = options.zoneId.trim();
@@ -696,6 +1070,28 @@ export async function attachWorkerCustomDomain(options: {
       ok: false,
       error: 'Account ID, Zone ID, hostname, Worker service name, and API token are required for Workers Custom Domain.',
     };
+  }
+
+  // Strict Root Domain Protection: never overwrite or delete a bare root/apex domain
+  const dnsVerifyToken = (options.zoneApiToken || tokenCandidates[0]).trim();
+  const zoneDetails = await fetchZoneDetails(dnsVerifyToken, cleanZoneId);
+  const resolvedRoot = options.rootDomain?.trim().toLowerCase() || zoneDetails?.name || null;
+  if (!isStrictSubdomainHost(cleanHostname, resolvedRoot)) {
+    return {
+      ok: false,
+      error: 'Root domain cannot be used directly. Only subdomains are allowed.',
+    };
+  }
+
+  // Clean Remove-Then-Re-Add: delete any existing DNS records for this exact subdomain first
+  if (dnsVerifyToken) {
+    if (options.existingRecordId && !options.existingRecordId.startsWith('wdom:')) {
+      await deleteCloudflareDnsRecord(dnsVerifyToken, cleanZoneId, options.existingRecordId).catch(() => {});
+    }
+    const existingDns = await queryCloudflareDnsRecordsByName(dnsVerifyToken, cleanZoneId, cleanHostname);
+    for (const rec of existingDns) {
+      await deleteCloudflareDnsRecord(dnsVerifyToken, cleanZoneId, rec.id).catch(() => {});
+    }
   }
 
   const endpoint = `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/workers/domains`;
@@ -726,7 +1122,7 @@ export async function attachWorkerCustomDomain(options: {
 
       let { res, payload } = await attemptAttach();
 
-      // If a stale raw DNS record (e.g. legacy CNAME to workers.dev) blocks Custom Domain attachment, remove & retry once
+      // If a stale raw DNS record blocks Custom Domain attachment, remove & retry once
       if (!res.ok || !payload?.success || !payload.result?.id) {
         const errText = formatCfApiErrors(payload?.errors, '');
         const hasDnsConflict =
@@ -821,92 +1217,38 @@ async function queryCloudflareDnsRecordsByName(
   }
 }
 
-async function updateCloudflareDnsRecordByPut(
+async function deleteAllSubdomainDnsRecords(
   apiToken: string,
   zoneId: string,
-  recordId: string,
-  recordBody: {
-    type: 'CNAME';
-    name: string;
-    content: string;
-    proxied: boolean;
-    ttl: number;
-    comment?: string;
+  cleanName: string,
+  existingRecordId?: string | null,
+  workerApiToken?: string | null
+): Promise<void> {
+  if (!isStrictSubdomainHost(cleanName)) {
+    return;
   }
-): Promise<CloudflareDnsRecordResult> {
-  const response = await fetch(
-    `${CF_API_BASE}/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(recordId)}`,
-    {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(recordBody),
-      signal: AbortSignal.timeout(8000),
-    }
-  );
+  const deletedIds = new Set<string>();
+  const trimmedStoredId = (existingRecordId ?? '').trim();
 
-  const payload = (await response.json().catch(() => null)) as CfEnvelope<CfDnsRecordPayload> | null;
-  if (!response.ok || !payload?.success || !payload.result?.id) {
-    return {
-      ok: false,
-      error: formatCfApiErrors(
-        payload?.errors,
-        `Cloudflare DNS record update failed (HTTP ${response.status}).`
-      ),
-    };
+  if (trimmedStoredId) {
+    await deleteCloudflareDnsRecord(apiToken, zoneId, trimmedStoredId, workerApiToken).catch(() => {});
+    deletedIds.add(trimmedStoredId);
   }
 
-  return {
-    ok: true,
-    record_id: payload.result.id,
-    name: payload.result.name,
-    content: payload.result.content,
-    proxied: Boolean(payload.result.proxied),
-    updated: true,
-  };
-}
-
-async function upsertExistingRecordsForHost(
-  apiToken: string,
-  zoneId: string,
-  existingRecords: CfDnsRecordPayload[],
-  recordBody: {
-    type: 'CNAME';
-    name: string;
-    content: string;
-    proxied: boolean;
-    ttl: number;
-    comment?: string;
-  }
-): Promise<CloudflareDnsRecordResult | null> {
-  // Prioritize existing CNAME, otherwise A / AAAA / first record matching the host
-  const conflicting = existingRecords.filter((r) =>
-    ['CNAME', 'A', 'AAAA'].includes((r.type || '').toUpperCase())
-  );
-  const candidates = conflicting.length > 0 ? conflicting : existingRecords;
-  if (candidates.length === 0) return null;
-
-  const primary =
-    candidates.find((r) => (r.type || '').toUpperCase() === 'CNAME') ?? candidates[0];
-
-  // If both A and AAAA exist for the same host, remove extras so PUT to CNAME succeeds cleanly
-  if (conflicting.length > 1) {
-    for (const extra of conflicting) {
-      if (extra.id !== primary.id) {
-        await deleteCloudflareDnsRecord(apiToken, zoneId, extra.id).catch(() => {});
-      }
+  const existingRecords = await queryCloudflareDnsRecordsByName(apiToken, zoneId, cleanName);
+  for (const rec of existingRecords) {
+    if (rec.id && !deletedIds.has(rec.id)) {
+      await deleteCloudflareDnsRecord(apiToken, zoneId, rec.id).catch(() => {});
+      deletedIds.add(rec.id);
     }
   }
-
-  return updateCloudflareDnsRecordByPut(apiToken, zoneId, primary.id, recordBody);
 }
 
 /**
- * Idempotently creates or updates a proxied (`proxied: true`) CNAME record on a Cloudflare Zone
- * (`GET ?name=` -> `PUT` if present, otherwise `POST`, with automatic `81053` conflict fallback to `GET` -> `PUT`)
- * so Universal SSL is provisioned automatically without failing on rebuilds/redeploys.
+ * Cleanly removes any existing DNS record(s) for `subdomainFqdn` (both stored `existingRecordId`
+ * and `GET /zones/{zone_id}/dns_records?name={subdomainFqdn}` -> `DELETE`), then creates a brand-new
+ * CNAME record (`POST /zones/{zone_id}/dns_records`) pointing directly to the verified output hostname.
+ * Never deletes or overwrites bare root/apex domains.
  */
 export async function createProxiedCnameRecord(
   apiToken: string,
@@ -914,21 +1256,31 @@ export async function createProxiedCnameRecord(
   subdomainFqdn: string,
   targetHost: string,
   comment?: string,
-  options?: { proxied?: boolean }
+  options?: {
+    proxied?: boolean;
+    existingRecordId?: string | null;
+    workerApiToken?: string | null;
+    rootDomain?: string | null;
+  }
 ): Promise<CloudflareDnsRecordResult> {
   const cleanZoneId = zoneId.trim();
   const cleanToken = apiToken.trim();
   const cleanName = subdomainFqdn.trim().toLowerCase().replace(/\.$/, '');
-  const cleanTarget = targetHost
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\//, '')
-    .replace(/\/.*$/, '')
-    .replace(/\.$/, '');
+  const cleanTarget = extractCleanOutputHostname(targetHost, cleanName);
   const proxiedFlag = options?.proxied !== false;
 
   if (!cleanZoneId || !cleanToken || !cleanName || !cleanTarget) {
-    return { ok: false, error: 'Zone ID, API token, subdomain, and CNAME target are required.' };
+    return { ok: false, error: 'Zone ID, API token, subdomain, and valid live output hostname are required.' };
+  }
+
+  // Strict Root Domain Protection: never allow deleting or creating CNAME records on a bare root domain
+  const zoneDetails = await fetchZoneDetails(cleanToken, cleanZoneId);
+  const resolvedRoot = options?.rootDomain?.trim().toLowerCase() || zoneDetails?.name || null;
+  if (!isStrictSubdomainHost(cleanName, resolvedRoot)) {
+    return {
+      ok: false,
+      error: 'Root domain cannot be used directly. Only subdomains are allowed.',
+    };
   }
 
   const recordBody = {
@@ -940,29 +1292,7 @@ export async function createProxiedCnameRecord(
     ...(comment ? { comment: comment.slice(0, 100) } : {}),
   };
 
-  try {
-    // 1. Pre-check for an existing DNS record with the same host name
-    const existingRecords = await queryCloudflareDnsRecordsByName(
-      cleanToken,
-      cleanZoneId,
-      cleanName
-    );
-    if (existingRecords.length > 0) {
-      const updated = await upsertExistingRecordsForHost(
-        cleanToken,
-        cleanZoneId,
-        existingRecords,
-        recordBody
-      );
-      if (updated) {
-        return {
-          ...updated,
-          routing_mode: updated.proxied ? 'dns_cname_proxied' : 'dns_cname_only',
-        };
-      }
-    }
-
-    // 2. Create new record via POST
+  const postNewRecord = async () => {
     const response = await fetch(
       `${CF_API_BASE}/zones/${encodeURIComponent(cleanZoneId)}/dns_records`,
       {
@@ -975,8 +1305,24 @@ export async function createProxiedCnameRecord(
         signal: AbortSignal.timeout(8000),
       }
     );
-
     const payload = (await response.json().catch(() => null)) as CfEnvelope<CfDnsRecordPayload> | null;
+    return { response, payload };
+  };
+
+  try {
+    // Step A: Delete any stored record_id or existing DNS records matching this exact subdomain
+    await deleteAllSubdomainDnsRecords(
+      cleanToken,
+      cleanZoneId,
+      cleanName,
+      options?.existingRecordId,
+      options?.workerApiToken
+    );
+
+    // Step B: Create a brand-new CNAME record pointing to the freshly captured live output hostname
+    let { response, payload } = await postNewRecord();
+
+    // If an [81053] conflict still surfaced (propagation race), delete conflicting host records & re-POST once
     if (!response.ok || !payload?.success || !payload.result?.id) {
       const isAlreadyExists81053 =
         Array.isArray(payload?.errors) &&
@@ -986,29 +1332,15 @@ export async function createProxiedCnameRecord(
             (typeof e?.message === 'string' && /already exists/i.test(e.message))
         );
 
-      // 3. Fallback when POST returns [81053] "An A, AAAA, or CNAME record with that host already exists"
       if (isAlreadyExists81053) {
-        const conflictRecords = await queryCloudflareDnsRecordsByName(
-          cleanToken,
-          cleanZoneId,
-          cleanName
-        );
-        if (conflictRecords.length > 0) {
-          const fallbackUpdated = await upsertExistingRecordsForHost(
-            cleanToken,
-            cleanZoneId,
-            conflictRecords,
-            recordBody
-          );
-          if (fallbackUpdated) {
-            return {
-              ...fallbackUpdated,
-              routing_mode: fallbackUpdated.proxied ? 'dns_cname_proxied' : 'dns_cname_only',
-            };
-          }
-        }
+        await deleteAllSubdomainDnsRecords(cleanToken, cleanZoneId, cleanName);
+        const retried = await postNewRecord();
+        response = retried.response;
+        payload = retried.payload;
       }
+    }
 
+    if (!response.ok || !payload?.success || !payload.result?.id) {
       return {
         ok: false,
         error: formatCfApiErrors(
@@ -1037,19 +1369,32 @@ export async function createProxiedCnameRecord(
 }
 
 /**
- * Deletes an orphaned subdomain DNS record (`DELETE /zones/{zone_id}/dns_records/{record_id}`)
- * or Workers Custom Domain binding (`DELETE /accounts/{account_id}/workers/domains/{id}`)
+ * Deletes an orphaned subdomain DNS record (`DELETE /zones/{zone_id}/dns_records/{record_id}`),
+ * Workers Custom Domain binding (`DELETE /accounts/{account_id}/workers/domains/{id}`),
+ * or Reverse Proxy Router KV route (`DELETE /accounts/{account_id}/storage/kv/namespaces/{namespace_id}/values/{fqdn}`)
  * when a demo host expires or a reseller host is deleted.
  */
 export async function deleteCloudflareDnsRecord(
   apiToken: string,
   zoneId: string,
   recordId: string,
-  workerApiToken?: string | null
+  workerApiToken?: string | null,
+  routerApiToken?: string | null
 ): Promise<{ ok: boolean; deleted: boolean; alreadyGone?: boolean; error?: string }> {
   const cleanZoneId = zoneId.trim();
   const cleanToken = apiToken.trim();
   const cleanRecordId = recordId.trim();
+
+  const parsedKvRoute = parseRouterKvRouteRef(cleanRecordId);
+  if (parsedKvRoute.isRouterKv) {
+    const kvToken = routerApiToken?.trim() || cleanToken || workerApiToken?.trim() || '';
+    return deleteRouterKvRoute({
+      apiToken: kvToken,
+      accountId: parsedKvRoute.accountId,
+      namespaceId: parsedKvRoute.namespaceId,
+      subdomainFqdn: parsedKvRoute.fqdn,
+    });
+  }
 
   if (!cleanRecordId || (!cleanToken && !workerApiToken?.trim())) {
     return { ok: false, deleted: false, error: 'Missing apiToken or recordId.' };
@@ -1153,17 +1498,69 @@ export async function deleteCloudflareDnsRecord(
 }
 
 /**
- * Checks whether a Master Domain subdomain (Workers Custom Domain or CNAME record) is live & SSL active.
+ * Checks whether a Master Domain subdomain (ROUTES_KV route, Workers Custom Domain, or CNAME record) is live & SSL active.
  */
 export async function checkSubdomainDnsRecordStatus(
   apiToken: string,
   zoneId: string,
   recordId: string,
-  workerApiToken?: string | null
+  workerApiToken?: string | null,
+  routerApiToken?: string | null
 ): Promise<{
   status: 'live_ssl_active' | 'propagating' | 'dns_error';
   detail: string;
 }> {
+  const parsedKvRoute = parseRouterKvRouteRef(recordId);
+  if (parsedKvRoute.isRouterKv) {
+    const kvToken = routerApiToken?.trim() || apiToken.trim() || workerApiToken?.trim() || '';
+    if (!kvToken) {
+      return {
+        status: 'dns_error',
+        detail: 'Router API Token is not configured to verify ROUTES_KV mapping.',
+      };
+    }
+    try {
+      const res = await fetch(
+        `${CF_API_BASE}/accounts/${encodeURIComponent(parsedKvRoute.accountId)}/storage/kv/namespaces/${encodeURIComponent(parsedKvRoute.namespaceId)}/values/${encodeURIComponent(parsedKvRoute.fqdn)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${kvToken}`,
+          },
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (res.status === 404) {
+        return {
+          status: 'dns_error',
+          detail: `ROUTES_KV mapping for ${parsedKvRoute.fqdn} was not found.`,
+        };
+      }
+      if (!res.ok) {
+        return {
+          status: 'dns_error',
+          detail: `ROUTES_KV check failed (HTTP ${res.status}).`,
+        };
+      }
+      const targetOrigin = (await res.text().catch(() => '')).trim();
+      if (!targetOrigin || !/^https?:\/\//i.test(targetOrigin)) {
+        return {
+          status: 'dns_error',
+          detail: `ROUTES_KV entry for ${parsedKvRoute.fqdn} is empty or invalid ("${targetOrigin || 'empty'}").`,
+        };
+      }
+      return {
+        status: 'live_ssl_active',
+        detail: `Reverse Proxy Router (ROUTES_KV) ${parsedKvRoute.fqdn} -> ${targetOrigin} is active with Cloudflare Edge SSL.`,
+      };
+    } catch (err) {
+      return {
+        status: 'dns_error',
+        detail: err instanceof Error ? err.message : 'Failed to verify ROUTES_KV route.',
+      };
+    }
+  }
+
   const parsedWorkerDomain = parseWorkerCustomDomainRef(recordId);
   if (parsedWorkerDomain.isWorkerDomain) {
     let targetAccountId = parsedWorkerDomain.accountId;

@@ -23,11 +23,17 @@ import {
   deleteCloudflareDnsRecord,
   deleteCloudflareZone,
   deletePendingZone,
+  extractCleanOutputHostname,
   fetchAccountWorkersSubdomain,
   fetchZoneDetails,
+  isStrictSubdomainHost,
+  parseRouterKvRouteRef,
   parseWorkerCustomDomainRef,
+  resolveWorkerOutputHostnameFromCloudflare,
+  upsertRouterKvRoute,
   verifyCloudflareAccount,
   verifyCloudflareMasterZone,
+  verifyRouterKvNamespace,
 } from '../lib/cloudflare-api';
 import {
   decryptToken,
@@ -626,17 +632,21 @@ async function ensureSchema(
     await db
       .prepare(
         `CREATE TABLE IF NOT EXISTS managed_domains (
-           id                   TEXT PRIMARY KEY,
-           domain_name          TEXT NOT NULL UNIQUE,
-           zone_id              TEXT NOT NULL,
-           dns_api_token_enc    TEXT NOT NULL DEFAULT '',
-           dns_api_token_hint   TEXT,
-           default_cname_target TEXT NOT NULL DEFAULT '',
-           allow_for_demo       INTEGER NOT NULL DEFAULT 1,
-           allow_for_reseller   INTEGER NOT NULL DEFAULT 1,
-           is_active            INTEGER NOT NULL DEFAULT 1,
-           created_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-           updated_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+           id                     TEXT PRIMARY KEY,
+           domain_name            TEXT NOT NULL UNIQUE,
+           zone_id                TEXT NOT NULL,
+           dns_api_token_enc      TEXT NOT NULL DEFAULT '',
+           dns_api_token_hint     TEXT,
+           router_account_id      TEXT NOT NULL DEFAULT '',
+           router_kv_namespace_id TEXT NOT NULL DEFAULT '',
+           router_api_token_enc   TEXT NOT NULL DEFAULT '',
+           router_api_token_hint  TEXT,
+           default_cname_target   TEXT NOT NULL DEFAULT '',
+           allow_for_demo         INTEGER NOT NULL DEFAULT 1,
+           allow_for_reseller     INTEGER NOT NULL DEFAULT 1,
+           is_active              INTEGER NOT NULL DEFAULT 1,
+           created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          )`
       )
       .run();
@@ -742,6 +752,11 @@ async function ensureSchema(
       `ALTER TABLE demo_deployments ADD COLUMN github_run_url TEXT`,
       `ALTER TABLE demo_deployments ADD COLUMN last_error TEXT`,
       `ALTER TABLE demo_deployments ADD COLUMN updated_at TEXT`,
+      // managed_domains (Reverse Proxy Router ROUTES_KV configuration)
+      `ALTER TABLE managed_domains ADD COLUMN router_account_id TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE managed_domains ADD COLUMN router_kv_namespace_id TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE managed_domains ADD COLUMN router_api_token_enc TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE managed_domains ADD COLUMN router_api_token_hint TEXT`,
     ];
 
     for (const stmt of alterStatements) {
@@ -1068,6 +1083,11 @@ interface MasterDomainRuntimeConfig {
   api_token: string;
   has_dns_api_token: boolean;
   dns_api_token_hint: string | null;
+  router_account_id: string;
+  router_kv_namespace_id: string;
+  router_api_token: string;
+  has_router_api_token: boolean;
+  router_api_token_hint: string | null;
   enabled: boolean;
 }
 
@@ -1112,8 +1132,35 @@ async function resolveMasterDomainRuntimeConfig(
     }
   }
 
+  const routerAccountId = (settingsMap.router_account_id || env.ROUTER_ACCOUNT_ID || '').trim();
+  const routerKvNamespaceId = (
+    settingsMap.router_kv_namespace_id ||
+    env.ROUTER_KV_NAMESPACE_ID ||
+    ''
+  ).trim();
+  let routerApiToken = (env.ROUTER_API_TOKEN ?? '').trim();
+  let routerTokenHint =
+    settingsMap.router_api_token_hint ||
+    (routerApiToken ? getTokenHint(routerApiToken) : null);
+
+  if (settingsMap.router_api_token_enc && settingsMap.router_api_token_enc.trim()) {
+    try {
+      const aesSecret = await resolveEncryptionSecret(env);
+      const decrypted = (await decryptToken(settingsMap.router_api_token_enc, aesSecret)).trim();
+      if (decrypted) {
+        routerApiToken = decrypted;
+        routerTokenHint = settingsMap.router_api_token_hint || getTokenHint(decrypted);
+      }
+    } catch {
+      // Fall back to env.ROUTER_API_TOKEN if decryption fails
+    }
+  }
+
   const hasToken = Boolean(
     apiToken || (settingsMap.cloudflare_dns_api_token_enc && settingsMap.cloudflare_dns_api_token_enc.trim())
+  );
+  const hasRouterToken = Boolean(
+    routerApiToken || (settingsMap.router_api_token_enc && settingsMap.router_api_token_enc.trim())
   );
 
   return {
@@ -1123,7 +1170,15 @@ async function resolveMasterDomainRuntimeConfig(
     api_token: apiToken,
     has_dns_api_token: hasToken,
     dns_api_token_hint: tokenHint,
-    enabled: Boolean(masterDomain && zoneId && apiToken),
+    router_account_id: routerAccountId,
+    router_kv_namespace_id: routerKvNamespaceId,
+    router_api_token: routerApiToken,
+    has_router_api_token: hasRouterToken,
+    router_api_token_hint: routerTokenHint,
+    enabled: Boolean(
+      masterDomain &&
+        ((zoneId && apiToken) || (routerAccountId && routerKvNamespaceId && routerApiToken))
+    ),
   };
 }
 
@@ -1136,6 +1191,10 @@ function serializePublicMasterDomainConfig(
     default_cname_target: cfg.default_cname_target,
     has_dns_api_token: cfg.has_dns_api_token,
     dns_api_token_hint: cfg.dns_api_token_hint,
+    router_account_id: cfg.router_account_id,
+    router_kv_namespace_id: cfg.router_kv_namespace_id,
+    has_router_api_token: cfg.has_router_api_token,
+    router_api_token_hint: cfg.router_api_token_hint,
     enabled: cfg.enabled,
   };
 }
@@ -1146,6 +1205,10 @@ interface ManagedDomainDbRow {
   zone_id: string;
   dns_api_token_enc: string;
   dns_api_token_hint: string | null;
+  router_account_id?: string | null;
+  router_kv_namespace_id?: string | null;
+  router_api_token_enc?: string | null;
+  router_api_token_hint?: string | null;
   default_cname_target: string;
   allow_for_demo: number;
   allow_for_reseller: number;
@@ -1157,6 +1220,8 @@ interface ManagedDomainDbRow {
 interface ManagedDomainRuntimeRecord extends ManagedDomainRecord {
   api_token: string;
   dns_api_token_enc: string;
+  router_api_token: string;
+  router_api_token_enc: string;
 }
 
 function serializeManagedDomainRow(row: ManagedDomainDbRow): ManagedDomainRecord {
@@ -1167,6 +1232,10 @@ function serializeManagedDomainRow(row: ManagedDomainDbRow): ManagedDomainRecord
     default_cname_target: row.default_cname_target || '',
     has_dns_api_token: Boolean(row.dns_api_token_enc && row.dns_api_token_enc.trim()),
     dns_api_token_hint: row.dns_api_token_hint ?? null,
+    router_account_id: (row.router_account_id ?? '').trim(),
+    router_kv_namespace_id: (row.router_kv_namespace_id ?? '').trim(),
+    has_router_api_token: Boolean(row.router_api_token_enc && row.router_api_token_enc.trim()),
+    router_api_token_hint: row.router_api_token_hint ?? null,
     allow_for_demo: row.allow_for_demo === 1,
     allow_for_reseller: row.allow_for_reseller === 1,
     is_active: row.is_active === 1,
@@ -1237,10 +1306,36 @@ async function hydrateManagedDomainRuntime(
       // Fallback to env token if decryption fails
     }
   }
+
+  let routerAccountId = (row.router_account_id ?? '').trim();
+  let routerKvNamespaceId = (row.router_kv_namespace_id ?? '').trim();
+  let routerApiToken = (env.ROUTER_API_TOKEN ?? '').trim();
+
+  if (row.router_api_token_enc && row.router_api_token_enc.trim()) {
+    try {
+      const aesSecret = await resolveEncryptionSecret(env);
+      const decryptedRouter = (await decryptToken(row.router_api_token_enc, aesSecret)).trim();
+      if (decryptedRouter) routerApiToken = decryptedRouter;
+    } catch {
+      // Fallback to global/env router token
+    }
+  }
+
+  if (!routerAccountId || !routerKvNamespaceId || !routerApiToken) {
+    const globalCfg = await resolveMasterDomainRuntimeConfig(env);
+    if (!routerAccountId) routerAccountId = globalCfg.router_account_id;
+    if (!routerKvNamespaceId) routerKvNamespaceId = globalCfg.router_kv_namespace_id;
+    if (!routerApiToken) routerApiToken = globalCfg.router_api_token;
+  }
+
   return {
     ...serializeManagedDomainRow(row),
+    router_account_id: routerAccountId,
+    router_kv_namespace_id: routerKvNamespaceId,
     api_token: apiToken,
     dns_api_token_enc: row.dns_api_token_enc || '',
+    router_api_token: routerApiToken,
+    router_api_token_enc: row.router_api_token_enc || '',
   };
 }
 
@@ -1321,12 +1416,18 @@ async function pickActiveManagedDomainForPurpose(
   if (!env.MASTER_DB) return null;
   await ensureLegacyMasterDomainMigrated(env);
 
+  const hasRoutingCredentials = (d: ManagedDomainRuntimeRecord) =>
+    Boolean(
+      (d.zone_id && d.api_token) ||
+        (d.router_account_id && d.router_kv_namespace_id && d.router_api_token)
+    );
+
   if (preferredDomainId && preferredDomainId.trim()) {
     const preferred = await resolveManagedDomainById(env, preferredDomainId.trim());
     if (
       preferred &&
       preferred.is_active &&
-      preferred.api_token &&
+      hasRoutingCredentials(preferred) &&
       ((purpose === 'demo' && preferred.allow_for_demo) ||
         (purpose === 'reseller' && preferred.allow_for_reseller))
     ) {
@@ -1343,7 +1444,7 @@ async function pickActiveManagedDomainForPurpose(
   const rows = await env.MASTER_DB.prepare(sql).all<ManagedDomainDbRow>();
   for (const row of rows.results) {
     const hydrated = await hydrateManagedDomainRuntime(env, row);
-    if (hydrated.zone_id && hydrated.api_token) {
+    if (hasRoutingCredentials(hydrated)) {
       return hydrated;
     }
   }
@@ -1357,20 +1458,34 @@ interface ProvisionSubdomainOutcome {
   live_url: string | null;
   record_id: string | null;
   managed_domain_id: string | null;
+  target_host?: string | null;
   dns_status: SubdomainDnsStatus;
-  routing_mode?: 'worker_custom_domain' | 'dns_cname_proxied' | 'dns_cname_only';
+  routing_mode?: 'router_kv' | 'worker_custom_domain' | 'dns_cname_proxied' | 'dns_cname_only';
   warning?: string;
   error?: string;
 }
 
+interface SubdomainTargetResolution {
+  configured: boolean;
+  ok: boolean;
+  fqdn: string | null;
+  managed_domain_id: string | null;
+  root_domain: string | null;
+  zone_id: string;
+  api_token: string;
+  default_cname_target: string;
+  router_account_id: string;
+  router_kv_namespace_id: string;
+  router_api_token: string;
+  error?: string;
+}
+
 /**
- * Generates (or validates) a collision-free branded subdomain under an active Managed Domain Pool entry.
- * - Same Cloudflare account as Worker: uses Workers Custom Domain API (`PUT /accounts/{account_id}/workers/domains`)
- *   instead of a raw proxied `*.workers.dev` CNAME (eliminating Cloudflare Error 1014).
- * - Different Cloudflare account: never creates a `proxied: true` CNAME to another account's `*.workers.dev`;
- *   falls back to DNS-only `CNAME` (`proxied: false`) with an explanatory cross-account warning.
+ * Validates and reserves a collision-free branded subdomain under an active Managed Domain Pool entry
+ * WITHOUT touching Cloudflare DNS yet. DNS creation runs strictly AFTER a build succeeds and returns
+ * a verified live output URL/hostname.
  */
-async function provisionAutomatedBrandedSubdomain(
+async function reserveBrandedSubdomainPlan(
   env: HonoAppEnv['Bindings'],
   options: {
     purpose?: 'demo' | 'reseller';
@@ -1378,14 +1493,9 @@ async function provisionAutomatedBrandedSubdomain(
     prefix?: string | null;
     exactSubdomainLabel?: string | null;
     exactFqdn?: string | null;
-    targetUrlOrHost?: string | null;
-    workerAccountId?: string | null;
-    workerApiToken?: string | null;
-    workerName?: string | null;
-    comment?: string;
     excludeDeploymentId?: string | null;
   }
-): Promise<ProvisionSubdomainOutcome> {
+): Promise<SubdomainTargetResolution> {
   const purpose = options.purpose ?? 'reseller';
   const protectedRoots = await getProtectedManagedRootNames(env);
 
@@ -1395,14 +1505,21 @@ async function provisionAutomatedBrandedSubdomain(
   if (options.exactFqdn && options.exactFqdn.trim()) {
     const hostCheck = validateHostAgainstProtectedRoots(options.exactFqdn, protectedRoots);
     if (!hostCheck.valid) {
-      return {
+      const emptyFail = {
         configured: true,
         ok: false,
         fqdn: null,
-        live_url: null,
-        record_id: null,
         managed_domain_id: null,
-        dns_status: 'dns_error',
+        root_domain: null,
+        zone_id: '',
+        api_token: '',
+        default_cname_target: '',
+        router_account_id: '',
+        router_kv_namespace_id: '',
+        router_api_token: '',
+      };
+      return {
+        ...emptyFail,
         error: hostCheck.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
       };
     }
@@ -1413,10 +1530,14 @@ async function provisionAutomatedBrandedSubdomain(
           configured: true,
           ok: false,
           fqdn: hostCheck.normalized,
-          live_url: null,
-          record_id: null,
           managed_domain_id: selectedDomain?.id ?? null,
-          dns_status: 'dns_error',
+          root_domain: hostCheck.matchedManagedRoot,
+          zone_id: '',
+          api_token: '',
+          default_cname_target: '',
+          router_account_id: '',
+          router_kv_namespace_id: '',
+          router_api_token: '',
           error: `Managed domain "${hostCheck.matchedManagedRoot}" is not active in the Managed Domains Pool.`,
         };
       }
@@ -1428,10 +1549,14 @@ async function provisionAutomatedBrandedSubdomain(
           configured: true,
           ok: false,
           fqdn: hostCheck.normalized,
-          live_url: null,
-          record_id: null,
           managed_domain_id: selectedDomain.id,
-          dns_status: 'dns_error',
+          root_domain: selectedDomain.domain_name,
+          zone_id: '',
+          api_token: '',
+          default_cname_target: '',
+          router_account_id: '',
+          router_kv_namespace_id: '',
+          router_api_token: '',
           error: `Managed domain "${selectedDomain.domain_name}" is not enabled for ${purpose} builds.`,
         };
       }
@@ -1445,12 +1570,14 @@ async function provisionAutomatedBrandedSubdomain(
     );
   }
 
-  // Fallback to legacy single master domain config if pool is empty and no specific managed domain ID was requested
   let zoneId = selectedDomain?.zone_id ?? '';
   let apiToken = selectedDomain?.api_token ?? '';
   let rootDomain = selectedDomain?.domain_name ?? '';
   let defaultCnameTarget = selectedDomain?.default_cname_target ?? '';
-  let managedDomainId: string | null = selectedDomain?.id ?? null;
+  let routerAccountId = selectedDomain?.router_account_id ?? '';
+  let routerKvNamespaceId = selectedDomain?.router_kv_namespace_id ?? '';
+  let routerApiToken = selectedDomain?.router_api_token ?? '';
+  const managedDomainId: string | null = selectedDomain?.id ?? null;
 
   if (!selectedDomain && !options.managedDomainId) {
     const legacy = await resolveMasterDomainRuntimeConfig(env);
@@ -1459,40 +1586,31 @@ async function provisionAutomatedBrandedSubdomain(
       apiToken = legacy.api_token;
       rootDomain = legacy.master_domain;
       defaultCnameTarget = legacy.default_cname_target;
+      routerAccountId = legacy.router_account_id;
+      routerKvNamespaceId = legacy.router_kv_namespace_id;
+      routerApiToken = legacy.router_api_token;
     }
   }
 
-  if (!rootDomain || !zoneId || !apiToken) {
+  const hasRouterKv = Boolean(routerAccountId && routerKvNamespaceId && routerApiToken);
+  const hasZoneDns = Boolean(zoneId && apiToken);
+
+  if (!rootDomain || (!hasZoneDns && !hasRouterKv)) {
     return {
       configured: false,
       ok: false,
       fqdn: null,
-      live_url: null,
-      record_id: null,
       managed_domain_id: null,
-      dns_status: 'propagating',
+      root_domain: null,
+      zone_id: '',
+      api_token: '',
+      default_cname_target: '',
+      router_account_id: '',
+      router_kv_namespace_id: '',
+      router_api_token: '',
       error: options.managedDomainId
-        ? 'Selected managed domain is inactive or missing Cloudflare DNS credentials.'
+        ? 'Selected managed domain is inactive or missing Cloudflare DNS / Router KV credentials.'
         : undefined,
-    };
-  }
-
-  const rawTarget = (options.targetUrlOrHost ?? '').trim();
-  const normalizedTarget = rawTarget
-    ? getPublicSiteHost(rawTarget).toLowerCase().replace(/\.$/, '')
-    : defaultCnameTarget;
-  const cnameTarget = normalizedTarget || defaultCnameTarget;
-
-  if (!cnameTarget) {
-    return {
-      configured: true,
-      ok: false,
-      fqdn: null,
-      live_url: null,
-      record_id: null,
-      managed_domain_id: managedDomainId,
-      dns_status: 'dns_error',
-      error: 'No worker host or Default CNAME Target is available for subdomain routing.',
     };
   }
 
@@ -1505,24 +1623,32 @@ async function provisionAutomatedBrandedSubdomain(
         configured: true,
         ok: false,
         fqdn: null,
-        live_url: null,
-        record_id: null,
         managed_domain_id: managedDomainId,
-        dns_status: 'dns_error',
+        root_domain: rootDomain,
+        zone_id: zoneId,
+        api_token: apiToken,
+        default_cname_target: defaultCnameTarget,
+        router_account_id: routerAccountId,
+        router_kv_namespace_id: routerKvNamespaceId,
+        router_api_token: routerApiToken,
         error: labelCheck.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
       };
     }
     fqdn = `${labelCheck.label}.${rootDomain}`;
     const finalRootGuard = validateHostAgainstProtectedRoots(fqdn, protectedRoots);
-    if (!finalRootGuard.valid) {
+    if (!finalRootGuard.valid || !isStrictSubdomainHost(fqdn, rootDomain)) {
       return {
         configured: true,
         ok: false,
         fqdn: null,
-        live_url: null,
-        record_id: null,
         managed_domain_id: managedDomainId,
-        dns_status: 'dns_error',
+        root_domain: rootDomain,
+        zone_id: zoneId,
+        api_token: apiToken,
+        default_cname_target: defaultCnameTarget,
+        router_account_id: routerAccountId,
+        router_kv_namespace_id: routerKvNamespaceId,
+        router_api_token: routerApiToken,
         error: finalRootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
       };
     }
@@ -1543,16 +1669,19 @@ async function provisionAutomatedBrandedSubdomain(
           configured: true,
           ok: false,
           fqdn,
-          live_url: null,
-          record_id: null,
           managed_domain_id: managedDomainId,
-          dns_status: 'dns_error',
+          root_domain: rootDomain,
+          zone_id: zoneId,
+          api_token: apiToken,
+          default_cname_target: defaultCnameTarget,
+          router_account_id: routerAccountId,
+          router_kv_namespace_id: routerKvNamespaceId,
+          router_api_token: routerApiToken,
           error: `Subdomain "${fqdn}" is already assigned to another active host.`,
         };
       }
     }
   } else {
-    // Generate unique subdomain label with D1 collision check
     fqdn = `${generateSubdomainLabel(options.prefix)}.${rootDomain}`;
     if (env.MASTER_DB) {
       for (let attempt = 0; attempt < 6; attempt++) {
@@ -1575,8 +1704,129 @@ async function provisionAutomatedBrandedSubdomain(
     }
   }
 
-  // Final defense-in-depth check: never allow creating a record on the bare root domain
-  if (fqdn === rootDomain || !fqdn.endsWith(`.${rootDomain}`)) {
+  // Final strict root-domain guard
+  if (!isStrictSubdomainHost(fqdn, rootDomain)) {
+    return {
+      configured: true,
+      ok: false,
+      fqdn: null,
+      managed_domain_id: managedDomainId,
+      root_domain: rootDomain,
+      zone_id: zoneId,
+      api_token: apiToken,
+      default_cname_target: defaultCnameTarget,
+      router_account_id: routerAccountId,
+      router_kv_namespace_id: routerKvNamespaceId,
+      router_api_token: routerApiToken,
+      error: ROOT_DOMAIN_BLOCKED_ERROR,
+    };
+  }
+
+  return {
+    configured: true,
+    ok: true,
+    fqdn,
+    managed_domain_id: managedDomainId,
+    root_domain: rootDomain,
+    zone_id: zoneId,
+    api_token: apiToken,
+    default_cname_target: defaultCnameTarget,
+    router_account_id: routerAccountId,
+    router_kv_namespace_id: routerKvNamespaceId,
+    router_api_token: routerApiToken,
+  };
+}
+
+/**
+ * Generates (or validates) a collision-free branded subdomain under an active Managed Domain Pool entry
+ * and executes a clean Remove-Then-Re-Add DNS cycle pointing to a verified live build output hostname:
+ * - Strictly blocks bare root domains (such as `jahid.one`).
+ * - Always deletes any stored `existingRecordId` or conflicting DNS record (`GET ?name=` -> `DELETE`) before creating the new record.
+ * - Same Cloudflare account as Worker: uses Workers Custom Domain API (`PUT /accounts/{account_id}/workers/domains`)
+ *   to avoid `Error 1014`.
+ * - Different Cloudflare account: never creates a `proxied: true` CNAME to another account's `*.workers.dev`;
+ *   falls back to DNS-only `CNAME` (`proxied: false`) with an explanatory cross-account warning.
+ */
+async function provisionAutomatedBrandedSubdomain(
+  env: HonoAppEnv['Bindings'],
+  options: {
+    purpose?: 'demo' | 'reseller';
+    managedDomainId?: string | null;
+    prefix?: string | null;
+    exactSubdomainLabel?: string | null;
+    exactFqdn?: string | null;
+    targetUrlOrHost?: string | null;
+    requireLiveOutputTarget?: boolean;
+    existingRecordId?: string | null;
+    workerAccountId?: string | null;
+    workerApiToken?: string | null;
+    workerName?: string | null;
+    comment?: string;
+    excludeDeploymentId?: string | null;
+  }
+): Promise<ProvisionSubdomainOutcome> {
+  const plan = await reserveBrandedSubdomainPlan(env, {
+    purpose: options.purpose,
+    managedDomainId: options.managedDomainId,
+    prefix: options.prefix,
+    exactSubdomainLabel: options.exactSubdomainLabel,
+    exactFqdn: options.exactFqdn,
+    excludeDeploymentId: options.excludeDeploymentId,
+  });
+
+  if (!plan.configured) {
+    return {
+      configured: false,
+      ok: false,
+      fqdn: null,
+      live_url: null,
+      record_id: null,
+      managed_domain_id: null,
+      dns_status: 'propagating',
+      error: plan.error,
+    };
+  }
+
+  if (!plan.ok || !plan.fqdn || !plan.root_domain) {
+    return {
+      configured: true,
+      ok: false,
+      fqdn: plan.fqdn,
+      live_url: null,
+      record_id: null,
+      managed_domain_id: plan.managed_domain_id,
+      dns_status: 'dns_error',
+      error: plan.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
+    };
+  }
+
+  const fqdn = plan.fqdn;
+  const rootDomain = plan.root_domain;
+  const zoneId = plan.zone_id;
+  const apiToken = plan.api_token;
+  const managedDomainId = plan.managed_domain_id;
+
+  const extractedTarget = extractCleanOutputHostname(options.targetUrlOrHost, fqdn);
+  const fallbackTarget = options.requireLiveOutputTarget
+    ? null
+    : extractCleanOutputHostname(plan.default_cname_target, fqdn);
+  const cnameTarget = extractedTarget || fallbackTarget;
+
+  if (!cnameTarget) {
+    return {
+      configured: true,
+      ok: false,
+      fqdn,
+      live_url: null,
+      record_id: null,
+      managed_domain_id: managedDomainId,
+      dns_status: 'dns_error',
+      error: 'No verified live build output hostname was returned; skipped DNS creation.',
+    };
+  }
+
+  // Final defense-in-depth guard: never delete or overwrite a bare root domain
+  if (!isStrictSubdomainHost(fqdn, rootDomain)) {
     return {
       configured: true,
       ok: false,
@@ -1595,8 +1845,12 @@ async function provisionAutomatedBrandedSubdomain(
     (options.workerName ?? '').trim() ||
     (isWorkersDevTarget ? cnameTarget.split('.')[0] : '');
 
+  const hasRouterKv = Boolean(
+    plan.router_account_id && plan.router_kv_namespace_id && plan.router_api_token
+  );
+
   // Inspect zone ownership so we know whether Worker and Zone live in the same Cloudflare account
-  const zoneDetails = await fetchZoneDetails(apiToken, zoneId);
+  const zoneDetails = zoneId && apiToken ? await fetchZoneDetails(apiToken, zoneId) : null;
   const zoneAccountId = zoneDetails?.account_id ?? null;
   const isSameCloudflareAccount = Boolean(
     zoneAccountId &&
@@ -1604,8 +1858,8 @@ async function provisionAutomatedBrandedSubdomain(
       zoneAccountId.toLowerCase() === cleanWorkerAccountId.toLowerCase()
   );
 
-  // 1. Same Cloudflare account + Worker target -> use Workers Custom Domain API (avoids Error 1014)
-  if (isSameCloudflareAccount && resolvedWorkerName && cleanWorkerAccountId) {
+  // 1. Same Cloudflare account + Worker target -> use Workers Custom Domain API when available (unless domain is exclusively Router KV or previous binding wasn't custom domain)
+  if (isSameCloudflareAccount && resolvedWorkerName && cleanWorkerAccountId && zoneId && apiToken) {
     const attached = await attachWorkerCustomDomain({
       workerApiToken: options.workerApiToken,
       zoneApiToken: apiToken,
@@ -1614,9 +1868,21 @@ async function provisionAutomatedBrandedSubdomain(
       hostname: fqdn,
       service: resolvedWorkerName,
       environment: 'production',
+      existingRecordId: options.existingRecordId,
+      rootDomain,
     });
 
     if (attached.ok && attached.record_id) {
+      // If previously routed via ROUTES_KV, clean up the old KV entry cleanly
+      if (options.existingRecordId && parseRouterKvRouteRef(options.existingRecordId).isRouterKv) {
+        await deleteCloudflareDnsRecord(
+          apiToken,
+          zoneId,
+          options.existingRecordId,
+          options.workerApiToken,
+          plan.router_api_token
+        ).catch(() => {});
+      }
       return {
         configured: true,
         ok: true,
@@ -1624,20 +1890,66 @@ async function provisionAutomatedBrandedSubdomain(
         live_url: `https://${fqdn}`,
         record_id: attached.record_id,
         managed_domain_id: managedDomainId,
+        target_host: cnameTarget,
         dns_status: 'live_ssl_active',
         routing_mode: 'worker_custom_domain',
       };
     }
 
-    // If Worker script is not deployed yet on initial dispatch (or token lacks Workers permission),
-    // never create a proxied:true CNAME to *.workers.dev (Error 1014). Fall back to proxied:false + warning.
+    // If Workers Custom Domain failed and Reverse Proxy Router (ROUTES_KV) is configured, route via ROUTES_KV cleanly
+    if (hasRouterKv) {
+      const kvRouted = await upsertRouterKvRoute({
+        apiToken: plan.router_api_token,
+        accountId: plan.router_account_id,
+        namespaceId: plan.router_kv_namespace_id,
+        subdomainFqdn: fqdn,
+        targetOriginUrl: `https://${cnameTarget}`,
+        rootDomain,
+        existingRecordId: options.existingRecordId,
+        zoneId,
+        zoneApiToken: apiToken,
+        workerApiToken: options.workerApiToken,
+      });
+
+      if (kvRouted.ok && kvRouted.record_id) {
+        return {
+          configured: true,
+          ok: true,
+          fqdn,
+          live_url: `https://${fqdn}`,
+          record_id: kvRouted.record_id,
+          managed_domain_id: managedDomainId,
+          target_host: cnameTarget,
+          dns_status: 'live_ssl_active',
+          routing_mode: 'router_kv',
+        };
+      }
+
+      return {
+        configured: true,
+        ok: false,
+        fqdn,
+        live_url: null,
+        record_id: null,
+        managed_domain_id: managedDomainId,
+        dns_status: 'dns_error',
+        error: kvRouted.error ?? attached.error ?? 'Failed to update Reverse Proxy Router ROUTES_KV mapping.',
+      };
+    }
+
+    // Never create a proxied:true CNAME to *.workers.dev (Error 1014). Fall back to clean remove-then-readd proxied:false + warning.
     const fallbackDnsOnly = await createProxiedCnameRecord(
       apiToken,
       zoneId,
       fqdn,
       cnameTarget,
       options.comment ?? 'ZxStudio automated subdomain (DNS-only fallback)',
-      { proxied: false }
+      {
+        proxied: false,
+        existingRecordId: options.existingRecordId,
+        workerApiToken: options.workerApiToken,
+        rootDomain,
+      }
     );
 
     if (fallbackDnsOnly.ok && fallbackDnsOnly.record_id) {
@@ -1648,9 +1960,10 @@ async function provisionAutomatedBrandedSubdomain(
         live_url: `https://${fqdn}`,
         record_id: fallbackDnsOnly.record_id,
         managed_domain_id: managedDomainId,
+        target_host: cnameTarget,
         dns_status: 'propagating',
         routing_mode: 'dns_cname_only',
-        warning: `Workers Custom Domain pending/unavailable (${attached.error ?? 'Worker not deployed yet'}); created DNS-only CNAME (proxied: false) to avoid Error 1014. Will bind Workers Custom Domain once deploy finishes.`,
+        warning: `Workers Custom Domain unavailable (${attached.error ?? 'token lacks Workers Domains permission'}); created DNS-only CNAME (proxied: false) -> ${cnameTarget} to avoid Error 1014.`,
       };
     }
 
@@ -1666,7 +1979,49 @@ async function provisionAutomatedBrandedSubdomain(
     };
   }
 
-  // 2. Cross-account or unverified *.workers.dev target: NEVER create a proxied CNAME to another account's *.workers.dev
+  // 2. Cross-account or Reverse Proxy Router (`ROUTES_KV`) enabled: write/overwrite route directly in ROUTES_KV!
+  //    Eliminates Error 1014 (CNAME Cross-User Banned) & [81053] stale DNS conflicts completely.
+  if (hasRouterKv) {
+    const kvRouted = await upsertRouterKvRoute({
+      apiToken: plan.router_api_token,
+      accountId: plan.router_account_id,
+      namespaceId: plan.router_kv_namespace_id,
+      subdomainFqdn: fqdn,
+      targetOriginUrl: `https://${cnameTarget}`,
+      rootDomain,
+      existingRecordId: options.existingRecordId,
+      zoneId: zoneId || null,
+      zoneApiToken: apiToken || null,
+      workerApiToken: options.workerApiToken,
+    });
+
+    if (!kvRouted.ok || !kvRouted.record_id) {
+      return {
+        configured: true,
+        ok: false,
+        fqdn,
+        live_url: null,
+        record_id: null,
+        managed_domain_id: managedDomainId,
+        dns_status: 'dns_error',
+        error: kvRouted.error ?? 'Failed to write subdomain mapping to Reverse Proxy Router ROUTES_KV.',
+      };
+    }
+
+    return {
+      configured: true,
+      ok: true,
+      fqdn,
+      live_url: `https://${fqdn}`,
+      record_id: kvRouted.record_id,
+      managed_domain_id: managedDomainId,
+      target_host: cnameTarget,
+      dns_status: 'live_ssl_active',
+      routing_mode: 'router_kv',
+    };
+  }
+
+  // 3. Cross-account without Router KV configured: clean remove-then-readd DNS-only CNAME (never proxied:true -> Error 1014)
   if (isWorkersDevTarget) {
     const dnsOnly = await createProxiedCnameRecord(
       apiToken,
@@ -1674,7 +2029,12 @@ async function provisionAutomatedBrandedSubdomain(
       fqdn,
       cnameTarget,
       options.comment ?? 'ZxStudio automated subdomain (cross-account DNS-only)',
-      { proxied: false }
+      {
+        proxied: false,
+        existingRecordId: options.existingRecordId,
+        workerApiToken: options.workerApiToken,
+        rootDomain,
+      }
     );
 
     if (!dnsOnly.ok || !dnsOnly.record_id) {
@@ -1692,8 +2052,8 @@ async function provisionAutomatedBrandedSubdomain(
 
     const crossAccountWarning =
       cleanWorkerAccountId && zoneAccountId
-        ? `Cross-account Worker detected (Worker account ${cleanWorkerAccountId} != Zone account ${zoneAccountId}). Created DNS-only CNAME (proxied: false) instead of proxied CNAME to avoid Cloudflare Error 1014 (CNAME Cross-User Banned). Keep the Worker and Domain Zone in the same Cloudflare account for Workers Custom Domain & proxied Edge SSL.`
-        : `Target points to *.workers.dev without a matching Cloudflare account ID for Zone ${zoneId}. Created DNS-only CNAME (proxied: false) to prevent Cloudflare Error 1014 (CNAME Cross-User Banned).`;
+        ? `Cross-account Worker detected (Worker account ${cleanWorkerAccountId} != Zone account ${zoneAccountId}) and Router KV (ROUTES_KV) is not configured yet. Created DNS-only CNAME (proxied: false) -> ${cnameTarget} to avoid Error 1014.`
+        : `Target ${cnameTarget} points to *.workers.dev without Router KV (ROUTES_KV) configured. Created DNS-only CNAME (proxied: false) to prevent Cloudflare Error 1014.`;
 
     return {
       configured: true,
@@ -1702,20 +2062,26 @@ async function provisionAutomatedBrandedSubdomain(
       live_url: `https://${fqdn}`,
       record_id: dnsOnly.record_id,
       managed_domain_id: managedDomainId,
+      target_host: cnameTarget,
       dns_status: 'propagating',
       routing_mode: 'dns_cname_only',
       warning: crossAccountWarning,
     };
   }
 
-  // 3. Explicit custom CNAME target (non-*.workers.dev, e.g. same-account custom proxy target)
+  // 4. Explicit non-*.workers.dev output hostname without Router KV: clean remove-then-readd proxied CNAME
   const created = await createProxiedCnameRecord(
     apiToken,
     zoneId,
     fqdn,
     cnameTarget,
     options.comment ?? 'ZxStudio automated subdomain',
-    { proxied: true }
+    {
+      proxied: true,
+      existingRecordId: options.existingRecordId,
+      workerApiToken: options.workerApiToken,
+      rootDomain,
+    }
   );
 
   if (!created.ok || !created.record_id) {
@@ -1738,9 +2104,45 @@ async function provisionAutomatedBrandedSubdomain(
     live_url: `https://${fqdn}`,
     record_id: created.record_id,
     managed_domain_id: managedDomainId,
+    target_host: cnameTarget,
     dns_status: created.proxied ? 'live_ssl_active' : 'propagating',
     routing_mode: created.routing_mode,
   };
+}
+
+/**
+ * Resolves the verified live output hostname returned after a GitHub Actions deployment succeeds:
+ * 1. Checks explicit output URL fields returned by the workflow (`workers_dev_url`, `worker_url`, `output_url`, `deployment_url`, `target_url`, `live_url`),
+ *    stripping protocol & paths and rejecting circular self-references.
+ * 2. Falls back to querying the Cloudflare Workers API directly for the deployed Worker's live `*.workers.dev` host.
+ */
+async function resolveVerifiedLiveOutputHostname(options: {
+  callbackUrls: Array<string | null | undefined>;
+  forbiddenHost?: string | null;
+  cfAccountId?: string | null;
+  workerApiToken?: string | null;
+  workerName?: string | null;
+}): Promise<string | null> {
+  for (const candidate of options.callbackUrls) {
+    const clean = extractCleanOutputHostname(candidate, options.forbiddenHost);
+    if (clean) return clean;
+  }
+
+  const cleanToken = (options.workerApiToken ?? '').trim();
+  const cleanAccountId = (options.cfAccountId ?? '').trim();
+  const cleanWorkerName = (options.workerName ?? '').trim();
+  if (cleanToken && cleanAccountId && cleanWorkerName) {
+    const verifiedFromCf = await resolveWorkerOutputHostnameFromCloudflare(
+      cleanToken,
+      cleanAccountId,
+      cleanWorkerName
+    );
+    if (verifiedFromCf && verifiedFromCf !== options.forbiddenHost) {
+      return verifiedFromCf;
+    }
+  }
+
+  return null;
 }
 
 async function resolveWorkerTokenForAccountId(
@@ -1764,9 +2166,10 @@ async function resolveWorkerTokenForAccountId(
 }
 
 /**
- * Deletes an orphaned Managed Domain CNAME record (`DELETE /zones/{zone_id}/dns_records/{record_id}`)
- * or Workers Custom Domain (`DELETE /accounts/{account_id}/workers/domains/{id}`)
- * using the matching domain/worker credentials from the pool.
+ * Deletes an orphaned Managed Domain CNAME record (`DELETE /zones/{zone_id}/dns_records/{record_id}`),
+ * Workers Custom Domain (`DELETE /accounts/{account_id}/workers/domains/{id}`),
+ * or Reverse Proxy Router KV route (`DELETE /accounts/{account_id}/storage/kv/namespaces/{namespace_id}/values/{fqdn}`)
+ * using the matching domain/worker/router credentials from the pool.
  */
 async function cleanupAutomatedSubdomainDnsRecord(
   env: HonoAppEnv['Bindings'],
@@ -1779,36 +2182,49 @@ async function cleanupAutomatedSubdomainDnsRecord(
 
   let zoneId = '';
   let apiToken = '';
+  let routerToken = '';
 
   if (managedDomainId && managedDomainId.trim()) {
     const dom = await resolveManagedDomainById(env, managedDomainId);
-    if (dom && dom.zone_id && dom.api_token) {
-      zoneId = dom.zone_id;
-      apiToken = dom.api_token;
+    if (dom) {
+      if (dom.zone_id && dom.api_token) {
+        zoneId = dom.zone_id;
+        apiToken = dom.api_token;
+      }
+      if (dom.router_api_token) {
+        routerToken = dom.router_api_token;
+      }
     }
   }
 
   // If managed_domain_id was not stored, attempt to match by subdomain suffix against pool entries
-  if ((!zoneId || !apiToken) && brandedSubdomainFqdn && env.MASTER_DB) {
+  if (((!zoneId || !apiToken) || !routerToken) && brandedSubdomainFqdn && env.MASTER_DB) {
     const lowerFqdn = brandedSubdomainFqdn.trim().toLowerCase();
     const allDomains = await env.MASTER_DB.prepare(`SELECT * FROM managed_domains`).all<ManagedDomainDbRow>();
     for (const row of allDomains.results) {
       if (lowerFqdn.endsWith(`.${row.domain_name.toLowerCase()}`)) {
         const hydrated = await hydrateManagedDomainRuntime(env, row);
-        if (hydrated.zone_id && hydrated.api_token) {
-          zoneId = hydrated.zone_id;
-          apiToken = hydrated.api_token;
-          break;
-        }
+        if (!zoneId && hydrated.zone_id) zoneId = hydrated.zone_id;
+        if (!apiToken && hydrated.api_token) apiToken = hydrated.api_token;
+        if (!routerToken && hydrated.router_api_token) routerToken = hydrated.router_api_token;
+        break;
       }
     }
   }
 
-  // Final fallback to legacy single master domain config
-  if (!zoneId || !apiToken) {
-    const cfg = await resolveMasterDomainRuntimeConfig(env);
-    zoneId = cfg.cloudflare_zone_id;
-    apiToken = cfg.api_token;
+  // Final fallback to global master domain / router config
+  const cfg = await resolveMasterDomainRuntimeConfig(env);
+  if (!zoneId) zoneId = cfg.cloudflare_zone_id;
+  if (!apiToken) apiToken = cfg.api_token;
+  if (!routerToken) routerToken = cfg.router_api_token;
+
+  const parsedKvRoute = parseRouterKvRouteRef(cleanRecordId);
+  if (parsedKvRoute.isRouterKv) {
+    if (!routerToken && !apiToken) {
+      return { ok: false, deleted: false, error: 'Router API Token is not configured to delete ROUTES_KV mapping.' };
+    }
+    const res = await deleteCloudflareDnsRecord(apiToken, zoneId, cleanRecordId, null, routerToken);
+    return { ok: res.ok, deleted: res.deleted, error: res.error };
   }
 
   const parsedWdom = parseWorkerCustomDomainRef(cleanRecordId);
@@ -1819,7 +2235,7 @@ async function cleanupAutomatedSubdomainDnsRecord(
   if ((!zoneId || !apiToken) && !workerToken) {
     return { ok: false, deleted: false, error: 'Managed Domain Zone ID or DNS API token is not configured.' };
   }
-  const res = await deleteCloudflareDnsRecord(apiToken, zoneId, cleanRecordId, workerToken);
+  const res = await deleteCloudflareDnsRecord(apiToken, zoneId, cleanRecordId, workerToken, routerToken);
   return { ok: res.ok, deleted: res.deleted, error: res.error };
 }
 
@@ -4519,7 +4935,8 @@ async function attachCustomDomainToDeployment(
   if (dup) return c.json({ error: 'This domain is already connected to another order.' }, 409);
 
   // If the user attached a subdomain of a Managed Domains Pool root (e.g. myshop.jahid.one),
-  // provision using Workers Custom Domain (same account) or DNS-only CNAME fallback (cross-account).
+  // ONLY provision DNS immediately if this deployment ALREADY has a verified live build output URL.
+  // Otherwise, reserve the target subdomain in D1 and let /api/internal/deploy-complete run remove-then-readd after build succeeds.
   if (domainCheck.matchedManagedRoot) {
     let orderCfAccountId: string | null = null;
     let orderCfToken: string | null = null;
@@ -4540,24 +4957,116 @@ async function attachCustomDomainToDeployment(
       }
     }
 
-    const subRes = await provisionAutomatedBrandedSubdomain(c.env, {
+    const verifiedLiveOutputHost =
+      order.status === 'live'
+        ? await resolveVerifiedLiveOutputHostname({
+            callbackUrls: [order.workers_dev_url],
+            forbiddenHost: domainCheck.normalized,
+            cfAccountId: orderCfAccountId,
+            workerApiToken: orderCfToken,
+            workerName: order.client_worker_name,
+          })
+        : null;
+
+    if (verifiedLiveOutputHost) {
+      const subRes = await provisionAutomatedBrandedSubdomain(c.env, {
+        purpose: 'reseller',
+        exactFqdn: domainCheck.normalized,
+        targetUrlOrHost: verifiedLiveOutputHost,
+        requireLiveOutputTarget: true,
+        existingRecordId: order.cf_dns_record_id,
+        workerAccountId: orderCfAccountId,
+        workerApiToken: orderCfToken,
+        workerName: order.client_worker_name || null,
+        comment: `ZxStudio reseller subdomain (${deploymentId})`,
+        excludeDeploymentId: deploymentId,
+      });
+      if (!subRes.ok || !subRes.fqdn) {
+        return c.json(
+          { error: subRes.error ?? 'Failed to provision subdomain under managed domain pool.' },
+          400
+        );
+      }
+
+      if (
+        order.cf_dns_record_id &&
+        order.branded_subdomain &&
+        order.branded_subdomain !== subRes.fqdn
+      ) {
+        await cleanupAutomatedSubdomainDnsRecord(
+          c.env,
+          order.cf_dns_record_id,
+          order.managed_domain_id,
+          order.branded_subdomain
+        );
+      }
+
+      const ts = nowIso();
+      await c.env.MASTER_DB.prepare(
+        `UPDATE deployments
+         SET domain = ?1,
+             domain_normalized = ?1,
+             buyer_domain = ?1,
+             branded_subdomain = ?1,
+             cf_dns_record_id = ?2,
+             managed_domain_id = ?3,
+             subdomain_dns_status = ?4,
+             subdomain_dns_error = ?5,
+             live_url = ?6,
+             is_preview_subdomain = 0,
+             updated_at = ?7
+         WHERE id = ?8`
+      )
+        .bind(
+          subRes.fqdn,
+          subRes.record_id,
+          subRes.managed_domain_id,
+          subRes.dns_status,
+          subRes.warning ?? null,
+          `https://${subRes.fqdn}`,
+          ts,
+          deploymentId
+        )
+        .run();
+
+      await writeLog(
+        c,
+        deploymentId,
+        subRes.warning ? 'warn' : 'success',
+        'dns',
+        subRes.warning
+          ? `${actor === 'admin' ? 'Admin' : 'Reseller'} attached managed subdomain ${subRes.fqdn} -> ${verifiedLiveOutputHost} (record ${subRes.record_id}). Warning: ${subRes.warning}`
+          : `${actor === 'admin' ? 'Admin' : 'Reseller'} attached managed subdomain ${subRes.fqdn} -> ${verifiedLiveOutputHost} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}) with automatic Cloudflare SSL.`
+      );
+
+      return c.json({
+        ok: true,
+        domain: subRes.fqdn,
+        branded_subdomain: subRes.fqdn,
+        cf_dns_record_id: subRes.record_id,
+        managed_domain_id: subRes.managed_domain_id,
+        subdomain_dns_status: subRes.dns_status,
+        warning: subRes.warning ?? undefined,
+        status: order.status,
+        nameservers: [],
+        zone_id: null,
+      });
+    }
+
+    // Build hasn't completed or no verified live output URL exists yet: reserve target subdomain only (defer DNS write)
+    const reserved = await reserveBrandedSubdomainPlan(c.env, {
       purpose: 'reseller',
       exactFqdn: domainCheck.normalized,
-      targetUrlOrHost: order.workers_dev_url,
-      workerAccountId: orderCfAccountId,
-      workerApiToken: orderCfToken,
-      workerName: order.client_worker_name || null,
-      comment: `ZxStudio reseller subdomain (${deploymentId})`,
       excludeDeploymentId: deploymentId,
     });
-    if (!subRes.ok || !subRes.fqdn) {
+    if (!reserved.ok || !reserved.fqdn) {
       return c.json(
-        { error: subRes.error ?? 'Failed to provision subdomain under managed domain pool.' },
+        { error: reserved.error ?? 'Failed to reserve subdomain under managed domain pool.' },
         400
       );
     }
 
-    if (order.cf_dns_record_id && order.cf_dns_record_id !== subRes.record_id) {
+    if (order.cf_dns_record_id && order.branded_subdomain && order.branded_subdomain !== reserved.fqdn) {
       await cleanupAutomatedSubdomainDnsRecord(
         c.env,
         order.cf_dns_record_id,
@@ -4573,45 +5082,33 @@ async function attachCustomDomainToDeployment(
            domain_normalized = ?1,
            buyer_domain = ?1,
            branded_subdomain = ?1,
-           cf_dns_record_id = ?2,
-           managed_domain_id = ?3,
-           subdomain_dns_status = ?4,
-           subdomain_dns_error = ?5,
-           live_url = ?6,
+           cf_dns_record_id = CASE WHEN branded_subdomain = ?1 THEN cf_dns_record_id ELSE NULL END,
+           managed_domain_id = ?2,
+           subdomain_dns_status = 'propagating',
+           subdomain_dns_error = NULL,
+           live_url = ?3,
            is_preview_subdomain = 0,
-           updated_at = ?7
-       WHERE id = ?8`
+           updated_at = ?4
+       WHERE id = ?5`
     )
-      .bind(
-        subRes.fqdn,
-        subRes.record_id,
-        subRes.managed_domain_id,
-        subRes.dns_status,
-        subRes.warning ?? null,
-        `https://${subRes.fqdn}`,
-        ts,
-        deploymentId
-      )
+      .bind(reserved.fqdn, reserved.managed_domain_id, `https://${reserved.fqdn}`, ts, deploymentId)
       .run();
 
-     await writeLog(
+    await writeLog(
       c,
       deploymentId,
-      subRes.warning ? 'warn' : 'success',
+      'info',
       'dns',
-      subRes.warning
-        ? `${actor === 'admin' ? 'Admin' : 'Reseller'} attached managed subdomain ${subRes.fqdn} (record ${subRes.record_id}). Warning: ${subRes.warning}`
-        : `${actor === 'admin' ? 'Admin' : 'Reseller'} attached managed subdomain ${subRes.fqdn} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}) with automatic Cloudflare SSL.`
+      `${actor === 'admin' ? 'Admin' : 'Reseller'} reserved managed subdomain ${reserved.fqdn}. Cloudflare DNS CNAME will be provisioned once the build succeeds and returns its live output URL.`
     );
 
     return c.json({
       ok: true,
-      domain: subRes.fqdn,
-      branded_subdomain: subRes.fqdn,
-      cf_dns_record_id: subRes.record_id,
-      managed_domain_id: subRes.managed_domain_id,
-      subdomain_dns_status: subRes.dns_status,
-      warning: subRes.warning ?? undefined,
+      domain: reserved.fqdn,
+      branded_subdomain: reserved.fqdn,
+      cf_dns_record_id: order.branded_subdomain === reserved.fqdn ? order.cf_dns_record_id : null,
+      managed_domain_id: reserved.managed_domain_id,
+      subdomain_dns_status: 'propagating',
       status: order.status,
       nameservers: [],
       zone_id: null,
@@ -6266,7 +6763,6 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       );
     }
 
-    const accountSub = verify.subdomain || demoAccount.account_subdomain || demoAccount.label;
     const safeSlug =
       project.slug
         .trim()
@@ -6276,7 +6772,6 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         .replace(/^-|-$/g, '') || 'app';
     const workerName = `demo-${safeSlug}`;
     const d1Name = `awd_demo_${safeSlug.replace(/-/g, '_')}`;
-    const demoUrl = buildWorkersDevUrl(workerName, accountSub);
     const ts = nowIso();
 
     if (verify.subdomain && verify.subdomain !== demoAccount.account_subdomain) {
@@ -6288,13 +6783,14 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
     }
 
     const existingDemo = await c.env.MASTER_DB.prepare(
-      `SELECT id, client_d1_id, branded_subdomain, cf_dns_record_id, managed_domain_id, custom_domain, subdomain_dns_status
+      `SELECT id, client_d1_id, workers_dev_url, branded_subdomain, cf_dns_record_id, managed_domain_id, custom_domain, subdomain_dns_status
        FROM demo_deployments WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1`
     )
       .bind(project.id)
       .first<{
         id: string;
         client_d1_id: string | null;
+        workers_dev_url: string | null;
         branded_subdomain: string | null;
         cf_dns_record_id: string | null;
         managed_domain_id: string | null;
@@ -6323,14 +6819,13 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
 
     const protectedRoots = await getProtectedManagedRootNames(c.env);
 
+    // Reserve & validate target subdomain WITHOUT writing any Cloudflare DNS record before build succeeds!
     let brandedSubdomain: string | null = existingDemo?.branded_subdomain ?? null;
     let cfDnsRecordId: string | null = existingDemo?.cf_dns_record_id ?? null;
     let managedDomainId: string | null = existingDemo?.managed_domain_id ?? null;
     let customDomainValue: string | null = existingDemo?.custom_domain ?? null;
-    let subdomainDnsStatus: SubdomainDnsStatus = existingDemo?.subdomain_dns_status ?? 'propagating';
+    let subdomainDnsStatus: SubdomainDnsStatus = 'propagating';
     let subdomainDnsError: string | null = null;
-
-    let demoProvisionWarning: string | null = null;
 
     if (requestedDomainMode === 'custom_domain') {
       if (!rawCustomDomain) {
@@ -6345,32 +6840,28 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       }
 
       if (hostCheck.matchedManagedRoot) {
-        // Custom subdomain under a managed pool domain (e.g. myshop.jahid.one)
-        const subResult = await provisionAutomatedBrandedSubdomain(c.env, {
+        const reserved = await reserveBrandedSubdomainPlan(c.env, {
           purpose: 'demo',
           exactFqdn: hostCheck.normalized,
-          targetUrlOrHost: demoUrl,
-          workerAccountId: cleanDemoCfAccountId,
-          workerApiToken: rawCfToken,
-          workerName,
-          comment: `ZxStudio custom demo subdomain (${project.slug})`,
         });
-        if (!subResult.ok || !subResult.fqdn || !subResult.record_id) {
+        if (!reserved.ok || !reserved.fqdn) {
           return c.json(
-            { ok: false, error: subResult.error ?? 'Failed to provision custom subdomain under managed domain.' },
+            { ok: false, error: reserved.error ?? 'Failed to reserve custom subdomain under managed domain.' },
             400
           );
         }
-        if (cfDnsRecordId && cfDnsRecordId !== subResult.record_id) {
+        // If switching away from a previously assigned managed subdomain, clean up the abandoned DNS record now.
+        // If rebuilding the exact same subdomain, preserve `cfDnsRecordId` so post-build deploy-complete
+        // performs a clean DELETE -> POST once the live output URL is captured.
+        if (cfDnsRecordId && brandedSubdomain && brandedSubdomain !== reserved.fqdn) {
           await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId, managedDomainId, brandedSubdomain);
+          cfDnsRecordId = null;
         }
-        brandedSubdomain = subResult.fqdn;
-        cfDnsRecordId = subResult.record_id;
-        managedDomainId = subResult.managed_domain_id;
-        customDomainValue = subResult.fqdn;
-        subdomainDnsStatus = subResult.dns_status;
-        demoProvisionWarning = subResult.warning ?? null;
-        subdomainDnsError = subResult.warning ?? null;
+        brandedSubdomain = reserved.fqdn;
+        managedDomainId = reserved.managed_domain_id;
+        customDomainValue = reserved.fqdn;
+        subdomainDnsStatus = 'propagating';
+        subdomainDnsError = null;
       } else {
         // External custom domain for demo build (e.g. demo.clientbrand.com)
         if (cfDnsRecordId) {
@@ -6383,46 +6874,46 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         subdomainDnsStatus = 'propagating';
         subdomainDnsError = null;
       }
-    } else if (!cfDnsRecordId || customPrefix || requestedManagedDomainId) {
-      const subResult = await provisionAutomatedBrandedSubdomain(c.env, {
+    } else if (
+      !brandedSubdomain ||
+      !managedDomainId ||
+      Boolean(existingDemo?.custom_domain) ||
+      Boolean(customPrefix) ||
+      Boolean(requestedManagedDomainId && requestedManagedDomainId !== existingDemo?.managed_domain_id)
+    ) {
+      const reserved = await reserveBrandedSubdomainPlan(c.env, {
         purpose: 'demo',
         managedDomainId: requestedManagedDomainId,
         prefix: customPrefix ? undefined : `demo-${safeSlug}`,
         exactSubdomainLabel: customPrefix || undefined,
-        targetUrlOrHost: demoUrl,
-        workerAccountId: cleanDemoCfAccountId,
-        workerApiToken: rawCfToken,
-        workerName,
-        comment: `ZxStudio demo host (${project.slug})`,
       });
-      if (subResult.configured) {
-        if (subResult.ok && subResult.fqdn && subResult.record_id) {
-          if (cfDnsRecordId && cfDnsRecordId !== subResult.record_id) {
+      if (reserved.configured) {
+        if (reserved.ok && reserved.fqdn) {
+          if (cfDnsRecordId && brandedSubdomain && brandedSubdomain !== reserved.fqdn) {
             await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId, managedDomainId, brandedSubdomain);
+            cfDnsRecordId = null;
           }
-          brandedSubdomain = subResult.fqdn;
-          cfDnsRecordId = subResult.record_id;
-          managedDomainId = subResult.managed_domain_id;
+          brandedSubdomain = reserved.fqdn;
+          managedDomainId = reserved.managed_domain_id;
           customDomainValue = null;
-          subdomainDnsStatus = subResult.dns_status;
-          demoProvisionWarning = subResult.warning ?? null;
-          subdomainDnsError = subResult.warning ?? null;
+          subdomainDnsStatus = 'propagating';
+          subdomainDnsError = null;
         } else {
-          if (subResult.error === ROOT_DOMAIN_BLOCKED_ERROR) {
+          if (reserved.error === ROOT_DOMAIN_BLOCKED_ERROR) {
             return c.json({ ok: false, error: ROOT_DOMAIN_BLOCKED_ERROR }, 400);
           }
           subdomainDnsStatus = 'dns_error';
-          subdomainDnsError = subResult.error ?? 'Failed to provision branded demo subdomain.';
+          subdomainDnsError = reserved.error ?? 'Failed to reserve branded demo subdomain.';
         }
       } else if (requestedManagedDomainId) {
         return c.json(
-          { ok: false, error: subResult.error ?? 'Selected managed domain is unavailable for demo builds.' },
+          { ok: false, error: reserved.error ?? 'Selected managed domain is unavailable for demo builds.' },
           400
         );
       }
     }
 
-    const publicDemoUrl = brandedSubdomain ? `https://${brandedSubdomain}` : demoUrl;
+    const plannedDemoUrl = brandedSubdomain ? `https://${brandedSubdomain}` : null;
     const demoJobId = existingDemo?.id ?? newId('demo');
     const existingD1Id = existingDemo?.client_d1_id ?? null;
     const jobToken = generateJobToken(32);
@@ -6435,31 +6926,31 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
     const hasLegacyWorkerName = demoCols.has('worker_name');
     const hasLegacyDemoUrl = demoCols.has('demo_url');
 
+    // Clear stale target URL so DNS only points to the freshly captured live output URL after build succeeds
     if (existingDemo) {
       const setClauses = [
         'cf_account_id = ?1',
         'client_worker_name = ?2',
         'client_d1_name = ?3',
-        'workers_dev_url = ?4',
-        'branded_subdomain = ?5',
-        'cf_dns_record_id = ?6',
-        'managed_domain_id = ?7',
-        'custom_domain = ?8',
-        'subdomain_dns_status = ?9',
-        'subdomain_dns_error = ?10',
-        'expires_at = ?11',
+        "workers_dev_url = ''",
+        'branded_subdomain = ?4',
+        'cf_dns_record_id = ?5',
+        'managed_domain_id = ?6',
+        'custom_domain = ?7',
+        'subdomain_dns_status = ?8',
+        'subdomain_dns_error = ?9',
+        'expires_at = ?10',
         "status = 'provisioning'",
-        'job_token_hash = ?12',
-        'job_token_expires = ?13',
+        'job_token_hash = ?11',
+        'job_token_expires = ?12',
         'job_token_used_at = NULL',
         'last_error = NULL',
-        'updated_at = ?14',
+        'updated_at = ?13',
       ];
       const binds: Array<string | null> = [
         demoAccount.id,
         workerName,
         d1Name,
-        demoUrl,
         brandedSubdomain,
         cfDnsRecordId,
         managedDomainId,
@@ -6476,7 +6967,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         setClauses.push(`worker_name = ?${binds.length}`);
       }
       if (hasLegacyDemoUrl) {
-        binds.push(publicDemoUrl);
+        binds.push(plannedDemoUrl ?? '');
         setClauses.push(`demo_url = ?${binds.length}`);
       }
       binds.push(demoJobId);
@@ -6515,7 +7006,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         workerName,
         null,
         d1Name,
-        demoUrl,
+        '',
         brandedSubdomain,
         cfDnsRecordId,
         managedDomainId,
@@ -6536,7 +7027,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       }
       if (hasLegacyDemoUrl) {
         cols.push('demo_url');
-        vals.push(publicDemoUrl);
+        vals.push(plannedDemoUrl ?? '');
       }
       const placeholders = vals.map((_, i) => `?${i + 1}`).join(', ');
       await c.env.MASTER_DB.prepare(
@@ -6569,9 +7060,20 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       const errMsg = err instanceof Error ? err.message : 'GitHub workflow dispatch rejected.';
       try {
         await c.env.MASTER_DB.prepare(
-          `UPDATE demo_deployments SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3`
+          `UPDATE demo_deployments
+           SET status = 'failed',
+               last_error = ?1,
+               subdomain_dns_status = CASE WHEN branded_subdomain IS NOT NULL THEN 'dns_error' ELSE subdomain_dns_status END,
+               subdomain_dns_error = CASE WHEN branded_subdomain IS NOT NULL THEN ?2 ELSE subdomain_dns_error END,
+               updated_at = ?3
+           WHERE id = ?4`
         )
-          .bind(errMsg.slice(0, 500), nowIso(), demoJobId)
+          .bind(
+            errMsg.slice(0, 500),
+            `Skipped DNS provisioning: GitHub dispatch failed (${errMsg.slice(0, 200)}).`,
+            nowIso(),
+            demoJobId
+          )
           .run();
       } catch {
         // Non-fatal status update failure
@@ -6580,38 +7082,30 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         {
           ok: false,
           project_id: project.id,
-          demo_url: publicDemoUrl,
+          demo_url: plannedDemoUrl,
           error: `GitHub API error dispatching ${workflowFile} on ${project.github_repo}: ${errMsg}`,
         },
         502
       );
     }
 
-    // Persist generated live demo URL (branded subdomain/custom domain if configured, otherwise workers.dev) back to catalog_projects in D1
-    await c.env.MASTER_DB.prepare(
-      `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
-    )
-      .bind(publicDemoUrl, ts, project.id)
-      .run();
-
     return c.json({
       ok: true,
       project_id: project.id,
       is_demo: true,
       demo_build_limit: 'unlimited',
-      demo_url: publicDemoUrl,
+      demo_url: plannedDemoUrl,
       branded_subdomain: brandedSubdomain,
       cf_dns_record_id: cfDnsRecordId,
       managed_domain_id: managedDomainId,
       subdomain_dns_status: subdomainDnsStatus,
-      warning: demoProvisionWarning,
       worker_name: workerName,
       demo_account_label: demoAccount.label,
       demo_account_name: verify.account_name ?? demoAccount.label,
       github_dispatched: true,
-      message: demoProvisionWarning
-        ? `Dispatched ${workflowFile} on ${project.github_repo} (${publicDemoUrl}). Note: ${demoProvisionWarning}`
-        : `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" (${publicDemoUrl}) with unlimited demo builds.`,
+      message: brandedSubdomain
+        ? `Dispatched ${workflowFile} on ${project.github_repo}. Branded subdomain ${brandedSubdomain} will be pointed to the live build output URL automatically once provisioning succeeds.`
+        : `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" with unlimited demo builds.`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected error during live demo deployment.';
@@ -7247,7 +7741,7 @@ app.get('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) => 
   return c.json({ ok: true, domains });
 });
 
-// POST /api/admin/managed-domains — Add a base domain to the Managed Domains Pool (supports reusing token from same CF account)
+// POST /api/admin/managed-domains — Add a base domain to the Managed Domains Pool (supports reusing DNS/Router tokens)
 app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     domain_name?: string;
@@ -7255,6 +7749,10 @@ app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) =>
     dns_api_token?: string;
     copy_token_from_domain_id?: string;
     default_cname_target?: string;
+    router_account_id?: string;
+    router_kv_namespace_id?: string;
+    router_api_token?: string;
+    copy_router_token_from_domain_id?: string;
     allow_for_demo?: boolean;
     allow_for_reseller?: boolean;
     is_active?: boolean;
@@ -7272,6 +7770,15 @@ app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) =>
   const cnameCheck = normalizeCnameTargetHost(body.default_cname_target);
   if (!cnameCheck.valid) {
     return c.json({ error: cnameCheck.error ?? 'Invalid Default CNAME Target hostname.' }, 400);
+  }
+
+  const cleanRouterAccountId = (body.router_account_id ?? '').trim();
+  if (cleanRouterAccountId && !/^[a-fA-F0-9]{16,64}$/.test(cleanRouterAccountId)) {
+    return c.json({ error: 'Router Account ID must be a valid 32-character hexadecimal ID.' }, 400);
+  }
+  const cleanRouterKvNamespaceId = (body.router_kv_namespace_id ?? '').trim();
+  if (cleanRouterKvNamespaceId && !/^[a-fA-F0-9]{16,64}$/.test(cleanRouterKvNamespaceId)) {
+    return c.json({ error: 'Router KV Namespace ID must be a valid 32-character hexadecimal ID.' }, 400);
   }
 
   const duplicate = await c.env.MASTER_DB.prepare(
@@ -7312,6 +7819,29 @@ app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) =>
     );
   }
 
+  let routerTokenEnc = '';
+  let routerTokenHint: string | null = null;
+  const rawRouterToken = (body.router_api_token ?? '').trim();
+  if (rawRouterToken) {
+    if (rawRouterToken.length < 8) {
+      return c.json({ error: 'Router API Token looks too short.' }, 400);
+    }
+    const aesSecret = await resolveEncryptionSecret(c.env);
+    routerTokenEnc = await encryptToken(rawRouterToken, aesSecret);
+    routerTokenHint = getTokenHint(rawRouterToken);
+  } else if (body.copy_router_token_from_domain_id && body.copy_router_token_from_domain_id.trim()) {
+    const sourceRow = await c.env.MASTER_DB.prepare(
+      `SELECT router_api_token_enc, router_api_token_hint FROM managed_domains WHERE id = ?1 LIMIT 1`
+    )
+      .bind(body.copy_router_token_from_domain_id.trim())
+      .first<{ router_api_token_enc: string | null; router_api_token_hint: string | null }>();
+    if (!sourceRow || !sourceRow.router_api_token_enc) {
+      return c.json({ error: 'Selected source domain does not have a saved Router API token to reuse.' }, 400);
+    }
+    routerTokenEnc = sourceRow.router_api_token_enc;
+    routerTokenHint = sourceRow.router_api_token_hint;
+  }
+
   const id = newId('mdom');
   const ts = nowIso();
   const allowDemo = body.allow_for_demo === false ? 0 : 1;
@@ -7321,8 +7851,9 @@ app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) =>
   await c.env.MASTER_DB.prepare(
     `INSERT INTO managed_domains (
        id, domain_name, zone_id, dns_api_token_enc, dns_api_token_hint,
+       router_account_id, router_kv_namespace_id, router_api_token_enc, router_api_token_hint,
        default_cname_target, allow_for_demo, allow_for_reseller, is_active, created_at, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)`
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)`
   )
     .bind(
       id,
@@ -7330,6 +7861,10 @@ app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) =>
       cleanZoneId,
       tokenEnc,
       tokenHint,
+      cleanRouterAccountId,
+      cleanRouterKvNamespaceId,
+      routerTokenEnc,
+      routerTokenHint,
       cnameCheck.host,
       allowDemo,
       allowReseller,
@@ -7370,6 +7905,11 @@ async function handleUpdateManagedDomain(c: AppContext) {
     dns_api_token?: string;
     copy_token_from_domain_id?: string;
     default_cname_target?: string;
+    router_account_id?: string;
+    router_kv_namespace_id?: string;
+    router_api_token?: string;
+    copy_router_token_from_domain_id?: string;
+    clear_router_api_token?: boolean;
     allow_for_demo?: boolean;
     allow_for_reseller?: boolean;
     is_active?: boolean;
@@ -7412,6 +7952,24 @@ async function handleUpdateManagedDomain(c: AppContext) {
     nextCnameTarget = cnameCheck.host;
   }
 
+  let nextRouterAccountId = (existing.router_account_id ?? '').trim();
+  if (body.router_account_id !== undefined) {
+    const cleanRouterAcc = body.router_account_id.trim();
+    if (cleanRouterAcc && !/^[a-fA-F0-9]{16,64}$/.test(cleanRouterAcc)) {
+      return c.json({ error: 'Router Account ID must be a valid 32-character hexadecimal ID.' }, 400);
+    }
+    nextRouterAccountId = cleanRouterAcc;
+  }
+
+  let nextRouterKvId = (existing.router_kv_namespace_id ?? '').trim();
+  if (body.router_kv_namespace_id !== undefined) {
+    const cleanKvId = body.router_kv_namespace_id.trim();
+    if (cleanKvId && !/^[a-fA-F0-9]{16,64}$/.test(cleanKvId)) {
+      return c.json({ error: 'Router KV Namespace ID must be a valid 32-character hexadecimal ID.' }, 400);
+    }
+    nextRouterKvId = cleanKvId;
+  }
+
   let nextTokenEnc = existing.dns_api_token_enc;
   let nextTokenHint = existing.dns_api_token_hint;
   const rawToken = (body.dns_api_token ?? '').trim();
@@ -7435,6 +7993,32 @@ async function handleUpdateManagedDomain(c: AppContext) {
     nextTokenHint = src.dns_api_token_hint;
   }
 
+  let nextRouterTokenEnc = existing.router_api_token_enc ?? '';
+  let nextRouterTokenHint = existing.router_api_token_hint ?? null;
+  const rawRouterToken = (body.router_api_token ?? '').trim();
+  if (body.clear_router_api_token) {
+    nextRouterTokenEnc = '';
+    nextRouterTokenHint = null;
+  } else if (rawRouterToken) {
+    if (rawRouterToken.length < 8) {
+      return c.json({ error: 'Router API Token looks too short.' }, 400);
+    }
+    const aesSecret = await resolveEncryptionSecret(c.env);
+    nextRouterTokenEnc = await encryptToken(rawRouterToken, aesSecret);
+    nextRouterTokenHint = getTokenHint(rawRouterToken);
+  } else if (body.copy_router_token_from_domain_id && body.copy_router_token_from_domain_id.trim()) {
+    const src = await c.env.MASTER_DB.prepare(
+      `SELECT router_api_token_enc, router_api_token_hint FROM managed_domains WHERE id = ?1 LIMIT 1`
+    )
+      .bind(body.copy_router_token_from_domain_id.trim())
+      .first<{ router_api_token_enc: string | null; router_api_token_hint: string | null }>();
+    if (!src || !src.router_api_token_enc) {
+      return c.json({ error: 'Source domain has no saved Router API token to reuse.' }, 400);
+    }
+    nextRouterTokenEnc = src.router_api_token_enc;
+    nextRouterTokenHint = src.router_api_token_hint;
+  }
+
   const nextAllowDemo = body.allow_for_demo === undefined ? existing.allow_for_demo : body.allow_for_demo ? 1 : 0;
   const nextAllowReseller =
     body.allow_for_reseller === undefined ? existing.allow_for_reseller : body.allow_for_reseller ? 1 : 0;
@@ -7447,18 +8031,26 @@ async function handleUpdateManagedDomain(c: AppContext) {
          zone_id = ?2,
          dns_api_token_enc = ?3,
          dns_api_token_hint = ?4,
-         default_cname_target = ?5,
-         allow_for_demo = ?6,
-         allow_for_reseller = ?7,
-         is_active = ?8,
-         updated_at = ?9
-     WHERE id = ?10`
+         router_account_id = ?5,
+         router_kv_namespace_id = ?6,
+         router_api_token_enc = ?7,
+         router_api_token_hint = ?8,
+         default_cname_target = ?9,
+         allow_for_demo = ?10,
+         allow_for_reseller = ?11,
+         is_active = ?12,
+         updated_at = ?13
+     WHERE id = ?14`
   )
     .bind(
       nextDomainName,
       nextZoneId,
       nextTokenEnc,
       nextTokenHint,
+      nextRouterAccountId,
+      nextRouterKvId,
+      nextRouterTokenEnc,
+      nextRouterTokenHint,
       nextCnameTarget,
       nextAllowDemo,
       nextAllowReseller,
@@ -7499,7 +8091,7 @@ app.delete('/api/admin/managed-domains/:id', verifyAdminAuth, async (c: AppConte
   return c.json({ ok: true, deleted_id: id, domain_name: existing.domain_name });
 });
 
-// POST /api/admin/managed-domains/test & /api/admin/managed-domains/:id/test — Live Cloudflare Zone + DNS Edit verification
+// POST /api/admin/managed-domains/test & /api/admin/managed-domains/:id/test — Live Cloudflare Zone + DNS + ROUTES_KV verification
 async function handleTestManagedDomain(c: AppContext) {
   const paramId = (c.req.param('id') ?? '').trim();
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -7508,6 +8100,10 @@ async function handleTestManagedDomain(c: AppContext) {
     zone_id?: string;
     dns_api_token?: string;
     copy_token_from_domain_id?: string;
+    router_account_id?: string;
+    router_kv_namespace_id?: string;
+    router_api_token?: string;
+    copy_router_token_from_domain_id?: string;
   };
 
   const targetId = paramId || (body.id ?? '').trim();
@@ -7547,19 +8143,78 @@ async function handleTestManagedDomain(c: AppContext) {
     );
   }
 
+  const routerAccountId = (body.router_account_id ?? saved?.router_account_id ?? '').trim();
+  const routerKvNamespaceId = (
+    body.router_kv_namespace_id ??
+    saved?.router_kv_namespace_id ??
+    ''
+  ).trim();
+  let routerToken = (body.router_api_token ?? '').trim();
+  if (!routerToken && body.copy_router_token_from_domain_id?.trim()) {
+    const src = await resolveManagedDomainById(c.env, body.copy_router_token_from_domain_id.trim());
+    routerToken = src?.router_api_token ?? '';
+  }
+  if (!routerToken && saved?.router_api_token) {
+    routerToken = saved.router_api_token;
+  }
+
+  let routerKvVerified: boolean | undefined;
+  const hasAnyRouterField = Boolean(
+    body.router_account_id?.trim() ||
+      body.router_kv_namespace_id?.trim() ||
+      body.router_api_token?.trim() ||
+      body.copy_router_token_from_domain_id?.trim() ||
+      (saved?.router_account_id && saved?.router_kv_namespace_id)
+  );
+
+  if (hasAnyRouterField) {
+    if (!routerAccountId || !routerKvNamespaceId || !routerToken) {
+      return c.json(
+        {
+          ok: false,
+          zone_id: result.zone_id,
+          zone_name: result.zone_name,
+          zone_status: result.zone_status,
+          dns_permission_verified: result.dns_permission_verified,
+          router_kv_verified: false,
+          error: 'Zone DNS verified, but Router KV config is incomplete (provide Router Account ID, ROUTES_KV Namespace ID, and Router API Token).',
+        },
+        400
+      );
+    }
+
+    const kvCheck = await verifyRouterKvNamespace(routerToken, routerAccountId, routerKvNamespaceId);
+    if (!kvCheck.ok) {
+      return c.json(
+        {
+          ok: false,
+          zone_id: result.zone_id,
+          zone_name: result.zone_name,
+          zone_status: result.zone_status,
+          dns_permission_verified: result.dns_permission_verified,
+          router_kv_verified: false,
+          error: `Zone DNS verified, but ROUTES_KV check failed: ${kvCheck.error ?? 'Unknown error'}`,
+        },
+        400
+      );
+    }
+    routerKvVerified = true;
+  }
+
   return c.json({
     ok: true,
     zone_id: result.zone_id,
     zone_name: result.zone_name,
     zone_status: result.zone_status,
     dns_permission_verified: result.dns_permission_verified,
+    router_kv_verified: routerKvVerified,
   });
 }
 
 app.post('/api/admin/managed-domains/test', verifyAdminAuth, handleTestManagedDomain);
 app.post('/api/admin/managed-domains/:id/test', verifyAdminAuth, handleTestManagedDomain);
 
-// POST /api/admin/deployments/:id/check-subdomain-dns — Live check of Managed Domain proxied CNAME record status
+// POST /api/admin/deployments/:id/check-subdomain-dns — Live check of Managed Domain ROUTES_KV / Custom Domain / CNAME status
 app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, async (c: AppContext) => {
   const id = (c.req.param('id') ?? '').trim();
   if (!id) return c.json({ error: 'Deployment ID is required.' }, 400);
@@ -7576,33 +8231,59 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
     }>();
   if (!dep) return c.json({ error: 'Deployment not found.' }, 404);
   if (!dep.cf_dns_record_id) {
-    return c.json({ ok: false, status: 'dns_error', detail: 'No Managed Domain DNS record is attached to this host.' }, 400);
+    return c.json({ ok: false, status: 'dns_error', detail: 'No Managed Domain DNS or Router KV record is attached to this host.' }, 400);
   }
 
   let zoneId = '';
   let apiToken = '';
+  let routerToken = '';
   if (dep.managed_domain_id) {
     const dom = await resolveManagedDomainById(c.env, dep.managed_domain_id);
     if (dom) {
       zoneId = dom.zone_id;
       apiToken = dom.api_token;
+      routerToken = dom.router_api_token;
     }
   }
-  if (!zoneId || !apiToken) {
+  if ((!zoneId || !apiToken || !routerToken) && dep.branded_subdomain) {
+    const lowerFqdn = dep.branded_subdomain.trim().toLowerCase();
+    const allDomains = await c.env.MASTER_DB.prepare(`SELECT * FROM managed_domains`).all<ManagedDomainDbRow>();
+    for (const row of allDomains.results) {
+      if (lowerFqdn.endsWith(`.${row.domain_name.toLowerCase()}`)) {
+        const hydrated = await hydrateManagedDomainRuntime(c.env, row);
+        if (!zoneId) zoneId = hydrated.zone_id;
+        if (!apiToken) apiToken = hydrated.api_token;
+        if (!routerToken) routerToken = hydrated.router_api_token;
+        break;
+      }
+    }
+  }
+  if (!zoneId || !apiToken || !routerToken) {
     const cfg = await resolveMasterDomainRuntimeConfig(c.env);
-    zoneId = cfg.cloudflare_zone_id;
-    apiToken = cfg.api_token;
+    if (!zoneId) zoneId = cfg.cloudflare_zone_id;
+    if (!apiToken) apiToken = cfg.api_token;
+    if (!routerToken) routerToken = cfg.router_api_token;
   }
   const parsedWdom = parseWorkerCustomDomainRef(dep.cf_dns_record_id);
   const workerToken = parsedWdom.isWorkerDomain
     ? await resolveWorkerTokenForAccountId(c.env, parsedWdom.accountId)
     : null;
+  const parsedKv = parseRouterKvRouteRef(dep.cf_dns_record_id);
 
-  if ((!zoneId || !apiToken) && !workerToken) {
+  if (parsedKv.isRouterKv && !routerToken && !apiToken) {
+    return c.json({ ok: false, status: 'dns_error', detail: 'Router API Token is not configured to check ROUTES_KV mapping.' }, 400);
+  }
+  if (!parsedKv.isRouterKv && (!zoneId || !apiToken) && !workerToken) {
     return c.json({ ok: false, status: 'dns_error', detail: 'Managed Domain Cloudflare DNS credentials are not configured.' }, 400);
   }
 
-  const check = await checkSubdomainDnsRecordStatus(apiToken, zoneId, dep.cf_dns_record_id, workerToken);
+  const check = await checkSubdomainDnsRecordStatus(
+    apiToken,
+    zoneId,
+    dep.cf_dns_record_id,
+    workerToken,
+    routerToken
+  );
   const ts = nowIso();
   await c.env.MASTER_DB.prepare(
     `UPDATE deployments
@@ -9013,36 +9694,34 @@ async function allocateBestFitAndCreateZone(
     const expiresAt = addDaysIso(deployment.billing_days || 30);
     const ts = nowIso();
 
-    // Automatically create a clean branded proxied subdomain (e.g. store-abc12.jahid.one) using an active Managed Domains Pool entry
+    // Reserve a clean branded subdomain (e.g. store-abc12.jahid.one) WITHOUT creating Cloudflare DNS yet.
+    // DNS CNAME/Custom Domain provisioning runs strictly AFTER the GitHub Actions build completes and returns a verified live output URL.
     const requestedPrefix =
       deployment.domain_normalized &&
       !deployment.domain_normalized.includes('.workers.dev') &&
       deployment.domain_normalized.endsWith('.preview-app.com')
         ? deployment.domain_normalized.replace(/\.preview-app\.com$/i, '')
         : 'store';
-    const subProvision = await provisionAutomatedBrandedSubdomain(c.env, {
+    const subReservation = await reserveBrandedSubdomainPlan(c.env, {
       purpose: 'reseller',
       prefix: requestedPrefix,
-      targetUrlOrHost: workersDevUrl,
-      workerAccountId: account.cf_account_id,
-      workerApiToken: rawToken,
-      workerName,
-      comment: `ZxStudio reseller host (${deployment.id})`,
+      excludeDeploymentId: deployment.id,
     });
 
-    const brandedSubdomain = subProvision.ok ? subProvision.fqdn : null;
-    const cfDnsRecordId = subProvision.ok ? subProvision.record_id : null;
-    const managedDomainId = subProvision.ok ? subProvision.managed_domain_id : null;
-    const subdomainDnsStatus: SubdomainDnsStatus | null = subProvision.configured
-      ? subProvision.dns_status
+    const brandedSubdomain = subReservation.ok ? subReservation.fqdn : null;
+    const managedDomainId = subReservation.ok ? subReservation.managed_domain_id : null;
+    const subdomainDnsStatus: SubdomainDnsStatus | null = subReservation.configured
+      ? subReservation.ok
+        ? 'propagating'
+        : 'dns_error'
       : null;
     const subdomainDnsError =
-      subProvision.configured && !subProvision.ok
-        ? (subProvision.error ?? 'DNS creation error')
-        : (subProvision.warning ?? null);
+      subReservation.configured && !subReservation.ok
+        ? (subReservation.error ?? 'Subdomain reservation error')
+        : null;
 
     if (isFreeSubdomain) {
-      const publicUrl = brandedSubdomain ? `https://${brandedSubdomain}` : workersDevUrl;
+      const publicUrl = brandedSubdomain ? `https://${brandedSubdomain}` : null;
       const host = brandedSubdomain || getPublicSiteHost(workersDevUrl);
       await c.env.MASTER_DB.prepare(
         `UPDATE deployments
@@ -9053,31 +9732,29 @@ async function allocateBestFitAndCreateZone(
              domain_normalized = ?2,
              buyer_domain = NULL,
              workers_dev = 1,
-             workers_dev_url = ?3,
-             branded_subdomain = ?4,
-             cf_dns_record_id = ?5,
-             managed_domain_id = ?6,
-             subdomain_dns_status = ?7,
-             subdomain_dns_error = ?8,
-             live_url = ?9,
-             client_worker_name = ?10,
-             client_d1_name = ?11,
-             deployed_version = COALESCE(?12, deployed_version),
-             ns_verified_at = ?13,
+             workers_dev_url = NULL,
+             branded_subdomain = ?3,
+             cf_dns_record_id = NULL,
+             managed_domain_id = ?4,
+             subdomain_dns_status = ?5,
+             subdomain_dns_error = ?6,
+             live_url = ?7,
+             client_worker_name = ?8,
+             client_d1_name = ?9,
+             deployed_version = COALESCE(?10, deployed_version),
+             ns_verified_at = ?11,
              ns_deadline_at = NULL,
-             expires_at = ?14,
-             payment_verified_at = ?13,
-             payment_verified_by = ?15,
+             expires_at = ?12,
+             payment_verified_at = ?11,
+             payment_verified_by = ?13,
              status = 'live',
-             updated_at = ?13
-         WHERE id = ?16`
+             updated_at = ?11
+         WHERE id = ?14`
       )
         .bind(
           account.id,
           host,
-          workersDevUrl,
           brandedSubdomain,
-          cfDnsRecordId,
           managedDomainId,
           subdomainDnsStatus,
           subdomainDnsError,
@@ -9102,29 +9779,31 @@ async function allocateBestFitAndCreateZone(
       await writeLog(
         c,
         deployment.id,
-        subProvision.warning ? 'warn' : brandedSubdomain ? 'success' : subdomainDnsError ? 'warn' : 'success',
-        'deploy',
+        subdomainDnsError ? 'warn' : 'info',
+        'dns',
         brandedSubdomain
-          ? subProvision.warning
-            ? `Automated Subdomain Routing (${brandedSubdomain}): ${subProvision.warning}`
-            : `Automated Subdomain Routing: bound ${brandedSubdomain} -> ${
-                subProvision.routing_mode === 'worker_custom_domain'
-                  ? `Worker "${workerName}" via Workers Custom Domain API`
-                  : getPublicSiteHost(workersDevUrl)
-              } (record ${cfDnsRecordId}) with Cloudflare SSL.`
+          ? `Reserved branded subdomain ${brandedSubdomain}. Cloudflare DNS will be provisioned once GitHub Actions build completes and returns the live output URL.`
           : subdomainDnsError
-            ? `Automated Subdomain DNS failed (${subdomainDnsError}); using fallback ${workersDevUrl}.`
-            : `Free subdomain mode: assigned workers_dev = true -> ${workersDevUrl}.`
+            ? `Automated Subdomain reservation failed (${subdomainDnsError}).`
+            : `Free subdomain mode allocated onto ${account.label}; DNS will bind after build completion.`
       );
+
+      let dispatchedStatus: 'live' | 'awaiting_ns' = 'live';
+      try {
+        await dispatchDeploymentJob(c, deployment.id, 'Free subdomain allocated');
+      } catch {
+        // Non-fatal if GitHub token is not configured yet; admin can trigger Redeploy manually
+        dispatchedStatus = 'live';
+      }
 
       return {
         ok: true,
-        status: 'live',
+        status: dispatchedStatus,
         cf_account_label: account.label,
         cf_zone_id: null,
         nameservers: [],
         ns_deadline_at: null,
-        workers_dev_url: workersDevUrl,
+        workers_dev_url: '',
         live_url: publicUrl,
       };
     }
@@ -9139,29 +9818,27 @@ async function allocateBestFitAndCreateZone(
            cf_nameservers_json = ?3,
            buyer_domain = COALESCE(buyer_domain, domain_normalized),
            workers_dev = 1,
-           workers_dev_url = ?4,
-           branded_subdomain = COALESCE(?5, branded_subdomain),
-           cf_dns_record_id = COALESCE(?6, cf_dns_record_id),
-           managed_domain_id = COALESCE(?7, managed_domain_id),
-           subdomain_dns_status = COALESCE(?8, subdomain_dns_status),
-           subdomain_dns_error = ?9,
-           client_worker_name = COALESCE(client_worker_name, ?10),
-           client_d1_name = COALESCE(client_d1_name, ?11),
-           ns_deadline_at = ?12,
-           expires_at = ?13,
-           payment_verified_at = ?14,
-           payment_verified_by = ?15,
+           workers_dev_url = NULL,
+           branded_subdomain = COALESCE(?4, branded_subdomain),
+           cf_dns_record_id = NULL,
+           managed_domain_id = COALESCE(?5, managed_domain_id),
+           subdomain_dns_status = COALESCE(?6, subdomain_dns_status),
+           subdomain_dns_error = ?7,
+           client_worker_name = COALESCE(client_worker_name, ?8),
+           client_d1_name = COALESCE(client_d1_name, ?9),
+           ns_deadline_at = ?10,
+           expires_at = ?11,
+           payment_verified_at = ?12,
+           payment_verified_by = ?13,
            status = 'awaiting_ns',
-           updated_at = ?14
-       WHERE id = ?16`
+           updated_at = ?12
+       WHERE id = ?14`
     )
       .bind(
         account.id,
         zone.zoneId,
         JSON.stringify(zone.nameservers),
-        workersDevUrl,
         brandedSubdomain,
-        cfDnsRecordId,
         managedDomainId,
         subdomainDnsStatus,
         subdomainDnsError,
@@ -9187,7 +9864,7 @@ async function allocateBestFitAndCreateZone(
       deployment.id,
       'info',
       'dns',
-      `Zone created (${zone.zoneId}). Awaiting buyer Nameserver update before ${deadlineAt}.${brandedSubdomain ? ` Branded staging subdomain active at https://${brandedSubdomain}.` : ''}`,
+      `Zone created (${zone.zoneId}). Awaiting buyer Nameserver update before ${deadlineAt}.${brandedSubdomain ? ` Reserved staging subdomain ${brandedSubdomain} (DNS will point after build output URL is captured).` : ''}`,
       { nameservers: zone.nameservers.join(',') }
     );
 
@@ -9198,7 +9875,7 @@ async function allocateBestFitAndCreateZone(
       cf_zone_id: zone.zoneId,
       nameservers: zone.nameservers,
       ns_deadline_at: deadlineAt,
-      workers_dev_url: workersDevUrl,
+      workers_dev_url: '',
       live_url: brandedSubdomain ? `https://${brandedSubdomain}` : null,
     };
   } catch (err) {
@@ -10512,6 +11189,11 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       client_worker_name?: string | null;
       deployed_version?: string | null;
       live_url?: string | null;
+      workers_dev_url?: string | null;
+      output_url?: string | null;
+      worker_url?: string | null;
+      target_url?: string | null;
+      deployment_url?: string | null;
       admin_setup_url?: string | null;
       github_run_url?: string | null;
       error?: string | null;
@@ -10551,7 +11233,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
 
     if (deploymentId.startsWith('demo_')) {
       const demoJob = await c.env.MASTER_DB.prepare(
-        `SELECT id, project_id, cf_account_id, client_worker_name, workers_dev_url, branded_subdomain, cf_dns_record_id, managed_domain_id, subdomain_dns_status, subdomain_dns_error, job_token_hash, job_token_expires
+        `SELECT id, project_id, cf_account_id, client_worker_name, workers_dev_url, branded_subdomain, cf_dns_record_id, managed_domain_id, custom_domain, subdomain_dns_status, subdomain_dns_error, job_token_hash, job_token_expires
          FROM demo_deployments WHERE id = ?1 LIMIT 1`
       )
         .bind(deploymentId)
@@ -10564,6 +11246,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
           branded_subdomain: string | null;
           cf_dns_record_id: string | null;
           managed_domain_id: string | null;
+          custom_domain: string | null;
           subdomain_dns_status: SubdomainDnsStatus | null;
           subdomain_dns_error: string | null;
           job_token_hash: string | null;
@@ -10581,108 +11264,159 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       }
 
       const ts = nowIso();
-      const resolvedWorkerUrl =
-        body.live_url && safeHttpsUrl(body.live_url)
-          ? safeHttpsUrl(body.live_url)!
-          : demoJob.workers_dev_url;
+
+      if (!isSucceeded) {
+        const skipMsg = `Skipped DNS creation because the demo build failed: ${resolvedError}`;
+        await c.env.MASTER_DB.prepare(
+          `UPDATE demo_deployments
+           SET status = 'failed',
+               last_error = ?1,
+               subdomain_dns_status = CASE WHEN branded_subdomain IS NOT NULL THEN 'dns_error' ELSE subdomain_dns_status END,
+               subdomain_dns_error = CASE WHEN branded_subdomain IS NOT NULL THEN ?2 ELSE subdomain_dns_error END,
+               job_token_hash = NULL,
+               updated_at = ?3
+           WHERE id = ?4`
+        )
+          .bind(resolvedError, skipMsg.slice(0, 500), ts, demoJob.id)
+          .run();
+
+        return c.json({ ok: true, status: 'failed', demo_url: null, error: resolvedError });
+      }
+
+      let cfAccountIdRaw: string | null = null;
+      let rawWorkerTok: string | null = null;
+      if (demoJob.cf_account_id) {
+        const cfAcct = await c.env.MASTER_DB.prepare(
+          `SELECT cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
+        )
+          .bind(demoJob.cf_account_id)
+          .first<{ cf_account_id: string; api_token_enc: string }>();
+        if (cfAcct) {
+          cfAccountIdRaw = cfAcct.cf_account_id;
+          try {
+            const encSecret = await resolveEncryptionSecret(c.env);
+            rawWorkerTok = (await decryptToken(cfAcct.api_token_enc, encSecret)).trim() || null;
+          } catch {
+            rawWorkerTok = null;
+          }
+        }
+      }
+
+      const candidateWorkerName =
+        resolvedWorkerName || demoJob.client_worker_name || '';
+
+      // Capture the exact live output hostname ONLY from workflow callback URLs or live Cloudflare Workers API
+      const capturedOutputHost = await resolveVerifiedLiveOutputHostname({
+        callbackUrls: [
+          body.workers_dev_url,
+          body.worker_url,
+          body.output_url,
+          body.deployment_url,
+          body.target_url,
+          body.live_url,
+        ],
+        forbiddenHost: demoJob.branded_subdomain,
+        cfAccountId: cfAccountIdRaw,
+        workerApiToken: rawWorkerTok,
+        workerName: candidateWorkerName,
+      });
+
+      const resolvedWorkerUrl = capturedOutputHost ? `https://${capturedOutputHost}` : '';
+      let nextDemoRecordId = demoJob.cf_dns_record_id;
+      let nextDemoManagedDomainId = demoJob.managed_domain_id;
+      let nextDemoDnsStatus: SubdomainDnsStatus | null = demoJob.subdomain_dns_status;
+      let nextDemoDnsError: string | null = null;
+
+      const isExternalCustomDemo = Boolean(
+        !demoJob.managed_domain_id &&
+          demoJob.custom_domain &&
+          demoJob.branded_subdomain &&
+          demoJob.custom_domain.toLowerCase() === demoJob.branded_subdomain.toLowerCase()
+      );
+
+      if (demoJob.branded_subdomain && !isExternalCustomDemo) {
+        if (!capturedOutputHost) {
+          nextDemoDnsStatus = 'dns_error';
+          nextDemoDnsError =
+            'Build succeeded, but no valid live output URL/hostname was returned by the workflow or Cloudflare Workers API; skipped DNS creation.';
+        } else {
+          const derivedWorkerName =
+            candidateWorkerName ||
+            (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : '');
+          const subResult = await provisionAutomatedBrandedSubdomain(c.env, {
+            purpose: 'demo',
+            exactFqdn: demoJob.branded_subdomain,
+            managedDomainId: demoJob.managed_domain_id,
+            targetUrlOrHost: capturedOutputHost,
+            requireLiveOutputTarget: true,
+            existingRecordId: demoJob.cf_dns_record_id,
+            workerAccountId: cfAccountIdRaw,
+            workerApiToken: rawWorkerTok,
+            workerName: derivedWorkerName || null,
+            comment: `ZxStudio demo subdomain (${demoJob.project_id})`,
+          });
+
+          if (subResult.ok && subResult.record_id) {
+            nextDemoRecordId = subResult.record_id;
+            nextDemoManagedDomainId = subResult.managed_domain_id;
+            nextDemoDnsStatus = subResult.dns_status;
+            nextDemoDnsError = subResult.warning ?? null;
+          } else {
+            nextDemoDnsStatus = 'dns_error';
+            nextDemoDnsError = subResult.error ?? 'Failed to provision demo subdomain DNS record.';
+          }
+        }
+      } else if (!capturedOutputHost && demoJob.branded_subdomain) {
+        nextDemoDnsStatus = 'dns_error';
+        nextDemoDnsError = 'Build succeeded, but workflow returned no live output URL/hostname.';
+      }
+
       const finalDemoUrl = demoJob.branded_subdomain
         ? `https://${demoJob.branded_subdomain}`
         : resolvedWorkerUrl;
 
-      let nextDemoRecordId = demoJob.cf_dns_record_id;
-      let nextDemoDnsStatus: SubdomainDnsStatus | null = demoJob.subdomain_dns_status;
-      let nextDemoDnsError: string | null = demoJob.subdomain_dns_error;
-
-      // Once the Worker script has deployed, promote any pending DNS-only fallback on a same-account managed domain
-      // to a true Workers Custom Domain binding (`PUT /accounts/{account_id}/workers/domains`).
-      if (
-        isSucceeded &&
-        demoJob.branded_subdomain &&
-        demoJob.managed_domain_id &&
-        demoJob.cf_account_id &&
-        (!demoJob.cf_dns_record_id || !demoJob.cf_dns_record_id.startsWith('wdom:'))
-      ) {
-        try {
-          const cfAcct = await c.env.MASTER_DB.prepare(
-            `SELECT cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
-          )
-            .bind(demoJob.cf_account_id)
-            .first<{ cf_account_id: string; api_token_enc: string }>();
-          const dom = await resolveManagedDomainById(c.env, demoJob.managed_domain_id);
-          if (cfAcct && dom) {
-            const encSecret = await resolveEncryptionSecret(c.env);
-            const rawWorkerTok = (await decryptToken(cfAcct.api_token_enc, encSecret)).trim();
-            const zoneInfo = await fetchZoneDetails(dom.api_token, dom.zone_id);
-            if (zoneInfo?.account_id && zoneInfo.account_id.toLowerCase() === cfAcct.cf_account_id.toLowerCase()) {
-              const serviceName =
-                resolvedWorkerName ||
-                demoJob.client_worker_name ||
-                getPublicSiteHost(resolvedWorkerUrl).split('.')[0];
-              if (serviceName) {
-                const attached = await attachWorkerCustomDomain({
-                  workerApiToken: rawWorkerTok,
-                  zoneApiToken: dom.api_token,
-                  accountId: cfAcct.cf_account_id,
-                  zoneId: dom.zone_id,
-                  hostname: demoJob.branded_subdomain,
-                  service: serviceName,
-                  environment: 'production',
-                });
-                if (attached.ok && attached.record_id) {
-                  nextDemoRecordId = attached.record_id;
-                  nextDemoDnsStatus = 'live_ssl_active';
-                  nextDemoDnsError = null;
-                }
-              }
-            }
-          }
-        } catch {
-          // Non-fatal post-deploy Workers Custom Domain promotion attempt
-        }
-      }
-
-      if (isSucceeded) {
-        await c.env.MASTER_DB.batch([
-          c.env.MASTER_DB.prepare(
-            `UPDATE demo_deployments
-             SET status = 'live',
-                 client_d1_id = COALESCE(?1, client_d1_id),
-                 client_d1_name = COALESCE(?2, client_d1_name),
-                 client_worker_name = COALESCE(?3, client_worker_name),
-                 workers_dev_url = ?4,
-                 cf_dns_record_id = ?5,
-                 subdomain_dns_status = ?6,
-                 subdomain_dns_error = ?7,
-                 job_token_hash = NULL,
-                 last_error = NULL,
-                 updated_at = ?8
-             WHERE id = ?9`
-          ).bind(
-            resolvedD1Id,
-            resolvedD1Name,
-            resolvedWorkerName,
-            resolvedWorkerUrl,
-            nextDemoRecordId,
-            nextDemoDnsStatus ?? (nextDemoRecordId ? 'live_ssl_active' : null),
-            nextDemoDnsError,
-            ts,
-            demoJob.id
-          ),
-          c.env.MASTER_DB.prepare(
-            `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
-          ).bind(finalDemoUrl, ts, demoJob.project_id),
-        ]);
-      } else {
-        await c.env.MASTER_DB.prepare(
+      await c.env.MASTER_DB.batch([
+        c.env.MASTER_DB.prepare(
           `UPDATE demo_deployments
-           SET status = 'failed', last_error = ?1, job_token_hash = NULL, updated_at = ?2
-           WHERE id = ?3`
-        )
-          .bind(resolvedError, ts, demoJob.id)
-          .run();
-      }
+           SET status = 'live',
+               client_d1_id = COALESCE(?1, client_d1_id),
+               client_d1_name = COALESCE(?2, client_d1_name),
+               client_worker_name = COALESCE(?3, client_worker_name),
+               workers_dev_url = ?4,
+               cf_dns_record_id = ?5,
+               managed_domain_id = ?6,
+               subdomain_dns_status = ?7,
+               subdomain_dns_error = ?8,
+               job_token_hash = NULL,
+               last_error = NULL,
+               updated_at = ?9
+           WHERE id = ?10`
+        ).bind(
+          resolvedD1Id,
+          resolvedD1Name,
+          resolvedWorkerName,
+          resolvedWorkerUrl,
+          nextDemoRecordId,
+          nextDemoManagedDomainId,
+          nextDemoDnsStatus ?? (nextDemoRecordId ? 'live_ssl_active' : null),
+          nextDemoDnsError,
+          ts,
+          demoJob.id
+        ),
+        c.env.MASTER_DB.prepare(
+          `UPDATE catalog_projects SET demo_url = COALESCE(NULLIF(?1, ''), demo_url), updated_at = ?2 WHERE id = ?3`
+        ).bind(finalDemoUrl, ts, demoJob.project_id),
+      ]);
 
-      return c.json({ ok: true, status: isSucceeded ? 'live' : 'failed', demo_url: finalDemoUrl });
+      return c.json({
+        ok: true,
+        status: 'live',
+        demo_url: finalDemoUrl,
+        target_host: capturedOutputHost,
+        cf_dns_record_id: nextDemoRecordId,
+        subdomain_dns_status: nextDemoDnsStatus,
+        subdomain_dns_error: nextDemoDnsError,
+      });
     }
 
     const dep = await c.env.MASTER_DB.prepare(
@@ -10716,122 +11450,186 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       return c.json({ error: 'Callback job token has expired.' }, 401);
     }
 
+    const ts = nowIso();
+    if (!isSucceeded) {
+      const skipMsg = `Skipped DNS creation because provisioning failed: ${resolvedError}`;
+      await c.env.MASTER_DB.prepare(
+        `UPDATE deployments
+         SET status = 'failed',
+             last_error = ?1,
+             subdomain_dns_status = CASE WHEN branded_subdomain IS NOT NULL THEN 'dns_error' ELSE subdomain_dns_status END,
+             subdomain_dns_error = CASE WHEN branded_subdomain IS NOT NULL THEN ?2 ELSE subdomain_dns_error END,
+             github_run_url = COALESCE(?3, github_run_url),
+             job_token_hash = NULL,
+             updated_at = ?4
+         WHERE id = ?5`
+      )
+        .bind(resolvedError, skipMsg.slice(0, 500), resolvedRunUrl, ts, dep.id)
+        .run();
+
+      await writeLog(c, dep.id, 'error', 'deploy', `Provisioning failed: ${resolvedError}`);
+      if (dep.branded_subdomain) {
+        await writeLog(c, dep.id, 'error', 'dns', skipMsg);
+      }
+
+      return c.json({ ok: true, status: 'failed', live_url: null, error: resolvedError });
+    }
+
+    let cfAccountIdRaw: string | null = null;
+    let rawWorkerTok: string | null = null;
+    if (dep.cf_account_id) {
+      const cfAcct = await c.env.MASTER_DB.prepare(
+        `SELECT cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
+      )
+        .bind(dep.cf_account_id)
+        .first<{ cf_account_id: string; api_token_enc: string }>();
+      if (cfAcct) {
+        cfAccountIdRaw = cfAcct.cf_account_id;
+        try {
+          const encSecret = await resolveEncryptionSecret(c.env);
+          rawWorkerTok = (await decryptToken(cfAcct.api_token_enc, encSecret)).trim() || null;
+        } catch {
+          rawWorkerTok = null;
+        }
+      }
+    }
+
+    const candidateWorkerName =
+      resolvedWorkerName || dep.client_worker_name || '';
+
+    const capturedOutputHost = await resolveVerifiedLiveOutputHostname({
+      callbackUrls: [
+        body.workers_dev_url,
+        body.worker_url,
+        body.output_url,
+        body.deployment_url,
+        body.target_url,
+        body.live_url,
+      ],
+      forbiddenHost: dep.branded_subdomain || dep.buyer_domain,
+      cfAccountId: cfAccountIdRaw,
+      workerApiToken: rawWorkerTok,
+      workerName: candidateWorkerName,
+    });
+
+    const nextWorkersDevUrl = capturedOutputHost
+      ? `https://${capturedOutputHost}`
+      : dep.workers_dev_url;
+
     const safeLiveUrl =
       dep.branded_subdomain && !dep.buyer_domain
         ? `https://${dep.branded_subdomain}`
-        : body.live_url && body.live_url.startsWith('https://')
-          ? body.live_url
-          : `https://${dep.domain_normalized}`;
+        : body.live_url && safeHttpsUrl(body.live_url)
+          ? safeHttpsUrl(body.live_url)!
+          : dep.branded_subdomain
+            ? `https://${dep.branded_subdomain}`
+            : nextWorkersDevUrl || `https://${dep.domain_normalized}`;
     const safeAdminSetupUrl =
       body.admin_setup_url && body.admin_setup_url.startsWith('https://')
         ? body.admin_setup_url
         : null;
 
     let nextDepRecordId = dep.cf_dns_record_id;
+    let nextDepManagedDomainId = dep.managed_domain_id;
     let nextDepDnsStatus: SubdomainDnsStatus | null = dep.subdomain_dns_status;
-    let nextDepDnsError: string | null = dep.subdomain_dns_error;
+    let nextDepDnsError: string | null = null;
 
-    if (
-      isSucceeded &&
-      dep.branded_subdomain &&
-      dep.managed_domain_id &&
-      dep.cf_account_id &&
-      (!dep.cf_dns_record_id || !dep.cf_dns_record_id.startsWith('wdom:'))
-    ) {
-      try {
-        const cfAcct = await c.env.MASTER_DB.prepare(
-          `SELECT cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
-        )
-          .bind(dep.cf_account_id)
-          .first<{ cf_account_id: string; api_token_enc: string }>();
-        const dom = await resolveManagedDomainById(c.env, dep.managed_domain_id);
-        if (cfAcct && dom) {
-          const encSecret = await resolveEncryptionSecret(c.env);
-          const rawWorkerTok = (await decryptToken(cfAcct.api_token_enc, encSecret)).trim();
-          const zoneInfo = await fetchZoneDetails(dom.api_token, dom.zone_id);
-          if (zoneInfo?.account_id && zoneInfo.account_id.toLowerCase() === cfAcct.cf_account_id.toLowerCase()) {
-            const serviceName =
-              resolvedWorkerName ||
-              dep.client_worker_name ||
-              (dep.workers_dev_url ? getPublicSiteHost(dep.workers_dev_url).split('.')[0] : '');
-            if (serviceName) {
-              const attached = await attachWorkerCustomDomain({
-                workerApiToken: rawWorkerTok,
-                zoneApiToken: dom.api_token,
-                accountId: cfAcct.cf_account_id,
-                zoneId: dom.zone_id,
-                hostname: dep.branded_subdomain,
-                service: serviceName,
-                environment: 'production',
-              });
-              if (attached.ok && attached.record_id) {
-                nextDepRecordId = attached.record_id;
-                nextDepDnsStatus = 'live_ssl_active';
-                nextDepDnsError = null;
-              }
-            }
-          }
+    if (dep.branded_subdomain) {
+      if (!capturedOutputHost) {
+        nextDepDnsStatus = 'dns_error';
+        nextDepDnsError =
+          'Build succeeded, but no valid live output URL/hostname was returned by GitHub Actions or Cloudflare Workers API; skipped DNS creation.';
+        await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError);
+      } else {
+        const derivedWorkerName =
+          candidateWorkerName ||
+          (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : '');
+        const subRes = await provisionAutomatedBrandedSubdomain(c.env, {
+          purpose: 'reseller',
+          exactFqdn: dep.branded_subdomain,
+          managedDomainId: dep.managed_domain_id,
+          targetUrlOrHost: capturedOutputHost,
+          requireLiveOutputTarget: true,
+          existingRecordId: dep.cf_dns_record_id,
+          workerAccountId: cfAccountIdRaw,
+          workerApiToken: rawWorkerTok,
+          workerName: derivedWorkerName || null,
+          comment: `ZxStudio reseller subdomain (${dep.id})`,
+          excludeDeploymentId: dep.id,
+        });
+
+        if (subRes.ok && subRes.record_id) {
+          nextDepRecordId = subRes.record_id;
+          nextDepManagedDomainId = subRes.managed_domain_id;
+          nextDepDnsStatus = subRes.dns_status;
+          nextDepDnsError = subRes.warning ?? null;
+          await writeLog(
+            c,
+            dep.id,
+            subRes.warning ? 'warn' : 'success',
+            'dns',
+            subRes.warning
+              ? `Subdomain ${dep.branded_subdomain} pointed to live build output ${capturedOutputHost} (record ${subRes.record_id}). Warning: ${subRes.warning}`
+              : `Subdomain ${dep.branded_subdomain} recreated cleanly and pointed to live build output ${capturedOutputHost} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}).`
+          );
+        } else {
+          nextDepDnsStatus = 'dns_error';
+          nextDepDnsError = subRes.error ?? 'Failed to provision reseller subdomain DNS record.';
+          await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError);
         }
-      } catch {
-        // Non-fatal post-deploy Workers Custom Domain promotion attempt
       }
     }
 
-    const ts = nowIso();
-    if (isSucceeded) {
-      await c.env.MASTER_DB.prepare(
-        `UPDATE deployments
-         SET status = 'live',
-             client_d1_id = COALESCE(?1, client_d1_id),
-             client_d1_name = COALESCE(?2, client_d1_name),
-             client_worker_name = COALESCE(?3, client_worker_name),
-             deployed_version = COALESCE(?4, deployed_version),
-             live_url = ?5,
-             cf_dns_record_id = ?6,
-             subdomain_dns_status = ?7,
-             subdomain_dns_error = ?8,
-             admin_setup_url = COALESCE(?9, admin_setup_url),
-             github_run_url = COALESCE(?10, github_run_url),
-             job_token_hash = NULL,
-             update_available = 0,
-             last_error = NULL,
-             updated_at = ?11
-         WHERE id = ?12`
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments
+       SET status = 'live',
+           client_d1_id = COALESCE(?1, client_d1_id),
+           client_d1_name = COALESCE(?2, client_d1_name),
+           client_worker_name = COALESCE(?3, client_worker_name),
+           deployed_version = COALESCE(?4, deployed_version),
+           workers_dev_url = COALESCE(?5, workers_dev_url),
+           live_url = ?6,
+           cf_dns_record_id = ?7,
+           managed_domain_id = ?8,
+           subdomain_dns_status = ?9,
+           subdomain_dns_error = ?10,
+           admin_setup_url = COALESCE(?11, admin_setup_url),
+           github_run_url = COALESCE(?12, github_run_url),
+           job_token_hash = NULL,
+           update_available = 0,
+           last_error = NULL,
+           updated_at = ?13
+       WHERE id = ?14`
+    )
+      .bind(
+        resolvedD1Id,
+        resolvedD1Name,
+        resolvedWorkerName,
+        body.deployed_version ?? null,
+        nextWorkersDevUrl,
+        safeLiveUrl,
+        nextDepRecordId,
+        nextDepManagedDomainId,
+        nextDepDnsStatus ?? (nextDepRecordId ? 'live_ssl_active' : null),
+        nextDepDnsError,
+        safeAdminSetupUrl,
+        resolvedRunUrl,
+        ts,
+        dep.id
       )
-        .bind(
-          resolvedD1Id,
-          resolvedD1Name,
-          resolvedWorkerName,
-          body.deployed_version ?? null,
-          safeLiveUrl,
-          nextDepRecordId,
-          nextDepDnsStatus ?? (nextDepRecordId ? 'live_ssl_active' : null),
-          nextDepDnsError,
-          safeAdminSetupUrl,
-          resolvedRunUrl,
-          ts,
-          dep.id
-        )
-        .run();
+      .run();
 
-      await writeLog(c, dep.id, 'success', 'deploy', `Provisioning completed. Site live at ${safeLiveUrl}.`);
-    } else {
-      await c.env.MASTER_DB.prepare(
-        `UPDATE deployments
-         SET status = 'failed',
-             last_error = ?1,
-             github_run_url = COALESCE(?2, github_run_url),
-             job_token_hash = NULL,
-             updated_at = ?3
-         WHERE id = ?4`
-      )
-        .bind(resolvedError, resolvedRunUrl, ts, dep.id)
-        .run();
+    await writeLog(c, dep.id, 'success', 'deploy', `Provisioning completed. Site live at ${safeLiveUrl}.`);
 
-      await writeLog(c, dep.id, 'error', 'deploy', `Provisioning failed: ${resolvedError}`);
-    }
-
-    return c.json({ ok: true, status: isSucceeded ? 'live' : 'failed', live_url: safeLiveUrl });
+    return c.json({
+      ok: true,
+      status: 'live',
+      live_url: safeLiveUrl,
+      target_host: capturedOutputHost,
+      cf_dns_record_id: nextDepRecordId,
+      subdomain_dns_status: nextDepDnsStatus,
+      subdomain_dns_error: nextDepDnsError,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected server error.';
     return c.json({ error: `Failed to process deploy completion: ${message}` }, 500);

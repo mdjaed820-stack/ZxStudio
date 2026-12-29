@@ -222,6 +222,7 @@ export interface MasterDomainTestResult {
   zone_name?: string;
   zone_status?: string;
   dns_permission_verified?: boolean;
+  router_kv_verified?: boolean;
   error?: string;
 }
 
@@ -231,6 +232,10 @@ export interface CreateManagedDomainInput {
   dns_api_token?: string;
   copy_token_from_domain_id?: string;
   default_cname_target?: string;
+  router_account_id?: string;
+  router_kv_namespace_id?: string;
+  router_api_token?: string;
+  copy_router_token_from_domain_id?: string;
   allow_for_demo?: boolean;
   allow_for_reseller?: boolean;
   is_active?: boolean;
@@ -242,9 +247,26 @@ export interface UpdateManagedDomainInput {
   dns_api_token?: string;
   copy_token_from_domain_id?: string;
   default_cname_target?: string;
+  router_account_id?: string;
+  router_kv_namespace_id?: string;
+  router_api_token?: string;
+  copy_router_token_from_domain_id?: string;
+  clear_router_api_token?: boolean;
   allow_for_demo?: boolean;
   allow_for_reseller?: boolean;
   is_active?: boolean;
+}
+
+export interface TestManagedDomainInput {
+  id?: string;
+  domain_name?: string;
+  zone_id?: string;
+  dns_api_token?: string;
+  copy_token_from_domain_id?: string;
+  router_account_id?: string;
+  router_kv_namespace_id?: string;
+  router_api_token?: string;
+  copy_router_token_from_domain_id?: string;
 }
 
 export interface SubdomainDnsCheckResult {
@@ -4659,7 +4681,7 @@ export function useControlStore() {
     setProtectedRootDomains(Array.from(roots));
     setPublicManagedDomains(
       domains
-        .filter((d) => d.is_active && d.has_dns_api_token)
+        .filter((d) => d.is_active && (d.has_dns_api_token || d.has_router_api_token))
         .map((d) => ({
           id: d.id,
           domain_name: d.domain_name,
@@ -4715,6 +4737,15 @@ export function useControlStore() {
       if (!cnameCheck.valid) {
         return { ok: false, message: cnameCheck.error ?? 'Invalid Default CNAME Target.' };
       }
+      const cleanRouterAccountId = (input.router_account_id ?? '').trim();
+      if (cleanRouterAccountId && !/^[a-fA-F0-9]{16,64}$/.test(cleanRouterAccountId)) {
+        return { ok: false, message: 'Router Account ID must be a valid hexadecimal ID.' };
+      }
+      const cleanRouterKvId = (input.router_kv_namespace_id ?? '').trim();
+      if (cleanRouterKvId && !/^[a-fA-F0-9]{16,64}$/.test(cleanRouterKvId)) {
+        return { ok: false, message: 'Router KV Namespace ID must be a valid hexadecimal ID.' };
+      }
+
       const rawToken = (input.dns_api_token ?? '').trim();
       const reuseId = (input.copy_token_from_domain_id ?? '').trim();
       if (!rawToken && !reuseId) {
@@ -4723,6 +4754,9 @@ export function useControlStore() {
           message: 'Provide a Cloudflare DNS API Token or select an existing domain to reuse its account token.',
         };
       }
+
+      const rawRouterToken = (input.router_api_token ?? '').trim();
+      const reuseRouterId = (input.copy_router_token_from_domain_id ?? '').trim();
 
       try {
         const res = await fetch('/api/admin/managed-domains', {
@@ -4738,6 +4772,10 @@ export function useControlStore() {
             dns_api_token: rawToken || undefined,
             copy_token_from_domain_id: reuseId || undefined,
             default_cname_target: cnameCheck.host,
+            router_account_id: cleanRouterAccountId || undefined,
+            router_kv_namespace_id: cleanRouterKvId || undefined,
+            router_api_token: rawRouterToken || undefined,
+            copy_router_token_from_domain_id: reuseRouterId || undefined,
             allow_for_demo: input.allow_for_demo !== false,
             allow_for_reseller: input.allow_for_reseller !== false,
             is_active: input.is_active !== false,
@@ -4771,6 +4809,7 @@ export function useControlStore() {
 
       const now = new Date().toISOString();
       const source = reuseId ? managedDomains.find((d) => d.id === reuseId) : null;
+      const routerSource = reuseRouterId ? managedDomains.find((d) => d.id === reuseRouterId) : null;
       const localRecord: ManagedDomainRecord = {
         id: makeId('mdom'),
         domain_name: domCheck.normalized,
@@ -4778,6 +4817,12 @@ export function useControlStore() {
         default_cname_target: cnameCheck.host,
         has_dns_api_token: Boolean(rawToken || source?.has_dns_api_token),
         dns_api_token_hint: rawToken ? getTokenHint(rawToken) : (source?.dns_api_token_hint ?? null),
+        router_account_id: cleanRouterAccountId,
+        router_kv_namespace_id: cleanRouterKvId,
+        has_router_api_token: Boolean(rawRouterToken || routerSource?.has_router_api_token),
+        router_api_token_hint: rawRouterToken
+          ? getTokenHint(rawRouterToken)
+          : (routerSource?.router_api_token_hint ?? null),
         allow_for_demo: input.allow_for_demo !== false,
         allow_for_reseller: input.allow_for_reseller !== false,
         is_active: input.is_active !== false,
@@ -4846,6 +4891,16 @@ export function useControlStore() {
             domain_name: input.domain_name ? normalizeDomain(input.domain_name).normalized : d.domain_name,
             zone_id: input.zone_id ?? d.zone_id,
             default_cname_target: input.default_cname_target ?? d.default_cname_target,
+            router_account_id: input.router_account_id ?? d.router_account_id,
+            router_kv_namespace_id: input.router_kv_namespace_id ?? d.router_kv_namespace_id,
+            has_router_api_token: input.clear_router_api_token
+              ? false
+              : Boolean(input.router_api_token?.trim() || input.copy_router_token_from_domain_id || d.has_router_api_token),
+            router_api_token_hint: input.clear_router_api_token
+              ? null
+              : input.router_api_token?.trim()
+                ? getTokenHint(input.router_api_token.trim())
+                : d.router_api_token_hint,
             allow_for_demo: input.allow_for_demo ?? d.allow_for_demo,
             allow_for_reseller: input.allow_for_reseller ?? d.allow_for_reseller,
             is_active: input.is_active ?? d.is_active,
@@ -4895,13 +4950,7 @@ export function useControlStore() {
   );
 
   const testManagedDomainConnection = useCallback(
-    async (input: {
-      id?: string;
-      domain_name?: string;
-      zone_id?: string;
-      dns_api_token?: string;
-      copy_token_from_domain_id?: string;
-    }): Promise<MasterDomainTestResult> => {
+    async (input: TestManagedDomainInput): Promise<MasterDomainTestResult> => {
       const endpoint = input.id
         ? `/api/admin/managed-domains/${encodeURIComponent(input.id)}/test`
         : '/api/admin/managed-domains/test';
@@ -4919,6 +4968,11 @@ export function useControlStore() {
             zone_id: input.zone_id?.trim() || undefined,
             dns_api_token: input.dns_api_token?.trim() || undefined,
             copy_token_from_domain_id: input.copy_token_from_domain_id?.trim() || undefined,
+            router_account_id: input.router_account_id?.trim() || undefined,
+            router_kv_namespace_id: input.router_kv_namespace_id?.trim() || undefined,
+            router_api_token: input.router_api_token?.trim() || undefined,
+            copy_router_token_from_domain_id:
+              input.copy_router_token_from_domain_id?.trim() || undefined,
           }),
         });
         const ct = (res.headers.get('content-type') ?? '').toLowerCase();
@@ -4934,6 +4988,8 @@ export function useControlStore() {
             ok: false,
             zone_name: data.zone_name,
             zone_status: data.zone_status,
+            dns_permission_verified: data.dns_permission_verified,
+            router_kv_verified: data.router_kv_verified,
             error: data.error ?? 'Cloudflare DNS connection test failed.',
           };
         }

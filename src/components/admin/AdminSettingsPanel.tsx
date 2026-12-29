@@ -45,6 +45,7 @@ import type {
   SaveBotIntroInput,
   SaveSettingsInput,
   TakaPulsePaymentSettings,
+  TestManagedDomainInput,
   UpdateManagedDomainInput,
 } from '../../lib/controlStore';
 import { formatRelativeDate } from '../StatusText';
@@ -90,13 +91,7 @@ interface AdminSettingsPanelProps {
     input: UpdateManagedDomainInput
   ) => Promise<ActionResult & { domain?: ManagedDomainRecord }>;
   onDeleteManagedDomain?: (id: string) => Promise<ActionResult>;
-  onTestManagedDomain?: (input: {
-    id?: string;
-    domain_name?: string;
-    zone_id?: string;
-    dns_api_token?: string;
-    copy_token_from_domain_id?: string;
-  }) => Promise<MasterDomainTestResult>;
+  onTestManagedDomain?: (input: TestManagedDomainInput) => Promise<MasterDomainTestResult>;
   onUploadBrandAsset?: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
   onRemoveBrandAsset?: (target: 'logo' | 'favicon') => Promise<ActionResult>;
   onTestGithubConnection?: (inlineToken?: string) => Promise<GithubTestResult>;

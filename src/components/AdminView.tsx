@@ -78,6 +78,7 @@ import type {
   SaveSettingsInput,
   SubdomainDnsCheckResult,
   TakaPulsePaymentSettings,
+  TestManagedDomainInput,
   UpdateManagedDomainInput,
 } from '../lib/controlStore';
 import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
@@ -252,13 +253,7 @@ interface AdminViewProps {
     input: UpdateManagedDomainInput
   ) => Promise<ActionResult & { domain?: ManagedDomainRecord }>;
   onDeleteManagedDomain?: (id: string) => Promise<ActionResult>;
-  onTestManagedDomain?: (input: {
-    id?: string;
-    domain_name?: string;
-    zone_id?: string;
-    dns_api_token?: string;
-    copy_token_from_domain_id?: string;
-  }) => Promise<MasterDomainTestResult>;
+  onTestManagedDomain?: (input: TestManagedDomainInput) => Promise<MasterDomainTestResult>;
   onFetchMasterDomain?: () => Promise<{
     ok: boolean;
     config?: MasterDomainConfig;

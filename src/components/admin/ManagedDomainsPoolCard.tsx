@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   CheckCircle2,
+  Database,
   Edit3,
   Eye,
   EyeOff,
@@ -25,6 +26,7 @@ import type {
   ActionResult,
   CreateManagedDomainInput,
   MasterDomainTestResult,
+  TestManagedDomainInput,
   UpdateManagedDomainInput,
 } from '../../lib/controlStore';
 
@@ -43,13 +45,7 @@ interface ManagedDomainsPoolCardProps {
     input: UpdateManagedDomainInput
   ) => Promise<ActionResult & { domain?: ManagedDomainRecord }>;
   onDeleteManagedDomain?: (id: string) => Promise<ActionResult>;
-  onTestManagedDomain?: (input: {
-    id?: string;
-    domain_name?: string;
-    zone_id?: string;
-    dns_api_token?: string;
-    copy_token_from_domain_id?: string;
-  }) => Promise<MasterDomainTestResult>;
+  onTestManagedDomain?: (input: TestManagedDomainInput) => Promise<MasterDomainTestResult>;
 }
 
 const ZONE_ID_REGEX = /^[a-fA-F0-9]{16,64}$/;
@@ -74,6 +70,12 @@ export function ManagedDomainsPoolCard({
   const [showToken, setShowToken] = useState(false);
   const [reuseFromDomainId, setReuseFromDomainId] = useState('');
   const [defaultCnameTarget, setDefaultCnameTarget] = useState('');
+  const [routerAccountId, setRouterAccountId] = useState('');
+  const [routerKvNamespaceId, setRouterKvNamespaceId] = useState('');
+  const [routerTokenMode, setRouterTokenMode] = useState<'new' | 'reuse'>('new');
+  const [routerApiTokenInput, setRouterApiTokenInput] = useState('');
+  const [showRouterToken, setShowRouterToken] = useState(false);
+  const [reuseRouterFromDomainId, setReuseRouterFromDomainId] = useState('');
   const [allowForDemo, setAllowForDemo] = useState(true);
   const [allowForReseller, setAllowForReseller] = useState(true);
   const [isActive, setIsActive] = useState(true);
@@ -109,6 +111,9 @@ export function ManagedDomainsPoolCard({
   const domainsWithTokens = managedDomains.filter(
     (d) => d.has_dns_api_token && d.id !== editingId
   );
+  const domainsWithRouterTokens = managedDomains.filter(
+    (d) => d.has_router_api_token && d.id !== editingId
+  );
 
   const activeCount = managedDomains.filter((d) => d.is_active).length;
 
@@ -121,6 +126,12 @@ export function ManagedDomainsPoolCard({
     setShowToken(false);
     setReuseFromDomainId(domainsWithTokens[0]?.id ?? '');
     setDefaultCnameTarget('');
+    setRouterAccountId('');
+    setRouterKvNamespaceId('');
+    setRouterTokenMode('new');
+    setRouterApiTokenInput('');
+    setShowRouterToken(false);
+    setReuseRouterFromDomainId(domainsWithRouterTokens[0]?.id ?? '');
     setAllowForDemo(true);
     setAllowForReseller(true);
     setIsActive(true);
@@ -141,6 +152,12 @@ export function ManagedDomainsPoolCard({
     setShowToken(false);
     setReuseFromDomainId('');
     setDefaultCnameTarget(dom.default_cname_target || '');
+    setRouterAccountId(dom.router_account_id || '');
+    setRouterKvNamespaceId(dom.router_kv_namespace_id || '');
+    setRouterTokenMode('new');
+    setRouterApiTokenInput('');
+    setShowRouterToken(false);
+    setReuseRouterFromDomainId('');
     setAllowForDemo(dom.allow_for_demo);
     setAllowForReseller(dom.allow_for_reseller);
     setIsActive(dom.is_active);
@@ -154,6 +171,9 @@ export function ManagedDomainsPoolCard({
     const cleanDomain = domainName.trim();
     const cleanZone = zoneId.trim();
     const rawToken = dnsTokenInput.trim();
+    const cleanRouterAccount = routerAccountId.trim();
+    const cleanRouterKv = routerKvNamespaceId.trim();
+    const rawRouterToken = routerApiTokenInput.trim();
 
     if (cleanDomain) {
       const check = normalizeDomain(cleanDomain);
@@ -169,6 +189,20 @@ export function ManagedDomainsPoolCard({
       });
       return;
     }
+    if (cleanRouterAccount && !ZONE_ID_REGEX.test(cleanRouterAccount)) {
+      setFormFeedback({
+        kind: 'error',
+        text: 'Router Account ID must be a valid 32-character hexadecimal ID.',
+      });
+      return;
+    }
+    if (cleanRouterKv && !ZONE_ID_REGEX.test(cleanRouterKv)) {
+      setFormFeedback({
+        kind: 'error',
+        text: 'Router KV Namespace ID must be a valid 32-character hexadecimal ID.',
+      });
+      return;
+    }
 
     setFormTesting(true);
     try {
@@ -179,11 +213,20 @@ export function ManagedDomainsPoolCard({
         dns_api_token: tokenMode === 'new' && rawToken ? rawToken : undefined,
         copy_token_from_domain_id:
           tokenMode === 'reuse' && reuseFromDomainId ? reuseFromDomainId : undefined,
+        router_account_id: cleanRouterAccount || undefined,
+        router_kv_namespace_id: cleanRouterKv || undefined,
+        router_api_token: routerTokenMode === 'new' && rawRouterToken ? rawRouterToken : undefined,
+        copy_router_token_from_domain_id:
+          routerTokenMode === 'reuse' && reuseRouterFromDomainId
+            ? reuseRouterFromDomainId
+            : undefined,
       });
       if (res.ok) {
         setFormFeedback({
           kind: 'success',
-          text: `DNS Connection Verified (${res.zone_name ?? cleanZone}${res.zone_status ? ` · ${res.zone_status}` : ''}). Proxied CNAME & Auto-SSL ready.`,
+          text: `DNS Connection Verified (${res.zone_name ?? cleanZone}${res.zone_status ? ` · ${res.zone_status}` : ''})${
+            res.router_kv_verified ? ' + ROUTES_KV Router Verified' : ''
+          }. Auto-SSL ready.`,
         });
       } else {
         setFormFeedback({
@@ -227,6 +270,33 @@ export function ManagedDomainsPoolCard({
       return;
     }
 
+    const cleanRouterAccount = routerAccountId.trim();
+    if (cleanRouterAccount && !ZONE_ID_REGEX.test(cleanRouterAccount)) {
+      setFormFeedback({
+        kind: 'error',
+        text: 'Router Account ID must be a valid 32-character hexadecimal ID.',
+      });
+      return;
+    }
+
+    const cleanRouterKv = routerKvNamespaceId.trim();
+    if (cleanRouterKv && !ZONE_ID_REGEX.test(cleanRouterKv)) {
+      setFormFeedback({
+        kind: 'error',
+        text: 'Router KV Namespace ID must be a valid 32-character hexadecimal ID.',
+      });
+      return;
+    }
+
+    const rawRouterToken = routerApiTokenInput.trim();
+    if (routerTokenMode === 'new' && rawRouterToken && rawRouterToken.length < 8) {
+      setFormFeedback({
+        kind: 'error',
+        text: 'Router API Token looks too short.',
+      });
+      return;
+    }
+
     const rawToken = dnsTokenInput.trim();
     if (!editingId) {
       if (tokenMode === 'new' && rawToken.length < 8) {
@@ -262,6 +332,14 @@ export function ManagedDomainsPoolCard({
           dns_api_token: tokenMode === 'new' && rawToken ? rawToken : undefined,
           copy_token_from_domain_id:
             tokenMode === 'reuse' && reuseFromDomainId ? reuseFromDomainId : undefined,
+          router_account_id: cleanRouterAccount,
+          router_kv_namespace_id: cleanRouterKv,
+          router_api_token:
+            routerTokenMode === 'new' && rawRouterToken ? rawRouterToken : undefined,
+          copy_router_token_from_domain_id:
+            routerTokenMode === 'reuse' && reuseRouterFromDomainId
+              ? reuseRouterFromDomainId
+              : undefined,
           allow_for_demo: allowForDemo,
           allow_for_reseller: allowForReseller,
           is_active: isActive,
@@ -281,6 +359,14 @@ export function ManagedDomainsPoolCard({
           dns_api_token: tokenMode === 'new' ? rawToken : undefined,
           copy_token_from_domain_id:
             tokenMode === 'reuse' ? reuseFromDomainId : undefined,
+          router_account_id: cleanRouterAccount || undefined,
+          router_kv_namespace_id: cleanRouterKv || undefined,
+          router_api_token:
+            routerTokenMode === 'new' && rawRouterToken ? rawRouterToken : undefined,
+          copy_router_token_from_domain_id:
+            routerTokenMode === 'reuse' && reuseRouterFromDomainId
+              ? reuseRouterFromDomainId
+              : undefined,
           allow_for_demo: allowForDemo,
           allow_for_reseller: allowForReseller,
           is_active: isActive,
@@ -312,7 +398,9 @@ export function ManagedDomainsPoolCard({
         [dom.id]: res.ok
           ? {
               kind: 'success',
-              text: `Verified (${res.zone_name ?? dom.domain_name}${res.zone_status ? ` · ${res.zone_status}` : ''}) — DNS Edit OK`,
+              text: `Verified (${res.zone_name ?? dom.domain_name}${res.zone_status ? ` · ${res.zone_status}` : ''}) — DNS Edit OK${
+                res.router_kv_verified ? ' · ROUTES_KV Ready' : ''
+              }`,
             }
           : {
               kind: 'error',
@@ -622,6 +710,149 @@ export function ManagedDomainsPoolCard({
             </div>
           </div>
 
+          {/* Reverse Proxy Router Worker (ROUTES_KV) */}
+          <div className="rounded-xl border border-cyan-500/20 bg-[#0b0c12]/80 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Database className="h-4 w-4 text-cyan-400 shrink-0" aria-hidden="true" />
+                <span className="text-xs font-semibold text-white">
+                  Reverse Proxy Router Worker (<code className="font-mono text-cyan-300">ROUTES_KV</code>)
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                Eliminates Error 1014 for cross-account <code className="font-mono">*.workers.dev</code> targets
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <label htmlFor="pool-router-account-id" className="block text-xs font-medium text-slate-300 mb-1">
+                  Router Account ID (<code className="font-mono text-cyan-300">router_account_id</code>)
+                </label>
+                <input
+                  id="pool-router-account-id"
+                  value={routerAccountId}
+                  onChange={(e) => {
+                    setRouterAccountId(e.target.value);
+                    setFormFeedback(null);
+                  }}
+                  placeholder="32-char Account ID owning zx-router"
+                  autoComplete="off"
+                  className="w-full h-10 px-3 rounded-lg bg-[#06070c] border border-white/[0.12] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="pool-router-kv-id" className="block text-xs font-medium text-slate-300 mb-1">
+                  KV Namespace ID (<code className="font-mono text-cyan-300">router_kv_namespace_id</code>)
+                </label>
+                <input
+                  id="pool-router-kv-id"
+                  value={routerKvNamespaceId}
+                  onChange={(e) => {
+                    setRouterKvNamespaceId(e.target.value);
+                    setFormFeedback(null);
+                  }}
+                  placeholder="ROUTES_KV namespace ID"
+                  autoComplete="off"
+                  className="w-full h-10 px-3 rounded-lg bg-[#06070c] border border-white/[0.12] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="pool-router-token" className="text-xs font-medium text-slate-300">
+                    Router KV API Token
+                  </label>
+                  {domainsWithRouterTokens.length > 0 && (
+                    <div className="inline-flex rounded-md border border-white/[0.1] bg-[#06070c] p-0.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRouterTokenMode('new');
+                          setFormFeedback(null);
+                        }}
+                        className={`px-1.5 py-0.5 rounded font-medium ${
+                          routerTokenMode === 'new'
+                            ? 'bg-cyan-500/25 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        New
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRouterTokenMode('reuse');
+                          if (!reuseRouterFromDomainId && domainsWithRouterTokens[0]) {
+                            setReuseRouterFromDomainId(domainsWithRouterTokens[0].id);
+                          }
+                          setFormFeedback(null);
+                        }}
+                        className={`px-1.5 py-0.5 rounded font-medium ${
+                          routerTokenMode === 'reuse'
+                            ? 'bg-cyan-500/25 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Reuse
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {routerTokenMode === 'reuse' && domainsWithRouterTokens.length > 0 ? (
+                  <select
+                    id="pool-reuse-router-token"
+                    value={reuseRouterFromDomainId}
+                    onChange={(e) => {
+                      setReuseRouterFromDomainId(e.target.value);
+                      setFormFeedback(null);
+                    }}
+                    className="w-full h-10 px-2.5 rounded-lg bg-[#06070c] border border-white/[0.12] text-xs font-mono text-white focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                  >
+                    {domainsWithRouterTokens.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        Reuse from {d.domain_name} ({d.router_api_token_hint ?? '••••'})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="relative">
+                    <input
+                      id="pool-router-token"
+                      type={showRouterToken ? 'text' : 'password'}
+                      value={routerApiTokenInput}
+                      onChange={(e) => {
+                        setRouterApiTokenInput(e.target.value);
+                        setFormFeedback(null);
+                      }}
+                      placeholder={
+                        editingId
+                          ? 'Leave blank to keep saved Router KV token'
+                          : 'Workers KV Storage: Edit permission'
+                      }
+                      autoComplete="new-password"
+                      className="w-full h-10 pl-3 pr-10 rounded-lg bg-[#06070c] border border-white/[0.12] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRouterToken((prev) => !prev)}
+                      aria-label={showRouterToken ? 'Hide Router API Token' : 'Show Router API Token'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 h-7 w-7 rounded-md flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.06]"
+                    >
+                      {showRouterToken ? (
+                        <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Role & Active Flags */}
           <div className="flex flex-wrap items-center gap-5 pt-2 border-t border-white/[0.07]">
             <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
@@ -722,13 +953,21 @@ export function ManagedDomainsPoolCard({
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400 font-mono">
                       <span>Zone: {dom.zone_id.slice(0, 12)}…{dom.zone_id.slice(-4)}</span>
                       <span>
-                        Token:{' '}
+                        DNS Token:{' '}
                         {dom.has_dns_api_token ? (
                           <span className="text-emerald-300">{dom.dns_api_token_hint ?? 'Encrypted'}</span>
                         ) : (
                           <span className="text-rose-300">Missing</span>
                         )}
                       </span>
+                      {dom.router_kv_namespace_id && dom.router_account_id && (
+                        <span>
+                          ROUTES_KV:{' '}
+                          <span className={dom.has_router_api_token ? 'text-cyan-300' : 'text-amber-300'}>
+                            {dom.router_kv_namespace_id.slice(0, 8)}… ({dom.router_api_token_hint ?? (dom.has_router_api_token ? 'Token Ready' : 'No Token')})
+                          </span>
+                        </span>
+                      )}
                       {dom.default_cname_target && (
                         <span>CNAME fallback: {dom.default_cname_target}</span>
                       )}
