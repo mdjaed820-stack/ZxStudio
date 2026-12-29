@@ -27,6 +27,7 @@ import {
   isUpgradeAvailable,
   normalizeDomain,
   PROTECTED_ROOT_DOMAINS,
+  ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
   validateHostAgainstProtectedRoots,
   type Buyer,
@@ -337,7 +338,7 @@ export function DashboardView({
     setAttachError(null);
     const rootGuard = validateHostAgainstProtectedRoots(attachDomainInput, protectedRootDomains);
     if (!rootGuard.valid) {
-      setAttachError(rootGuard.error);
+      setAttachError(rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR);
       return;
     }
     const res = onAttachCustomDomain(deploymentId, rootGuard.normalized);

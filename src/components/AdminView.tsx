@@ -41,6 +41,7 @@ import {
   isSafeBrandAssetUrl,
   normalizeDomain,
   PROTECTED_ROOT_DOMAINS,
+  ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
   validateHostAgainstProtectedRoots,
   type BotIntroConfig,
@@ -803,7 +804,7 @@ export function AdminView({
     }
     const rootGuard = validateHostAgainstProtectedRoots(check.normalized, protectedRootDomains);
     if (!rootGuard.valid) {
-      setAddDomainError(rootGuard.error);
+      setAddDomainError(rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR);
       return;
     }
     const res = onAddCustomDomain(addDomainTarget.id, check.normalized);
@@ -1956,14 +1957,14 @@ export function AdminView({
                                         <span
                                           title={p.demo_dns_error ?? undefined}
                                           className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                                            demoBadge.tone === 'emerald'
+                                            demoBadge === 'Live & SSL Active'
                                               ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
-                                              : demoBadge.tone === 'rose'
+                                              : demoBadge === 'DNS Error'
                                                 ? 'border-rose-500/35 bg-rose-500/15 text-rose-300'
                                                 : 'border-amber-500/35 bg-amber-500/15 text-amber-300'
                                           }`}
                                         >
-                                          {demoBadge.label}
+                                          {demoBadge}
                                         </span>
                                       );
                                     })()}

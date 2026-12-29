@@ -136,7 +136,7 @@ export function DemoBuildModal({
           resolvedHost: null,
           kind: null,
           matchedRoot: null,
-          error: guard.error,
+          error: guard.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
         };
       }
       return {
@@ -157,7 +157,7 @@ export function DemoBuildModal({
         resolvedHost: null,
         kind: null,
         matchedRoot: null,
-        error: guard.error,
+        error: guard.error ?? ROOT_DOMAIN_BLOCKED_ERROR,
       };
     }
 
@@ -204,7 +204,7 @@ export function DemoBuildModal({
         allProtectedRoots
       );
       if (!finalGuard.valid) {
-        setError(finalGuard.error);
+        setError(finalGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR);
         return;
       }
 
@@ -331,14 +331,14 @@ export function DemoBuildModal({
               {existingBadge && (
                 <span
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                    existingBadge.tone === 'emerald'
+                    existingBadge === 'Live & SSL Active'
                       ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
-                      : existingBadge.tone === 'rose'
+                      : existingBadge === 'DNS Error'
                         ? 'border-rose-500/35 bg-rose-500/15 text-rose-300'
                         : 'border-amber-500/35 bg-amber-500/15 text-amber-300'
                   }`}
                 >
-                  {existingBadge.label}
+                  {existingBadge}
                 </span>
               )}
             </div>
@@ -583,14 +583,14 @@ export function DemoBuildModal({
                   {deployedBadge && (
                     <span
                       className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                        deployedBadge.tone === 'emerald'
+                        deployedBadge === 'Live & SSL Active'
                           ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
-                          : deployedBadge.tone === 'rose'
+                          : deployedBadge === 'DNS Error'
                             ? 'border-rose-500/35 bg-rose-500/15 text-rose-300'
                             : 'border-amber-500/35 bg-amber-500/15 text-amber-300'
                       }`}
                     >
-                      {deployedBadge.label}
+                      {deployedBadge}
                     </span>
                   )}
                 </div>

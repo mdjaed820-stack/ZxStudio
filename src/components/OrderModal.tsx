@@ -11,6 +11,7 @@ import {
   normalizePreviewSlug,
   PREVIEW_SUBDOMAIN_ROOT,
   PROTECTED_ROOT_DOMAINS,
+  ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
   validateHostAgainstProtectedRoots,
   type Buyer,
@@ -152,7 +153,7 @@ export function OrderModal({
     if (!isFreeInstantAddress && !usePreview) {
       const rootGuard = validateHostAgainstProtectedRoots(domain, protectedRootDomains);
       if (!rootGuard.valid) {
-        setError(rootGuard.error);
+        setError(rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR);
         return;
       }
     }

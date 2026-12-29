@@ -15,6 +15,7 @@ import {
   normalizePreviewSlug,
   PROTECTED_ROOT_DOMAINS,
   resolveSafeSupportChannels,
+  ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
   selectBestFitAccount,
   validateHostAgainstProtectedRoots,
@@ -651,7 +652,7 @@ export function useControlStore() {
           protectedRootDomains
         );
         if (!rootGuard.valid) {
-          return { ok: false, message: rootGuard.error };
+          return { ok: false, message: rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR };
         }
         normalizedDomain = domainCheck.normalized;
       }
@@ -1015,7 +1016,7 @@ export function useControlStore() {
         protectedRootDomains
       );
       if (!rootGuard.valid) {
-        return { ok: false, message: rootGuard.error };
+        return { ok: false, message: rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR };
       }
 
       const duplicate = state.deployments.find(
@@ -3812,7 +3813,7 @@ export function useControlStore() {
         }
         const rootGuard = validateHostAgainstProtectedRoots(rawCustom, protectedRootDomains);
         if (!rootGuard.valid) {
-          return { ok: false, message: rootGuard.error };
+          return { ok: false, message: rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR };
         }
       }
 
@@ -4664,6 +4665,7 @@ export function useControlStore() {
           domain_name: d.domain_name,
           allow_for_demo: d.allow_for_demo,
           allow_for_reseller: d.allow_for_reseller,
+          is_active: d.is_active,
         }))
     );
   }, []);
