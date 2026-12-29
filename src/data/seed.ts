@@ -35,6 +35,24 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   github_token_configured: false,
   github_token_hint: null,
   auto_suspend_expired: true,
+  bot_id: 'default',
+  bot_name: '',
+  bot_tagline: '',
+  bot_welcome_message:
+    'Welcome, <b>{user}</b>!\n\nYou are connected to <b>{bot_name}</b>. Use the buttons below to explore our channel, storefront, or reach support.',
+  bot_parse_mode: 'HTML',
+  bot_intro_banner_url: '',
+  bot_intro_buttons: [],
+  bot_token_configured: false,
+  bot_token_hint: null,
+  bot_webhook_secret_configured: false,
+  bot_webhook_secret_hint: null,
+  master_domain: '',
+  cloudflare_zone_id: '',
+  default_cname_target: '',
+  cloudflare_dns_token_configured: false,
+  cloudflare_dns_token_hint: null,
 };
 
 export const DEFAULT_CATALOG_PROJECTS: CatalogProject[] = [];
+

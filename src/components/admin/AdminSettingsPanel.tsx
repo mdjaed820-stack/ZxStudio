@@ -29,19 +29,26 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import {
   isSafeBrandAssetUrl,
   resolveRuntimeOrigin,
+  type BotIntroConfig,
   type CronRunRecord,
   type DeploymentLog,
   type DeploymentRecord,
   type LogStage,
+  type MasterDomainConfig,
   type SystemSettings,
 } from '../../../lib/types';
 import type {
   ActionResult,
   GithubTestResult,
+  MasterDomainTestResult,
+  SaveBotIntroInput,
+  SaveMasterDomainInput,
   SaveSettingsInput,
   TakaPulsePaymentSettings,
 } from '../../lib/controlStore';
 import { formatRelativeDate } from '../StatusText';
+import { BotIntroSettingsCard } from './BotIntroSettingsCard';
+import { MasterDomainSettingsCard } from './MasterDomainSettingsCard';
 
 interface AdminSettingsPanelProps {
   settings: SystemSettings;
@@ -60,6 +67,27 @@ interface AdminSettingsPanelProps {
     takapulse_base_url: string;
     takapulse_brand_key?: string;
   }) => Promise<ActionResult & { settings?: TakaPulsePaymentSettings }>;
+  onFetchBotIntro?: (botId?: string) => Promise<{
+    ok: boolean;
+    config?: BotIntroConfig;
+    error?: string;
+  }>;
+  onSaveBotIntro?: (
+    input: SaveBotIntroInput
+  ) => Promise<ActionResult & { config?: BotIntroConfig }>;
+  onFetchMasterDomain?: () => Promise<{
+    ok: boolean;
+    config?: MasterDomainConfig;
+    error?: string;
+  }>;
+  onSaveMasterDomain?: (
+    input: SaveMasterDomainInput
+  ) => Promise<ActionResult & { config?: MasterDomainConfig }>;
+  onTestMasterDomain?: (input?: {
+    master_domain?: string;
+    cloudflare_zone_id?: string;
+    cloudflare_dns_api_token?: string;
+  }) => Promise<MasterDomainTestResult>;
   onUploadBrandAsset?: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
   onRemoveBrandAsset?: (target: 'logo' | 'favicon') => Promise<ActionResult>;
   onTestGithubConnection?: (inlineToken?: string) => Promise<GithubTestResult>;
@@ -93,6 +121,11 @@ export function AdminSettingsPanel({
   onSaveSettings,
   onFetchPaymentSettings,
   onSavePaymentSettings,
+  onFetchBotIntro,
+  onSaveBotIntro,
+  onFetchMasterDomain,
+  onSaveMasterDomain,
+  onTestMasterDomain,
   onUploadBrandAsset,
   onRemoveBrandAsset,
   onTestGithubConnection,
@@ -615,6 +648,22 @@ export function AdminSettingsPanel({
           </div>
         )}
       </form>
+
+      {/* DEDICATED CLOUDFLARE MASTER DOMAIN CONFIGURATION CARD */}
+      <MasterDomainSettingsCard
+        settings={settings}
+        onFetchMasterDomain={onFetchMasterDomain}
+        onSaveMasterDomain={onSaveMasterDomain}
+        onTestMasterDomain={onTestMasterDomain}
+      />
+
+      {/* DEDICATED CUSTOM INTRODUCTION & TELEGRAM BOT BRANDING CARD */}
+      <BotIntroSettingsCard
+        settings={settings}
+        activeOrigin={activeOrigin}
+        onFetchBotIntro={onFetchBotIntro}
+        onSaveBotIntro={onSaveBotIntro}
+      />
 
       <form onSubmit={handleSave} className="space-y-6">
         {/* SECTION 1: SITE BRANDING (LOGO, FAVICON, NAME & DYNAMIC DOMAIN) */}

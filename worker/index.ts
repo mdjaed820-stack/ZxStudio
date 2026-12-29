@@ -15,11 +15,16 @@
 import { Hono, type Context, type Next } from 'hono';
 import {
   addCloudflareZone,
+  checkSubdomainDnsRecordStatus,
   checkZoneActiveStatus,
+  checkZoneDnsAndSslStatus,
+  createProxiedCnameRecord,
+  deleteCloudflareDnsRecord,
   deleteCloudflareZone,
   deletePendingZone,
   fetchAccountWorkersSubdomain,
   verifyCloudflareAccount,
+  verifyCloudflareMasterZone,
 } from '../lib/cloudflare-api';
 import {
   decryptToken,
@@ -38,15 +43,24 @@ import {
 } from '../lib/takapulse-api';
 import {
   buildWorkersDevUrl,
+  formatBotIntroMessage,
+  generateSubdomainLabel,
   getPublicSiteHost,
   isSafeBrandAssetUrl,
+  isSafeIntroBannerUrl,
+  isSafeTelegramButtonUrl,
   isUpgradeAvailable,
   makeR2Prefix,
+  normalizeBotIdSlug,
+  normalizeCnameTargetHost,
   normalizeDomain,
   normalizePreviewSlug,
   resolveSafeSupportChannels,
   safeHttpsUrl,
   validateTrxId,
+  type BotIntroButton,
+  type BotIntroConfig,
+  type BotIntroParseMode,
   type CapacityWeight,
   type CfAccountPurpose,
   type CfAccountRecord,
@@ -58,7 +72,9 @@ import {
   type HonoAppEnv,
   type LogLevel,
   type LogStage,
+  type MasterDomainConfig,
   type PaymentMethod,
+  type SubdomainDnsStatus,
   type TierName,
 } from '../lib/types';
 
@@ -559,6 +575,45 @@ async function ensureSchema(
       )
       .run();
 
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS reseller_usage_metrics (
+           id                 TEXT PRIMARY KEY,
+           deployment_id      TEXT NOT NULL,
+           period_key         TEXT NOT NULL,
+           period_type        TEXT NOT NULL CHECK (period_type IN ('daily', 'monthly')),
+           api_requests       INTEGER NOT NULL DEFAULT 0,
+           bandwidth_mb       REAL NOT NULL DEFAULT 0,
+           topup_count        INTEGER NOT NULL DEFAULT 0,
+           quota_requests     INTEGER NOT NULL DEFAULT 100000,
+           quota_bandwidth_mb REAL NOT NULL DEFAULT 5120,
+           quota_topups       INTEGER NOT NULL DEFAULT 2000,
+           updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           UNIQUE (deployment_id, period_key, period_type),
+           FOREIGN KEY (deployment_id) REFERENCES deployments(id) ON DELETE CASCADE
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS bot_intro_configs (
+           bot_id              TEXT PRIMARY KEY,
+           bot_name            TEXT NOT NULL DEFAULT '',
+           bot_tagline         TEXT NOT NULL DEFAULT '',
+           welcome_message     TEXT NOT NULL DEFAULT '',
+           parse_mode          TEXT NOT NULL DEFAULT 'HTML',
+           banner_image_url    TEXT NOT NULL DEFAULT '',
+           inline_buttons_json TEXT NOT NULL DEFAULT '[]',
+           bot_token_enc       TEXT NOT NULL DEFAULT '',
+           bot_token_hint      TEXT NOT NULL DEFAULT '',
+           webhook_secret_enc  TEXT NOT NULL DEFAULT '',
+           webhook_secret_hint TEXT NOT NULL DEFAULT '',
+           updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
     // 2. Safely add any missing columns to pre-existing tables (never drops or overwrites data)
     const alterStatements = [
       // cf_accounts
@@ -630,6 +685,13 @@ async function ensureSchema(
       `ALTER TABLE deployments ADD COLUMN update_available INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE deployments ADD COLUMN github_run_url TEXT`,
       `ALTER TABLE deployments ADD COLUMN last_error TEXT`,
+      `ALTER TABLE deployments ADD COLUMN ssl_status TEXT DEFAULT 'checking'`,
+      `ALTER TABLE deployments ADD COLUMN ssl_last_checked_at TEXT`,
+      `ALTER TABLE deployments ADD COLUMN ssl_detail TEXT`,
+      `ALTER TABLE deployments ADD COLUMN branded_subdomain TEXT`,
+      `ALTER TABLE deployments ADD COLUMN cf_dns_record_id TEXT`,
+      `ALTER TABLE deployments ADD COLUMN subdomain_dns_status TEXT DEFAULT 'propagating'`,
+      `ALTER TABLE deployments ADD COLUMN subdomain_dns_error TEXT`,
       `ALTER TABLE deployments ADD COLUMN expires_at TEXT`,
       `ALTER TABLE deployments ADD COLUMN updated_at TEXT`,
       // demo_deployments (covers upgrades from older worker_name/demo_url schema)
@@ -637,6 +699,11 @@ async function ensureSchema(
       `ALTER TABLE demo_deployments ADD COLUMN client_d1_id TEXT`,
       `ALTER TABLE demo_deployments ADD COLUMN client_d1_name TEXT NOT NULL DEFAULT ''`,
       `ALTER TABLE demo_deployments ADD COLUMN workers_dev_url TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE demo_deployments ADD COLUMN branded_subdomain TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN cf_dns_record_id TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN subdomain_dns_status TEXT DEFAULT 'propagating'`,
+      `ALTER TABLE demo_deployments ADD COLUMN subdomain_dns_error TEXT`,
+      `ALTER TABLE demo_deployments ADD COLUMN expires_at TEXT`,
       `ALTER TABLE demo_deployments ADD COLUMN r2_prefix TEXT NOT NULL DEFAULT ''`,
       `ALTER TABLE demo_deployments ADD COLUMN status TEXT NOT NULL DEFAULT 'provisioning'`,
       `ALTER TABLE demo_deployments ADD COLUMN job_token_hash TEXT`,
@@ -660,9 +727,13 @@ async function ensureSchema(
       `CREATE INDEX IF NOT EXISTS idx_deployments_status_deadline ON deployments (status, ns_deadline_at)`,
       `CREATE INDEX IF NOT EXISTS idx_deployments_expiry ON deployments (status, expires_at)`,
       `CREATE INDEX IF NOT EXISTS idx_deployments_account ON deployments (cf_account_id, status)`,
+      `CREATE INDEX IF NOT EXISTS idx_deployments_branded_subdomain ON deployments (branded_subdomain)`,
       `CREATE INDEX IF NOT EXISTS idx_deploy_logs_dep ON deployment_logs (deployment_id, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_support_tickets_buyer ON support_tickets (buyer_id, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_demo_deployments_project ON demo_deployments (project_id, updated_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_demo_deployments_expires ON demo_deployments (expires_at, status)`,
+      `CREATE INDEX IF NOT EXISTS idx_reseller_usage_dep_period ON reseller_usage_metrics (deployment_id, period_type, period_key)`,
+      `CREATE INDEX IF NOT EXISTS idx_bot_intro_configs_updated ON bot_intro_configs (updated_at DESC)`,
     ];
 
     for (const sql of indexStatements) {
@@ -719,6 +790,442 @@ async function upsertSetting(
     )
     .bind(key, value, isEncrypted ? 1 : 0, nowIso())
     .run();
+}
+
+// ---------------------------------------------------------------------------
+// Custom Introduction & Telegram Bot Branding — Worker Memory Cache (90s TTL)
+// ---------------------------------------------------------------------------
+
+const BOT_INTRO_CACHE_TTL_MS = 90_000; // 90 seconds (within 60–120s TTL window)
+const DEFAULT_BOT_WELCOME_MESSAGE =
+  'Welcome, <b>{user}</b>!\n\nYou are connected to <b>{bot_name}</b>. Use the buttons below to explore our channel, storefront, or reach support.';
+
+interface BotIntroRuntimeRecord {
+  bot_id: string;
+  bot_name: string;
+  bot_tagline: string;
+  welcome_message: string;
+  parse_mode: BotIntroParseMode;
+  banner_image_url: string;
+  inline_buttons: BotIntroButton[];
+  bot_token: string;
+  bot_token_configured: boolean;
+  bot_token_hint: string | null;
+  webhook_secret: string;
+  webhook_secret_configured: boolean;
+  webhook_secret_hint: string | null;
+  updated_at: string;
+}
+
+const botIntroMemoryCache = new Map<
+  string,
+  { value: BotIntroRuntimeRecord; expiresAt: number }
+>();
+
+function invalidateBotIntroCache(botId?: string): void {
+  if (!botId) {
+    botIntroMemoryCache.clear();
+    return;
+  }
+  const normalized = normalizeBotIdSlug(botId);
+  botIntroMemoryCache.delete(normalized);
+  botIntroMemoryCache.delete('default');
+  if (normalized === 'default') {
+    // Clearing default also invalidates any botId that fell back to 'default'
+    botIntroMemoryCache.clear();
+  }
+}
+
+function normalizeBotParseMode(raw: unknown): BotIntroParseMode {
+  if (raw === 'Markdown' || raw === 'plain' || raw === 'HTML') return raw;
+  return 'HTML';
+}
+
+function parseBotIntroButtons(raw: unknown): BotIntroButton[] {
+  let items: unknown[] = [];
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) items = parsed;
+    } catch {
+      return [];
+    }
+  } else if (Array.isArray(raw)) {
+    items = raw;
+  }
+
+  const out: BotIntroButton[] = [];
+  for (const entry of items) {
+    if (out.length >= 8) break;
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as { id?: unknown; label?: unknown; url?: unknown };
+    const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 64) : '';
+    const url = typeof rec.url === 'string' ? rec.url.trim().slice(0, 2048) : '';
+    if (!label || !isSafeTelegramButtonUrl(url)) continue;
+    out.push({
+      id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim().slice(0, 48) : `btn_${out.length + 1}`,
+      label,
+      url,
+    });
+  }
+  return out;
+}
+
+async function readBotIntroFromDb(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined,
+  env: HonoAppEnv['Bindings'],
+  rawBotId: string
+): Promise<BotIntroRuntimeRecord> {
+  const botId = normalizeBotIdSlug(rawBotId);
+  const envToken = (env.TELEGRAM_BOT_TOKEN ?? '').trim();
+  const envWebhookSecret = (env.TELEGRAM_WEBHOOK_SECRET ?? '').trim();
+
+  const fallback: BotIntroRuntimeRecord = {
+    bot_id: botId,
+    bot_name: '',
+    bot_tagline: '',
+    welcome_message: DEFAULT_BOT_WELCOME_MESSAGE,
+    parse_mode: 'HTML',
+    banner_image_url: '',
+    inline_buttons: [],
+    bot_token: envToken,
+    bot_token_configured: Boolean(envToken),
+    bot_token_hint: envToken ? getTokenHint(envToken) : null,
+    webhook_secret: envWebhookSecret,
+    webhook_secret_configured: Boolean(envWebhookSecret),
+    webhook_secret_hint: envWebhookSecret ? getTokenHint(envWebhookSecret) : null,
+    updated_at: nowIso(),
+  };
+
+  if (!db) return fallback;
+
+  try {
+    await ensureSchema(db);
+    const rows = await db
+      .prepare(
+        `SELECT bot_id, bot_name, bot_tagline, welcome_message, parse_mode,
+                banner_image_url, inline_buttons_json,
+                bot_token_enc, bot_token_hint,
+                webhook_secret_enc, webhook_secret_hint, updated_at
+         FROM bot_intro_configs
+         WHERE bot_id IN (?1, 'default')`
+      )
+      .bind(botId)
+      .all<{
+        bot_id: string;
+        bot_name: string | null;
+        bot_tagline: string | null;
+        welcome_message: string | null;
+        parse_mode: string | null;
+        banner_image_url: string | null;
+        inline_buttons_json: string | null;
+        bot_token_enc: string | null;
+        bot_token_hint: string | null;
+        webhook_secret_enc: string | null;
+        webhook_secret_hint: string | null;
+        updated_at: string | null;
+      }>();
+
+    const exact = rows.results.find((r) => r.bot_id === botId);
+    const def = rows.results.find((r) => r.bot_id === 'default');
+    const row = exact ?? def;
+    if (!row) return fallback;
+
+    let botToken = envToken;
+    let botTokenHint = row.bot_token_hint || (envToken ? getTokenHint(envToken) : null);
+    if (row.bot_token_enc && row.bot_token_enc.trim()) {
+      try {
+        const aesSecret = await resolveEncryptionSecret(env);
+        const decrypted = (await decryptToken(row.bot_token_enc, aesSecret)).trim();
+        if (decrypted) {
+          botToken = decrypted;
+          botTokenHint = row.bot_token_hint || getTokenHint(decrypted);
+        }
+      } catch {
+        // Keep env fallback if decryption fails
+      }
+    }
+
+    let webhookSecret = envWebhookSecret;
+    let webhookSecretHint =
+      row.webhook_secret_hint || (envWebhookSecret ? getTokenHint(envWebhookSecret) : null);
+    if (row.webhook_secret_enc && row.webhook_secret_enc.trim()) {
+      try {
+        const aesSecret = await resolveEncryptionSecret(env);
+        const decrypted = (await decryptToken(row.webhook_secret_enc, aesSecret)).trim();
+        if (decrypted) {
+          webhookSecret = decrypted;
+          webhookSecretHint = row.webhook_secret_hint || getTokenHint(decrypted);
+        }
+      } catch {
+        // Keep env fallback if decryption fails
+      }
+    }
+
+    const bannerUrl = (row.banner_image_url ?? '').trim();
+
+    return {
+      bot_id: row.bot_id || botId,
+      bot_name: (row.bot_name ?? '').trim(),
+      bot_tagline: (row.bot_tagline ?? '').trim(),
+      welcome_message: (row.welcome_message ?? '').trim() || DEFAULT_BOT_WELCOME_MESSAGE,
+      parse_mode: normalizeBotParseMode(row.parse_mode),
+      banner_image_url: isSafeIntroBannerUrl(bannerUrl) ? bannerUrl : '',
+      inline_buttons: parseBotIntroButtons(row.inline_buttons_json),
+      bot_token: botToken,
+      bot_token_configured: Boolean(botToken || (row.bot_token_enc && row.bot_token_enc.trim())),
+      bot_token_hint: botTokenHint,
+      webhook_secret: webhookSecret,
+      webhook_secret_configured: Boolean(
+        webhookSecret || (row.webhook_secret_enc && row.webhook_secret_enc.trim())
+      ),
+      webhook_secret_hint: webhookSecretHint,
+      updated_at: row.updated_at || nowIso(),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+async function getCachedBotIntro(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined,
+  env: HonoAppEnv['Bindings'],
+  rawBotId: string
+): Promise<BotIntroRuntimeRecord> {
+  const key = normalizeBotIdSlug(rawBotId);
+  const now = Date.now();
+  const cached = botIntroMemoryCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+  const fresh = await readBotIntroFromDb(db, env, key);
+  botIntroMemoryCache.set(key, {
+    value: fresh,
+    expiresAt: now + BOT_INTRO_CACHE_TTL_MS,
+  });
+  return fresh;
+}
+
+function serializePublicBotIntro(rec: BotIntroRuntimeRecord, origin: string): BotIntroConfig {
+  return {
+    bot_id: rec.bot_id,
+    bot_name: rec.bot_name,
+    bot_tagline: rec.bot_tagline,
+    welcome_message: rec.welcome_message,
+    parse_mode: rec.parse_mode,
+    banner_image_url: rec.banner_image_url,
+    inline_buttons: rec.inline_buttons,
+    bot_token_configured: rec.bot_token_configured,
+    bot_token_hint: rec.bot_token_hint,
+    webhook_secret_configured: rec.webhook_secret_configured,
+    webhook_secret_hint: rec.webhook_secret_hint,
+    webhook_url: `${origin}/api/webhook/telegram/${encodeURIComponent(rec.bot_id || 'default')}`,
+    updated_at: rec.updated_at,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare Master Domain Automated Subdomain Routing & SSL Helpers
+// ---------------------------------------------------------------------------
+
+interface MasterDomainRuntimeConfig {
+  master_domain: string;
+  cloudflare_zone_id: string;
+  default_cname_target: string;
+  api_token: string;
+  has_dns_api_token: boolean;
+  dns_api_token_hint: string | null;
+  enabled: boolean;
+}
+
+async function resolveMasterDomainRuntimeConfig(
+  env: HonoAppEnv['Bindings'],
+  existingSettingsMap?: Record<string, string>
+): Promise<MasterDomainRuntimeConfig> {
+  const settingsMap = existingSettingsMap ?? (await readSettingsMap(env.MASTER_DB));
+  const masterDomain = (settingsMap.master_domain || env.MASTER_DOMAIN || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, '');
+  const zoneId = (settingsMap.cloudflare_zone_id || env.CLOUDFLARE_ZONE_ID || '').trim();
+  const defaultCnameTarget = (
+    settingsMap.default_cname_target ||
+    env.DEFAULT_CNAME_TARGET ||
+    ''
+  )
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(/\.$/, '');
+
+  let apiToken = (env.CLOUDFLARE_DNS_API_TOKEN ?? '').trim();
+  let tokenHint =
+    settingsMap.cloudflare_dns_api_token_hint ||
+    (apiToken ? getTokenHint(apiToken) : null);
+
+  if (settingsMap.cloudflare_dns_api_token_enc && settingsMap.cloudflare_dns_api_token_enc.trim()) {
+    try {
+      const aesSecret = await resolveEncryptionSecret(env);
+      const decrypted = (
+        await decryptToken(settingsMap.cloudflare_dns_api_token_enc, aesSecret)
+      ).trim();
+      if (decrypted) {
+        apiToken = decrypted;
+        tokenHint = settingsMap.cloudflare_dns_api_token_hint || getTokenHint(decrypted);
+      }
+    } catch {
+      // Fall back to env.CLOUDFLARE_DNS_API_TOKEN if decryption fails
+    }
+  }
+
+  const hasToken = Boolean(
+    apiToken || (settingsMap.cloudflare_dns_api_token_enc && settingsMap.cloudflare_dns_api_token_enc.trim())
+  );
+
+  return {
+    master_domain: masterDomain,
+    cloudflare_zone_id: zoneId,
+    default_cname_target: defaultCnameTarget,
+    api_token: apiToken,
+    has_dns_api_token: hasToken,
+    dns_api_token_hint: tokenHint,
+    enabled: Boolean(masterDomain && zoneId && apiToken),
+  };
+}
+
+function serializePublicMasterDomainConfig(
+  cfg: MasterDomainRuntimeConfig
+): MasterDomainConfig {
+  return {
+    master_domain: cfg.master_domain,
+    cloudflare_zone_id: cfg.cloudflare_zone_id,
+    default_cname_target: cfg.default_cname_target,
+    has_dns_api_token: cfg.has_dns_api_token,
+    dns_api_token_hint: cfg.dns_api_token_hint,
+    enabled: cfg.enabled,
+  };
+}
+
+interface ProvisionSubdomainOutcome {
+  configured: boolean;
+  ok: boolean;
+  fqdn: string | null;
+  live_url: string | null;
+  record_id: string | null;
+  dns_status: SubdomainDnsStatus;
+  error?: string;
+}
+
+/**
+ * Generates a collision-free branded subdomain (e.g. `store-abc12.yourdomain.com`)
+ * and creates a proxied Cloudflare CNAME record (`proxied: true`) so SSL is provisioned automatically.
+ */
+async function provisionAutomatedBrandedSubdomain(
+  env: HonoAppEnv['Bindings'],
+  options: {
+    prefix?: string | null;
+    targetUrlOrHost?: string | null;
+    comment?: string;
+  }
+): Promise<ProvisionSubdomainOutcome> {
+  const cfg = await resolveMasterDomainRuntimeConfig(env);
+  if (!cfg.enabled) {
+    return {
+      configured: false,
+      ok: false,
+      fqdn: null,
+      live_url: null,
+      record_id: null,
+      dns_status: 'propagating',
+    };
+  }
+
+  const rawTarget = (options.targetUrlOrHost ?? '').trim();
+  const normalizedTarget = rawTarget
+    ? getPublicSiteHost(rawTarget).toLowerCase().replace(/\.$/, '')
+    : cfg.default_cname_target;
+  const cnameTarget = normalizedTarget || cfg.default_cname_target;
+
+  if (!cnameTarget) {
+    return {
+      configured: true,
+      ok: false,
+      fqdn: null,
+      live_url: null,
+      record_id: null,
+      dns_status: 'dns_error',
+      error: 'No worker host or Default CNAME Target is available for subdomain routing.',
+    };
+  }
+
+  // Generate unique subdomain label with D1 collision check
+  let fqdn = `${generateSubdomainLabel(options.prefix)}.${cfg.master_domain}`;
+  if (env.MASTER_DB) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const candidate = `${generateSubdomainLabel(options.prefix)}.${cfg.master_domain}`;
+      const existingDep = await env.MASTER_DB.prepare(
+        `SELECT id FROM deployments WHERE branded_subdomain = ?1 OR domain_normalized = ?1 LIMIT 1`
+      )
+        .bind(candidate)
+        .first<{ id: string }>();
+      const existingDemo = await env.MASTER_DB.prepare(
+        `SELECT id FROM demo_deployments WHERE branded_subdomain = ?1 LIMIT 1`
+      )
+        .bind(candidate)
+        .first<{ id: string }>();
+      if (!existingDep && !existingDemo) {
+        fqdn = candidate;
+        break;
+      }
+    }
+  }
+
+  const created = await createProxiedCnameRecord(
+    cfg.api_token,
+    cfg.cloudflare_zone_id,
+    fqdn,
+    cnameTarget,
+    options.comment ?? 'ZxStudio automated subdomain'
+  );
+
+  if (!created.ok || !created.record_id) {
+    return {
+      configured: true,
+      ok: false,
+      fqdn,
+      live_url: null,
+      record_id: null,
+      dns_status: 'dns_error',
+      error: created.error ?? 'Failed to create proxied Cloudflare CNAME record.',
+    };
+  }
+
+  return {
+    configured: true,
+    ok: true,
+    fqdn,
+    live_url: `https://${fqdn}`,
+    record_id: created.record_id,
+    dns_status: created.proxied ? 'live_ssl_active' : 'propagating',
+  };
+}
+
+/**
+ * Deletes an orphaned Master Domain CNAME record (`DELETE /client/v4/zones/{zone_id}/dns_records/{record_id}`).
+ */
+async function cleanupAutomatedSubdomainDnsRecord(
+  env: HonoAppEnv['Bindings'],
+  recordId: string | null | undefined
+): Promise<{ ok: boolean; deleted: boolean; error?: string }> {
+  const cleanRecordId = (recordId ?? '').trim();
+  if (!cleanRecordId) return { ok: true, deleted: false };
+  const cfg = await resolveMasterDomainRuntimeConfig(env);
+  if (!cfg.cloudflare_zone_id || !cfg.api_token) {
+    return { ok: false, deleted: false, error: 'Master Domain Zone ID or DNS API token is not configured.' };
+  }
+  const res = await deleteCloudflareDnsRecord(cfg.api_token, cfg.cloudflare_zone_id, cleanRecordId);
+  return { ok: res.ok, deleted: res.deleted, error: res.error };
 }
 
 /**
@@ -2025,6 +2532,7 @@ app.post('/api/admin/logout', async (c: AppContext) => {
 // GET /api/public/branding — Public white-label site branding, support links & auto-detected runtime origin
 app.get('/api/public/branding', async (c: AppContext) => {
   const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const botIntro = await getCachedBotIntro(c.env.MASTER_DB, c.env, 'default');
   const tp = await resolveTakaPulseRuntimeConfig(c.env);
   const origin = await resolveRequestOrigin(c, settingsMap);
   const logoUrl = isSafeBrandAssetUrl(settingsMap.logo_url) ? settingsMap.logo_url : null;
@@ -2034,6 +2542,9 @@ app.get('/api/public/branding', async (c: AppContext) => {
   return c.json({
     site_name: settingsMap.site_name || 'Auto Web Delivery',
     site_tagline: settingsMap.site_tagline || 'Managed Web Apps & Instant Custom Domains',
+    bot_id: botIntro.bot_id,
+    bot_name: botIntro.bot_name,
+    bot_tagline: botIntro.bot_tagline,
     logo_url: logoUrl,
     favicon_url: faviconUrl,
     google_login_enabled: settingsMap.google_login_enabled !== 'false',
@@ -3335,6 +3846,8 @@ async function handleListBuyerOrders(c: AppContext) {
               d.payment_provider, d.gateway_invoice_id, d.gateway_checkout_url,
               d.payment_method, d.payment_sender, d.payment_trx_id, d.payment_verified_at, d.status,
               d.cf_nameservers_json, d.ns_verified_at, d.ns_deadline_at,
+              d.ssl_status, d.ssl_last_checked_at, d.ssl_detail,
+              d.branded_subdomain, d.cf_dns_record_id, d.subdomain_dns_status, d.subdomain_dns_error,
               d.deployed_version, d.live_url, d.admin_setup_url, d.admin_setup_used_at,
               d.expires_at, d.created_at, d.updated_at
        FROM deployments d
@@ -3481,14 +3994,14 @@ async function detachCustomDomainFromDeployment(
   const orderQuery = buyerId
     ? c.env.MASTER_DB.prepare(
         `SELECT d.id, d.domain_normalized, d.buyer_domain, d.cf_zone_id, d.cf_account_id,
-                d.workers_dev_url, d.status, a.api_token_enc
+                d.workers_dev_url, d.branded_subdomain, d.status, a.api_token_enc
          FROM deployments d
          LEFT JOIN cf_accounts a ON a.id = d.cf_account_id
          WHERE d.id = ?1 AND d.buyer_id = ?2 LIMIT 1`
       ).bind(deploymentId, buyerId)
     : c.env.MASTER_DB.prepare(
         `SELECT d.id, d.domain_normalized, d.buyer_domain, d.cf_zone_id, d.cf_account_id,
-                d.workers_dev_url, d.status, a.api_token_enc
+                d.workers_dev_url, d.branded_subdomain, d.status, a.api_token_enc
          FROM deployments d
          LEFT JOIN cf_accounts a ON a.id = d.cf_account_id
          WHERE d.id = ?1 LIMIT 1`
@@ -3501,6 +4014,7 @@ async function detachCustomDomainFromDeployment(
     cf_zone_id: string | null;
     cf_account_id: string | null;
     workers_dev_url: string | null;
+    branded_subdomain: string | null;
     status: string;
     api_token_enc: string | null;
   }>();
@@ -3526,12 +4040,16 @@ async function detachCustomDomainFromDeployment(
     }
   }
 
-  const fallbackHost = order.workers_dev_url
-    ? getPublicSiteHost(order.workers_dev_url)
-    : `detached-${order.id.slice(4)}`;
+  const fallbackHost = order.branded_subdomain
+    ? order.branded_subdomain
+    : order.workers_dev_url
+      ? getPublicSiteHost(order.workers_dev_url)
+      : `detached-${order.id.slice(4)}`;
   const preserveSuspended = order.status === 'suspended' || order.status === 'suspended_expired';
   const nextStatus = preserveSuspended ? order.status : 'live';
-  const nextLiveUrl = order.workers_dev_url ?? null;
+  const nextLiveUrl = order.branded_subdomain
+    ? `https://${order.branded_subdomain}`
+    : (order.workers_dev_url ?? null);
 
   await c.env.MASTER_DB.prepare(
     `UPDATE deployments
@@ -3595,6 +4113,470 @@ async function handleBuyerRemoveDomain(c: AppContext) {
 }
 app.post('/api/buyer/deployments/:id/remove-domain', verifyBuyerAuth, handleBuyerRemoveDomain);
 app.post('/api/orders/:id/remove-domain', verifyBuyerAuth, handleBuyerRemoveDomain);
+
+// ===========================================================================
+// AUTOMATED CUSTOM DOMAIN & SSL CHECKER + LIVE RESOURCE METERING HELPERS
+// ===========================================================================
+
+function getDefaultQuotasForWeight(
+  capacityWeight: number,
+  periodType: 'daily' | 'monthly'
+): { quota_requests: number; quota_bandwidth_mb: number; quota_topups: number } {
+  const isDedicated = capacityWeight >= 100;
+  const isMedium = capacityWeight >= 50 && capacityWeight < 100;
+  if (periodType === 'daily') {
+    if (isDedicated) return { quota_requests: 25000, quota_bandwidth_mb: 1024, quota_topups: 500 };
+    if (isMedium) return { quota_requests: 10000, quota_bandwidth_mb: 512, quota_topups: 200 };
+    return { quota_requests: 5000, quota_bandwidth_mb: 256, quota_topups: 100 };
+  }
+  if (isDedicated) return { quota_requests: 500000, quota_bandwidth_mb: 25600, quota_topups: 10000 };
+  if (isMedium) return { quota_requests: 200000, quota_bandwidth_mb: 10240, quota_topups: 4000 };
+  return { quota_requests: 100000, quota_bandwidth_mb: 5120, quota_topups: 2000 };
+}
+
+function getCurrentPeriodKeys(now = new Date()): { daily: string; monthly: string } {
+  const iso = now.toISOString();
+  return {
+    daily: iso.slice(0, 10),
+    monthly: iso.slice(0, 7),
+  };
+}
+
+function computeAlertLevel(pct: number): 'normal' | 'warning' | 'critical' | 'limit_reached' {
+  if (pct >= 100) return 'limit_reached';
+  if (pct >= 90) return 'critical';
+  if (pct >= 75) return 'warning';
+  return 'normal';
+}
+
+function buildUsageBucket(
+  periodKey: string,
+  periodType: 'daily' | 'monthly',
+  capacityWeight: number,
+  row?: {
+    api_requests: number;
+    bandwidth_mb: number;
+    topup_count: number;
+    quota_requests: number;
+    quota_bandwidth_mb: number;
+    quota_topups: number;
+    updated_at: string;
+  } | null
+) {
+  const defaults = getDefaultQuotasForWeight(capacityWeight, periodType);
+  const apiRequests = Math.max(0, Number(row?.api_requests ?? 0));
+  const bandwidthMb = Math.max(0, Math.round(Number(row?.bandwidth_mb ?? 0) * 100) / 100);
+  const topupCount = Math.max(0, Number(row?.topup_count ?? 0));
+  const quotaRequests = Math.max(1, Number(row?.quota_requests ?? defaults.quota_requests));
+  const quotaBandwidthMb = Math.max(1, Number(row?.quota_bandwidth_mb ?? defaults.quota_bandwidth_mb));
+  const quotaTopups = Math.max(1, Number(row?.quota_topups ?? defaults.quota_topups));
+
+  const apiRequestsPct = Math.min(100, Math.round((apiRequests / quotaRequests) * 100));
+  const bandwidthPct = Math.min(100, Math.round((bandwidthMb / quotaBandwidthMb) * 100));
+  const topupsPct = Math.min(100, Math.round((topupCount / quotaTopups) * 100));
+  const overallPct = Math.max(apiRequestsPct, bandwidthPct, topupsPct);
+
+  return {
+    period_key: periodKey,
+    period_type: periodType,
+    api_requests: apiRequests,
+    quota_requests: quotaRequests,
+    api_requests_pct: apiRequestsPct,
+    bandwidth_mb: bandwidthMb,
+    quota_bandwidth_mb: quotaBandwidthMb,
+    bandwidth_pct: bandwidthPct,
+    topup_count: topupCount,
+    quota_topups: quotaTopups,
+    topups_pct: topupsPct,
+    overall_pct: overallPct,
+    alert_level: computeAlertLevel(overallPct),
+    updated_at: row?.updated_at ?? nowIso(),
+  };
+}
+
+async function incrementResellerUsage(
+  db: D1Database,
+  deploymentId: string,
+  capacityWeight: number,
+  delta: { api_requests?: number; bandwidth_mb?: number; topup_count?: number }
+) {
+  const reqInc = Math.max(0, Math.floor(Number(delta.api_requests ?? 0)));
+  const bwInc = Math.max(0, Number(delta.bandwidth_mb ?? 0));
+  const topupInc = Math.max(0, Math.floor(Number(delta.topup_count ?? 0)));
+  if (reqInc === 0 && bwInc === 0 && topupInc === 0) return;
+
+  const periods = getCurrentPeriodKeys();
+  const ts = nowIso();
+  const dailyDefaults = getDefaultQuotasForWeight(capacityWeight, 'daily');
+  const monthlyDefaults = getDefaultQuotasForWeight(capacityWeight, 'monthly');
+
+  for (const [periodType, periodKey, defaults] of [
+    ['daily', periods.daily, dailyDefaults] as const,
+    ['monthly', periods.monthly, monthlyDefaults] as const,
+  ]) {
+    await db
+      .prepare(
+        `INSERT INTO reseller_usage_metrics (
+           id, deployment_id, period_key, period_type,
+           api_requests, bandwidth_mb, topup_count,
+           quota_requests, quota_bandwidth_mb, quota_topups, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(deployment_id, period_key, period_type) DO UPDATE SET
+           api_requests = reseller_usage_metrics.api_requests + excluded.api_requests,
+           bandwidth_mb = ROUND(reseller_usage_metrics.bandwidth_mb + excluded.bandwidth_mb, 3),
+           topup_count = reseller_usage_metrics.topup_count + excluded.topup_count,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        newId('usg'),
+        deploymentId,
+        periodKey,
+        periodType,
+        reqInc,
+        bwInc,
+        topupInc,
+        defaults.quota_requests,
+        defaults.quota_bandwidth_mb,
+        defaults.quota_topups,
+        ts
+      )
+      .run();
+  }
+}
+
+async function verifyDeploymentDomainAndSsl(
+  c: AppContext,
+  deploymentId: string,
+  actor: 'buyer' | 'admin',
+  buyerId?: string
+) {
+  await ensureSchema(c.env.MASTER_DB);
+
+  const row = await c.env.MASTER_DB.prepare(
+    `SELECT d.id, d.buyer_id, d.domain, d.domain_normalized, d.buyer_domain, d.domain_mode,
+            d.workers_dev, d.workers_dev_url, d.is_preview_subdomain, d.status,
+            d.cf_zone_id, d.cf_nameservers_json, d.ns_deadline_at, d.ns_verified_at,
+            a.id AS pool_account_row_id, a.cf_account_id AS cloudflare_account_id, a.api_token_enc
+     FROM deployments d
+     LEFT JOIN cf_accounts a ON (a.id = d.cf_account_id OR a.cf_account_id = d.cf_account_id)
+     WHERE d.id = ?1 LIMIT 1`
+  )
+    .bind(deploymentId)
+    .first<{
+      id: string;
+      buyer_id: string;
+      domain: string;
+      domain_normalized: string;
+      buyer_domain: string | null;
+      domain_mode: string | null;
+      workers_dev: number;
+      workers_dev_url: string | null;
+      is_preview_subdomain: number;
+      status: string;
+      cf_zone_id: string | null;
+      cf_nameservers_json: string | null;
+      ns_deadline_at: string | null;
+      ns_verified_at: string | null;
+      pool_account_row_id: string | null;
+      cloudflare_account_id: string | null;
+      api_token_enc: string | null;
+    }>();
+
+  if (!row) return c.json({ ok: false, error: 'Deployment not found.' }, 404);
+  if (actor === 'buyer' && buyerId && row.buyer_id !== buyerId) {
+    return c.json({ ok: false, error: 'Forbidden.' }, 403);
+  }
+
+  const ts = nowIso();
+  const targetDomain = (row.buyer_domain || row.domain_normalized || row.domain || '').trim();
+  const savedNs = (() => {
+    try {
+      const parsed = JSON.parse(row.cf_nameservers_json || '[]');
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  })();
+
+  // Managed free *.workers.dev / preview address with no custom zone uses Cloudflare edge SSL automatically
+  if (!row.cf_zone_id && (row.workers_dev === 1 || row.is_preview_subdomain === 1 || row.domain_mode === 'free_subdomain')) {
+    const isLive = row.status === 'live' || row.status === 'updating';
+    const badge = isLive ? 'Active & SSL Ready' : 'Checking...';
+    const sslDbState = isLive ? 'active_ssl_ready' : 'checking';
+    const detail = isLive
+      ? `Managed Cloudflare address (${targetDomain}) is active with automatic edge HTTPS & SSL.`
+      : `Managed Cloudflare address (${targetDomain}) is provisioning edge TLS certificate.`;
+
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments
+       SET ssl_status = ?1, ssl_last_checked_at = ?2, ssl_detail = ?3, updated_at = ?2
+       WHERE id = ?4`
+    )
+      .bind(sslDbState, ts, detail, deploymentId)
+      .run();
+
+    return c.json({
+      ok: true,
+      deployment_id: deploymentId,
+      domain: targetDomain,
+      badge,
+      state: isLive ? 'connected' : 'waiting',
+      label: badge,
+      zone_status: isLive ? 'active' : 'pending',
+      ssl_status: isLive ? 'active' : 'initializing',
+      nameservers: savedNs,
+      detail,
+      checked_at: ts,
+    });
+  }
+
+  if (!row.cf_zone_id || !row.api_token_enc) {
+    const detail =
+      row.status === 'awaiting_payment' || row.status === 'payment_submitted'
+        ? 'Complete payment verification first to generate Cloudflare Nameservers and SSL.'
+        : 'Custom domain zone is not attached to a Cloudflare pool account yet. Connect or re-attach your domain.';
+    const badge =
+      row.status === 'awaiting_payment' || row.status === 'payment_submitted'
+        ? 'Checking...'
+        : 'CNAME/NS Error';
+
+    return c.json({
+      ok: true,
+      deployment_id: deploymentId,
+      domain: targetDomain,
+      badge,
+      state: badge === 'Checking...' ? 'waiting' : 'action_needed',
+      label: badge,
+      zone_status: 'unassigned',
+      ssl_status: 'pending',
+      nameservers: savedNs,
+      detail,
+      checked_at: ts,
+    });
+  }
+
+  let rawToken: string;
+  try {
+    const encSecret = await resolveEncryptionSecret(c.env);
+    rawToken = (await decryptToken(row.api_token_enc, encSecret)).trim();
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error: `Could not decrypt assigned Cloudflare account token: ${
+          err instanceof Error ? err.message : 'decryption failed'
+        }`,
+      },
+      500
+    );
+  }
+
+  try {
+    const check = await checkZoneDnsAndSslStatus(rawToken, row.cf_zone_id, targetDomain);
+    const sslDbState =
+      check.badge === 'Active & SSL Ready'
+        ? 'active_ssl_ready'
+        : check.badge === 'Checking...'
+          ? 'checking'
+          : 'cname_ns_error';
+    const healthState =
+      check.badge === 'Active & SSL Ready'
+        ? 'connected'
+        : check.badge === 'Checking...'
+          ? 'waiting'
+          : 'action_needed';
+
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments
+       SET ssl_status = ?1,
+           ssl_last_checked_at = ?2,
+           ssl_detail = ?3,
+           cf_nameservers_json = CASE WHEN ?4 != '[]' THEN ?4 ELSE cf_nameservers_json END,
+           ns_verified_at = CASE WHEN ?5 = 1 THEN COALESCE(ns_verified_at, ?2) ELSE ns_verified_at END,
+           updated_at = ?2
+       WHERE id = ?6`
+    )
+      .bind(
+        sslDbState,
+        ts,
+        check.detail.slice(0, 500),
+        JSON.stringify(check.nameservers.length > 0 ? check.nameservers : savedNs),
+        check.zoneActive ? 1 : 0,
+        deploymentId
+      )
+      .run();
+
+    return c.json({
+      ok: true,
+      deployment_id: deploymentId,
+      domain: targetDomain,
+      badge: check.badge,
+      state: healthState,
+      label: check.badge,
+      zone_status: check.zoneStatus,
+      ssl_status: check.sslStatus,
+      nameservers: check.nameservers.length > 0 ? check.nameservers : savedNs,
+      resolved_ns: check.resolvedNs,
+      detail: check.detail,
+      checked_at: ts,
+    });
+  } catch (err) {
+    const detail = `Cloudflare DNS/SSL check failed: ${
+      err instanceof Error ? err.message : 'Unable to reach Cloudflare API'
+    }`;
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments SET ssl_status = 'cname_ns_error', ssl_last_checked_at = ?1, ssl_detail = ?2, updated_at = ?1 WHERE id = ?3`
+    )
+      .bind(ts, detail.slice(0, 500), deploymentId)
+      .run();
+
+    return c.json({
+      ok: true,
+      deployment_id: deploymentId,
+      domain: targetDomain,
+      badge: 'CNAME/NS Error',
+      state: 'action_needed',
+      label: 'CNAME/NS Error',
+      zone_status: 'error',
+      ssl_status: 'error',
+      nameservers: savedNs,
+      detail,
+      checked_at: ts,
+    });
+  }
+}
+
+// POST /api/buyer/deployments/:id/check-domain-ssl & /api/orders/:id/check-domain-ssl
+async function handleBuyerCheckDomainSsl(c: AppContext) {
+  const user = c.get('user')!;
+  const deploymentId = (c.req.param('id') ?? '').trim();
+  if (!deploymentId) return c.json({ ok: false, error: 'Order ID is required.' }, 400);
+  return verifyDeploymentDomainAndSsl(c, deploymentId, 'buyer', user.id);
+}
+app.post('/api/buyer/deployments/:id/check-domain-ssl', verifyBuyerAuth, handleBuyerCheckDomainSsl);
+app.post('/api/orders/:id/check-domain-ssl', verifyBuyerAuth, handleBuyerCheckDomainSsl);
+
+// GET /api/buyer/usage & /api/reseller/usage — Live Daily & Monthly Resource Metering per Reseller Host
+async function handleBuyerUsage(c: AppContext) {
+  await ensureSchema(c.env.MASTER_DB);
+  const user = c.get('user')!;
+  const periods = getCurrentPeriodKeys();
+
+  const deps = await c.env.MASTER_DB.prepare(
+    `SELECT id, domain, capacity_weight FROM deployments WHERE buyer_id = ?1 ORDER BY created_at DESC`
+  )
+    .bind(user.id)
+    .all<{ id: string; domain: string; capacity_weight: number }>();
+
+  const metricsRows = await c.env.MASTER_DB.prepare(
+    `SELECT m.deployment_id, m.period_key, m.period_type, m.api_requests, m.bandwidth_mb,
+            m.topup_count, m.quota_requests, m.quota_bandwidth_mb, m.quota_topups, m.updated_at
+     FROM reseller_usage_metrics m
+     JOIN deployments d ON d.id = m.deployment_id
+     WHERE d.buyer_id = ?1
+       AND ((m.period_type = 'daily' AND m.period_key = ?2)
+         OR (m.period_type = 'monthly' AND m.period_key = ?3))`
+  )
+    .bind(user.id, periods.daily, periods.monthly)
+    .all<{
+      deployment_id: string;
+      period_key: string;
+      period_type: 'daily' | 'monthly';
+      api_requests: number;
+      bandwidth_mb: number;
+      topup_count: number;
+      quota_requests: number;
+      quota_bandwidth_mb: number;
+      quota_topups: number;
+      updated_at: string;
+    }>();
+
+  const dailyMap = new Map<string, (typeof metricsRows.results)[number]>();
+  const monthlyMap = new Map<string, (typeof metricsRows.results)[number]>();
+  for (const r of metricsRows.results) {
+    if (r.period_type === 'daily') dailyMap.set(r.deployment_id, r);
+    if (r.period_type === 'monthly') monthlyMap.set(r.deployment_id, r);
+  }
+
+  const usage = deps.results.map((dep) => ({
+    deployment_id: dep.id,
+    domain: dep.domain,
+    daily: buildUsageBucket(periods.daily, 'daily', dep.capacity_weight || 20, dailyMap.get(dep.id)),
+    monthly: buildUsageBucket(periods.monthly, 'monthly', dep.capacity_weight || 20, monthlyMap.get(dep.id)),
+  }));
+
+  return c.json({ ok: true, periods, usage });
+}
+app.get('/api/buyer/usage', verifyBuyerAuth, handleBuyerUsage);
+app.get('/api/reseller/usage', verifyBuyerAuth, handleBuyerUsage);
+
+// POST /api/internal/usage/record — Child reseller host reports API requests, bandwidth MB, or top-up counts
+app.post('/api/internal/usage/record', async (c: AppContext) => {
+  await ensureSchema(c.env.MASTER_DB);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    deployment_id?: string;
+    update_token?: string;
+    api_requests?: number;
+    bandwidth_mb?: number;
+    topup_count?: number;
+  };
+
+  const deploymentId = (body.deployment_id ?? '').trim();
+  if (!deploymentId) return c.json({ ok: false, error: 'deployment_id is required.' }, 400);
+
+  const dep = await c.env.MASTER_DB.prepare(
+    `SELECT id, capacity_weight, update_token_hash FROM deployments WHERE id = ?1 LIMIT 1`
+  )
+    .bind(deploymentId)
+    .first<{ id: string; capacity_weight: number; update_token_hash: string | null }>();
+
+  if (!dep) return c.json({ ok: false, error: 'Deployment not found.' }, 404);
+
+  // Authenticate via either deployment update_token OR admin secret header
+  const adminSecretHeader = (c.req.header('X-Admin-Secret') ?? '').trim();
+  const isAdminSecretValid = Boolean(
+    c.env.ADMIN_API_SECRET &&
+      adminSecretHeader &&
+      timingSafeEqual(adminSecretHeader, c.env.ADMIN_API_SECRET)
+  );
+  let tokenAuthorized = isAdminSecretValid;
+  if (!tokenAuthorized && body.update_token && dep.update_token_hash) {
+    const providedHash = await sha256Hex(body.update_token.trim());
+    tokenAuthorized = timingSafeEqual(providedHash, dep.update_token_hash);
+  }
+  if (!tokenAuthorized) {
+    return c.json({ ok: false, error: 'Unauthorized usage meter ingestion.' }, 401);
+  }
+
+  await incrementResellerUsage(c.env.MASTER_DB, dep.id, dep.capacity_weight || 20, {
+    api_requests: body.api_requests ?? 0,
+    bandwidth_mb: body.bandwidth_mb ?? 0,
+    topup_count: body.topup_count ?? 0,
+  });
+
+  const periods = getCurrentPeriodKeys();
+  const monthlyRow = await c.env.MASTER_DB.prepare(
+    `SELECT api_requests, bandwidth_mb, topup_count, quota_requests, quota_bandwidth_mb, quota_topups, updated_at
+     FROM reseller_usage_metrics
+     WHERE deployment_id = ?1 AND period_type = 'monthly' AND period_key = ?2 LIMIT 1`
+  )
+    .bind(dep.id, periods.monthly)
+    .first<{
+      api_requests: number;
+      bandwidth_mb: number;
+      topup_count: number;
+      quota_requests: number;
+      quota_bandwidth_mb: number;
+      quota_topups: number;
+      updated_at: string;
+    }>();
+
+  return c.json({
+    ok: true,
+    deployment_id: dep.id,
+    monthly: buildUsageBucket(periods.monthly, 'monthly', dep.capacity_weight || 20, monthlyRow),
+  });
+});
 
 // POST /api/buyer/deployments/:id/request-update & /api/orders/:id/request-update — Authenticated buyer update trigger
 async function handleBuyerRequestUpdate(c: AppContext) {
@@ -4302,7 +5284,24 @@ app.delete('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => 
     return c.json({ error: 'Cannot delete package while active or pending orders reference it. Hide it instead.' }, 409);
   }
 
+  // Clean up any orphaned Cloudflare DNS CNAME records for demo hosts belonging to this package
+  try {
+    const demoDnsRows = await c.env.MASTER_DB.prepare(
+      `SELECT cf_dns_record_id FROM demo_deployments WHERE project_id = ?1 AND cf_dns_record_id IS NOT NULL`
+    )
+      .bind(id)
+      .all<{ cf_dns_record_id: string | null }>();
+    for (const row of demoDnsRows.results) {
+      if (row.cf_dns_record_id) {
+        await cleanupAutomatedSubdomainDnsRecord(c.env, row.cf_dns_record_id);
+      }
+    }
+  } catch {
+    // Non-fatal DNS cleanup attempt on project delete
+  }
+
   await ensureReleasesTable(c.env.MASTER_DB);
+  await c.env.MASTER_DB.prepare(`DELETE FROM demo_deployments WHERE project_id = ?1`).bind(id).run();
   await c.env.MASTER_DB.prepare(`DELETE FROM product_releases WHERE product_id = ?1`).bind(id).run();
   await c.env.MASTER_DB.prepare(`DELETE FROM releases WHERE project_id = ?1`).bind(id).run();
   await c.env.MASTER_DB.prepare(`DELETE FROM catalog_projects WHERE id = ?1`).bind(id).run();
@@ -4543,11 +5542,57 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
     }
 
     const existingDemo = await c.env.MASTER_DB.prepare(
-      `SELECT id, client_d1_id FROM demo_deployments WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1`
+      `SELECT id, client_d1_id, branded_subdomain, cf_dns_record_id, subdomain_dns_status
+       FROM demo_deployments WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1`
     )
       .bind(project.id)
-      .first<{ id: string; client_d1_id: string | null }>();
+      .first<{
+        id: string;
+        client_d1_id: string | null;
+        branded_subdomain: string | null;
+        cf_dns_record_id: string | null;
+        subdomain_dns_status: SubdomainDnsStatus | null;
+      }>();
 
+    const demoBody = (await c.req.json().catch(() => ({}))) as {
+      subdomain_prefix?: string;
+      demo_ttl_hours?: number;
+    };
+    const customPrefix = (demoBody.subdomain_prefix ?? '').trim();
+    const demoExpiresAt =
+      typeof demoBody.demo_ttl_hours === 'number' && demoBody.demo_ttl_hours > 0
+        ? addHoursIso(Math.min(720, Math.max(1, Math.round(demoBody.demo_ttl_hours))))
+        : null;
+
+    // Automatically create a proxied branded subdomain (e.g., demo-shop-ab12c.yourdomain.com) when Master Domain is configured
+    let brandedSubdomain: string | null = existingDemo?.branded_subdomain ?? null;
+    let cfDnsRecordId: string | null = existingDemo?.cf_dns_record_id ?? null;
+    let subdomainDnsStatus: SubdomainDnsStatus = existingDemo?.subdomain_dns_status ?? 'propagating';
+    let subdomainDnsError: string | null = null;
+
+    if (!cfDnsRecordId || customPrefix) {
+      const subResult = await provisionAutomatedBrandedSubdomain(c.env, {
+        prefix: customPrefix || `demo-${safeSlug}`,
+        targetUrlOrHost: demoUrl,
+        comment: `ZxStudio demo host (${project.slug})`,
+      });
+      if (subResult.configured) {
+        if (subResult.ok && subResult.fqdn && subResult.record_id) {
+          if (cfDnsRecordId && cfDnsRecordId !== subResult.record_id) {
+            await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId);
+          }
+          brandedSubdomain = subResult.fqdn;
+          cfDnsRecordId = subResult.record_id;
+          subdomainDnsStatus = subResult.dns_status;
+          subdomainDnsError = null;
+        } else {
+          subdomainDnsStatus = 'dns_error';
+          subdomainDnsError = subResult.error ?? 'Failed to provision branded demo subdomain.';
+        }
+      }
+    }
+
+    const publicDemoUrl = brandedSubdomain ? `https://${brandedSubdomain}` : demoUrl;
     const demoJobId = existingDemo?.id ?? newId('demo');
     const existingD1Id = existingDemo?.client_d1_id ?? null;
     const jobToken = generateJobToken(32);
@@ -4566,18 +5611,28 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         'client_worker_name = ?2',
         'client_d1_name = ?3',
         'workers_dev_url = ?4',
+        'branded_subdomain = ?5',
+        'cf_dns_record_id = ?6',
+        'subdomain_dns_status = ?7',
+        'subdomain_dns_error = ?8',
+        'expires_at = ?9',
         "status = 'provisioning'",
-        'job_token_hash = ?5',
-        'job_token_expires = ?6',
+        'job_token_hash = ?10',
+        'job_token_expires = ?11',
         'job_token_used_at = NULL',
         'last_error = NULL',
-        'updated_at = ?7',
+        'updated_at = ?12',
       ];
       const binds: Array<string | null> = [
         demoAccount.id,
         workerName,
         d1Name,
         demoUrl,
+        brandedSubdomain,
+        cfDnsRecordId,
+        subdomainDnsStatus,
+        subdomainDnsError,
+        demoExpiresAt,
         jobTokenHash,
         tokenExpiresAt,
         ts,
@@ -4587,7 +5642,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         setClauses.push(`worker_name = ?${binds.length}`);
       }
       if (hasLegacyDemoUrl) {
-        binds.push(demoUrl);
+        binds.push(publicDemoUrl);
         setClauses.push(`demo_url = ?${binds.length}`);
       }
       binds.push(demoJobId);
@@ -4605,6 +5660,11 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         'client_d1_id',
         'client_d1_name',
         'workers_dev_url',
+        'branded_subdomain',
+        'cf_dns_record_id',
+        'subdomain_dns_status',
+        'subdomain_dns_error',
+        'expires_at',
         'r2_prefix',
         'status',
         'job_token_hash',
@@ -4620,6 +5680,11 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         null,
         d1Name,
         demoUrl,
+        brandedSubdomain,
+        cfDnsRecordId,
+        subdomainDnsStatus,
+        subdomainDnsError,
+        demoExpiresAt,
         r2Prefix,
         'provisioning',
         jobTokenHash,
@@ -4633,7 +5698,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       }
       if (hasLegacyDemoUrl) {
         cols.push('demo_url');
-        vals.push(demoUrl);
+        vals.push(publicDemoUrl);
       }
       const placeholders = vals.map((_, i) => `?${i + 1}`).join(', ');
       await c.env.MASTER_DB.prepare(
@@ -4677,18 +5742,18 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         {
           ok: false,
           project_id: project.id,
-          demo_url: demoUrl,
+          demo_url: publicDemoUrl,
           error: `GitHub API error dispatching ${workflowFile} on ${project.github_repo}: ${errMsg}`,
         },
         502
       );
     }
 
-    // Persist generated live demo URL directly back to catalog_projects in D1
+    // Persist generated live demo URL (branded subdomain if configured, otherwise workers.dev) back to catalog_projects in D1
     await c.env.MASTER_DB.prepare(
       `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
     )
-      .bind(demoUrl, ts, project.id)
+      .bind(publicDemoUrl, ts, project.id)
       .run();
 
     return c.json({
@@ -4696,12 +5761,15 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       project_id: project.id,
       is_demo: true,
       demo_build_limit: 'unlimited',
-      demo_url: demoUrl,
+      demo_url: publicDemoUrl,
+      branded_subdomain: brandedSubdomain,
+      cf_dns_record_id: cfDnsRecordId,
+      subdomain_dns_status: subdomainDnsStatus,
       worker_name: workerName,
       demo_account_label: demoAccount.label,
       demo_account_name: verify.account_name ?? demoAccount.label,
       github_dispatched: true,
-      message: `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" (${demoUrl}) with unlimited demo builds.`,
+      message: `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" (${publicDemoUrl}) with unlimited demo builds.`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected error during live demo deployment.';
@@ -5125,9 +6193,10 @@ app.post('/api/admin/payment-settings', verifyAdminAuth, async (c: AppContext) =
   }
 });
 
-// GET /api/admin/settings — White-label branding, GitHub integration, support links, auto-detected endpoints & Google OAuth status (never exposes secrets)
+// GET /api/admin/settings — White-label branding, GitHub integration, support links, custom bot intro, auto-detected endpoints & Google OAuth status (never exposes secrets)
 app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
   const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const botIntro = await getCachedBotIntro(c.env.MASTER_DB, c.env, 'default');
   const tp = await resolveTakaPulseRuntimeConfig(c.env);
   const origin = await resolveRequestOrigin(c, settingsMap);
 
@@ -5163,10 +6232,192 @@ app.get('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
       ),
       github_token_hint: settingsMap.github_dispatch_token_hint || null,
       auto_suspend_expired: settingsMap.auto_suspend_expired !== 'false',
+      bot_id: botIntro.bot_id,
+      bot_name: botIntro.bot_name,
+      bot_tagline: botIntro.bot_tagline,
+      bot_welcome_message: botIntro.welcome_message,
+      bot_parse_mode: botIntro.parse_mode,
+      bot_intro_banner_url: botIntro.banner_image_url,
+      bot_intro_buttons: botIntro.inline_buttons,
+      bot_token_configured: botIntro.bot_token_configured,
+      bot_token_hint: botIntro.bot_token_hint,
+      bot_webhook_secret_configured: botIntro.webhook_secret_configured,
+      bot_webhook_secret_hint: botIntro.webhook_secret_hint,
+      master_domain: settingsMap.master_domain || c.env.MASTER_DOMAIN || '',
+      cloudflare_zone_id: settingsMap.cloudflare_zone_id || c.env.CLOUDFLARE_ZONE_ID || '',
+      default_cname_target: settingsMap.default_cname_target || c.env.DEFAULT_CNAME_TARGET || '',
+      cloudflare_dns_token_configured: Boolean(
+        settingsMap.cloudflare_dns_api_token_enc || c.env.CLOUDFLARE_DNS_API_TOKEN
+      ),
+      cloudflare_dns_token_hint: settingsMap.cloudflare_dns_api_token_hint || null,
     },
     detected_origin: origin,
     webhook_url: `${origin}/api/webhooks/takapulse`,
+    telegram_webhook_url: `${origin}/api/webhook/telegram/${encodeURIComponent(botIntro.bot_id || 'default')}`,
     google_redirect_uri: `${origin}/api/auth/google/callback`,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cloudflare Master Domain Configuration & Live DNS Test APIs
+// ---------------------------------------------------------------------------
+
+// GET /api/admin/master-domain — Reads Master Domain routing config (never returns raw DNS API token)
+app.get('/api/admin/master-domain', verifyAdminAuth, async (c: AppContext) => {
+  const cfg = await resolveMasterDomainRuntimeConfig(c.env);
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    ok: true,
+    config: serializePublicMasterDomainConfig(cfg),
+  });
+});
+
+// PUT /api/admin/master-domain — Saves Master Domain, Zone ID, optional Default CNAME Target & AES-256-GCM encrypted DNS API Token
+app.put('/api/admin/master-domain', verifyAdminAuth, async (c: AppContext) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    master_domain?: string;
+    cloudflare_zone_id?: string;
+    cloudflare_dns_api_token?: string;
+    clear_dns_api_token?: boolean;
+    default_cname_target?: string;
+  };
+
+  const rawDomain = (body.master_domain ?? '').trim();
+  let cleanMasterDomain = '';
+  if (rawDomain) {
+    const domCheck = normalizeDomain(rawDomain);
+    if (!domCheck.valid) {
+      return c.json({ error: domCheck.error ?? 'Enter a valid root Master Domain (e.g., yourdomain.com).' }, 400);
+    }
+    cleanMasterDomain = domCheck.normalized;
+  }
+
+  const cleanZoneId = (body.cloudflare_zone_id ?? '').trim();
+  if (cleanZoneId && !/^[a-fA-F0-9]{16,64}$/.test(cleanZoneId)) {
+    return c.json({ error: 'Cloudflare Zone ID must be a valid 32-character hexadecimal ID.' }, 400);
+  }
+
+  const cnameCheck = normalizeCnameTargetHost(body.default_cname_target);
+  if (!cnameCheck.valid) {
+    return c.json({ error: cnameCheck.error ?? 'Invalid Default CNAME Target hostname.' }, 400);
+  }
+
+  try {
+    await upsertSetting(c.env.MASTER_DB, 'master_domain', cleanMasterDomain, false);
+    await upsertSetting(c.env.MASTER_DB, 'cloudflare_zone_id', cleanZoneId, false);
+    await upsertSetting(c.env.MASTER_DB, 'default_cname_target', cnameCheck.host, false);
+
+    if (body.clear_dns_api_token) {
+      await upsertSetting(c.env.MASTER_DB, 'cloudflare_dns_api_token_enc', '', true);
+      await upsertSetting(c.env.MASTER_DB, 'cloudflare_dns_api_token_hint', '', false);
+    } else if (body.cloudflare_dns_api_token && body.cloudflare_dns_api_token.trim().length > 0) {
+      const rawToken = body.cloudflare_dns_api_token.trim();
+      if (rawToken.length < 8) {
+        return c.json({ error: 'Cloudflare DNS API Token looks too short.' }, 400);
+      }
+      const aesSecret = await resolveEncryptionSecret(c.env);
+      const encrypted = await encryptToken(rawToken, aesSecret);
+      const hint = getTokenHint(rawToken);
+      await upsertSetting(c.env.MASTER_DB, 'cloudflare_dns_api_token_enc', encrypted, true);
+      await upsertSetting(c.env.MASTER_DB, 'cloudflare_dns_api_token_hint', hint, false);
+    }
+
+    const refreshed = await resolveMasterDomainRuntimeConfig(c.env);
+    return c.json({
+      ok: true,
+      config: serializePublicMasterDomainConfig(refreshed),
+    });
+  } catch (err) {
+    return c.json(
+      {
+        error: `Failed to save Master Domain configuration: ${
+          err instanceof Error ? err.message : 'Unexpected database error.'
+        }`,
+      },
+      500
+    );
+  }
+});
+
+// POST /api/admin/master-domain/test — Live Cloudflare API verification of Zone ID & DNS API token
+app.post('/api/admin/master-domain/test', verifyAdminAuth, async (c: AppContext) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    master_domain?: string;
+    cloudflare_zone_id?: string;
+    cloudflare_dns_api_token?: string;
+  };
+
+  const saved = await resolveMasterDomainRuntimeConfig(c.env);
+  const rawDomain = (body.master_domain ?? saved.master_domain).trim();
+  const domainCheck = rawDomain ? normalizeDomain(rawDomain) : { valid: true, normalized: '' };
+  if (rawDomain && !domainCheck.valid) {
+    return c.json({ ok: false, error: domainCheck.error ?? 'Invalid Master Domain.' }, 400);
+  }
+
+  const zoneId = (body.cloudflare_zone_id ?? saved.cloudflare_zone_id).trim();
+  const token = (body.cloudflare_dns_api_token ?? '').trim() || saved.api_token;
+
+  if (!zoneId) {
+    return c.json({ ok: false, error: 'Cloudflare Zone ID is required to test DNS connection.' }, 400);
+  }
+  if (!token) {
+    return c.json(
+      { ok: false, error: 'Cloudflare DNS API Token is not configured. Paste a token with "Edit zone DNS" permission.' },
+      400
+    );
+  }
+
+  const result = await verifyCloudflareMasterZone(token, zoneId, domainCheck.normalized || undefined);
+  if (!result.ok) {
+    return c.json({ ok: false, error: result.error, zone_name: result.zone_name, zone_status: result.zone_status }, 400);
+  }
+
+  return c.json({
+    ok: true,
+    zone_id: result.zone_id,
+    zone_name: result.zone_name,
+    zone_status: result.zone_status,
+    dns_permission_verified: result.dns_permission_verified,
+  });
+});
+
+// POST /api/admin/deployments/:id/check-subdomain-dns — Live check of Master Domain proxied CNAME record status
+app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, async (c: AppContext) => {
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Deployment ID is required.' }, 400);
+
+  const dep = await c.env.MASTER_DB.prepare(
+    `SELECT id, branded_subdomain, cf_dns_record_id FROM deployments WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{ id: string; branded_subdomain: string | null; cf_dns_record_id: string | null }>();
+  if (!dep) return c.json({ error: 'Deployment not found.' }, 404);
+  if (!dep.cf_dns_record_id) {
+    return c.json({ ok: false, status: 'dns_error', detail: 'No Master Domain DNS record is attached to this host.' }, 400);
+  }
+
+  const cfg = await resolveMasterDomainRuntimeConfig(c.env);
+  if (!cfg.cloudflare_zone_id || !cfg.api_token) {
+    return c.json({ ok: false, status: 'dns_error', detail: 'Master Domain Cloudflare DNS credentials are not configured.' }, 400);
+  }
+
+  const check = await checkSubdomainDnsRecordStatus(cfg.api_token, cfg.cloudflare_zone_id, dep.cf_dns_record_id);
+  const ts = nowIso();
+  await c.env.MASTER_DB.prepare(
+    `UPDATE deployments
+     SET subdomain_dns_status = ?1,
+         subdomain_dns_error = ?2,
+         updated_at = ?3
+     WHERE id = ?4`
+  )
+    .bind(check.status, check.status === 'dns_error' ? check.detail.slice(0, 500) : null, ts, dep.id)
+    .run();
+
+  return c.json({
+    ok: check.status !== 'dns_error',
+    branded_subdomain: dep.branded_subdomain,
+    subdomain_dns_status: check.status,
+    detail: check.detail,
   });
 });
 
@@ -5385,6 +6636,398 @@ app.patch('/api/admin/settings', verifyAdminAuth, async (c: AppContext) => {
     ),
     github_token_hint: refreshed.github_dispatch_token_hint || null,
   });
+});
+
+// ---------------------------------------------------------------------------
+// Custom Introduction & Telegram Bot Branding Admin API + Webhook Handler
+// ---------------------------------------------------------------------------
+
+// GET /api/admin/bot-intro — Reads Custom Introduction & Telegram Bot Branding config (never exposes raw secrets)
+app.get('/api/admin/bot-intro', verifyAdminAuth, async (c: AppContext) => {
+  const botId = normalizeBotIdSlug(c.req.query('bot_id') ?? 'default');
+  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const origin = await resolveRequestOrigin(c, settingsMap);
+  const config = await getCachedBotIntro(c.env.MASTER_DB, c.env, botId);
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    ok: true,
+    config: serializePublicBotIntro(config, origin),
+  });
+});
+
+// PUT /api/admin/bot-intro — Saves Custom Introduction & Branding to D1 and immediately invalidates Worker memory cache
+app.put('/api/admin/bot-intro', verifyAdminAuth, async (c: AppContext) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    bot_id?: string;
+    bot_name?: string;
+    bot_tagline?: string;
+    welcome_message?: string;
+    parse_mode?: BotIntroParseMode;
+    banner_image_url?: string;
+    inline_buttons?: Array<{ id?: string; label?: string; url?: string }>;
+    bot_token?: string;
+    clear_bot_token?: boolean;
+    webhook_secret?: string;
+    clear_webhook_secret?: boolean;
+  };
+
+  const botId = normalizeBotIdSlug(body.bot_id ?? 'default');
+  const botName = (body.bot_name ?? '').trim().slice(0, 80);
+  const botTagline = (body.bot_tagline ?? '').trim().slice(0, 140);
+  const welcomeMessage = (body.welcome_message ?? '').trim().slice(0, 4096);
+  const parseMode = normalizeBotParseMode(body.parse_mode);
+  const bannerImageUrl = (body.banner_image_url ?? '').trim().slice(0, 2048);
+
+  if (!botName) {
+    return c.json({ error: 'Bot Name is required.' }, 400);
+  }
+  if (!welcomeMessage) {
+    return c.json({ error: 'Welcome / Start (/start) Message cannot be empty.' }, 400);
+  }
+  if (bannerImageUrl && !isSafeIntroBannerUrl(bannerImageUrl)) {
+    return c.json(
+      { error: 'Intro Banner Image URL must be a valid public https:// image URL.' },
+      400
+    );
+  }
+
+  const rawButtons = Array.isArray(body.inline_buttons) ? body.inline_buttons : [];
+  if (rawButtons.length > 8) {
+    return c.json({ error: 'You can configure up to 8 inline buttons.' }, 400);
+  }
+
+  const cleanButtons: BotIntroButton[] = [];
+  for (let i = 0; i < rawButtons.length; i++) {
+    const btn = rawButtons[i];
+    const label = (btn?.label ?? '').trim().slice(0, 64);
+    const url = (btn?.url ?? '').trim().slice(0, 2048);
+    if (!label) {
+      return c.json({ error: `Button #${i + 1} requires a label.` }, 400);
+    }
+    if (!isSafeTelegramButtonUrl(url)) {
+      return c.json(
+        { error: `Button "${label}" must use a valid public https://, http://, or tg:// URL.` },
+        400
+      );
+    }
+    cleanButtons.push({
+      id: typeof btn?.id === 'string' && btn.id.trim() ? btn.id.trim().slice(0, 48) : `btn_${i + 1}`,
+      label,
+      url,
+    });
+  }
+
+  try {
+    await ensureSchema(c.env.MASTER_DB);
+
+    const existing = await c.env.MASTER_DB.prepare(
+      `SELECT bot_token_enc, bot_token_hint, webhook_secret_enc, webhook_secret_hint
+       FROM bot_intro_configs
+       WHERE bot_id = ?1
+       LIMIT 1`
+    )
+      .bind(botId)
+      .first<{
+        bot_token_enc: string | null;
+        bot_token_hint: string | null;
+        webhook_secret_enc: string | null;
+        webhook_secret_hint: string | null;
+      }>();
+
+    let nextBotTokenEnc = existing?.bot_token_enc ?? '';
+    let nextBotTokenHint = existing?.bot_token_hint ?? '';
+    if (body.clear_bot_token) {
+      nextBotTokenEnc = '';
+      nextBotTokenHint = '';
+    } else if (body.bot_token && body.bot_token.trim()) {
+      const rawToken = body.bot_token.trim();
+      if (!/^\d{5,15}:[A-Za-z0-9_-]{20,120}$/.test(rawToken)) {
+        return c.json(
+          { error: 'Telegram Bot Token format looks invalid (expected format: 123456789:AAH...).' },
+          400
+        );
+      }
+      const aesSecret = await resolveEncryptionSecret(c.env);
+      nextBotTokenEnc = await encryptToken(rawToken, aesSecret);
+      nextBotTokenHint = getTokenHint(rawToken);
+    }
+
+    let nextWebhookSecretEnc = existing?.webhook_secret_enc ?? '';
+    let nextWebhookSecretHint = existing?.webhook_secret_hint ?? '';
+    if (body.clear_webhook_secret) {
+      nextWebhookSecretEnc = '';
+      nextWebhookSecretHint = '';
+    } else if (body.webhook_secret && body.webhook_secret.trim()) {
+      const rawSecret = body.webhook_secret.trim();
+      if (!/^[A-Za-z0-9_-]{8,256}$/.test(rawSecret)) {
+        return c.json(
+          { error: 'Webhook Secret Token must be 8–256 letters, numbers, hyphens, or underscores.' },
+          400
+        );
+      }
+      const aesSecret = await resolveEncryptionSecret(c.env);
+      nextWebhookSecretEnc = await encryptToken(rawSecret, aesSecret);
+      nextWebhookSecretHint = getTokenHint(rawSecret);
+    }
+
+    const updatedAt = nowIso();
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO bot_intro_configs (
+         bot_id, bot_name, bot_tagline, welcome_message, parse_mode,
+         banner_image_url, inline_buttons_json,
+         bot_token_enc, bot_token_hint,
+         webhook_secret_enc, webhook_secret_hint, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+       ON CONFLICT(bot_id) DO UPDATE SET
+         bot_name = excluded.bot_name,
+         bot_tagline = excluded.bot_tagline,
+         welcome_message = excluded.welcome_message,
+         parse_mode = excluded.parse_mode,
+         banner_image_url = excluded.banner_image_url,
+         inline_buttons_json = excluded.inline_buttons_json,
+         bot_token_enc = excluded.bot_token_enc,
+         bot_token_hint = excluded.bot_token_hint,
+         webhook_secret_enc = excluded.webhook_secret_enc,
+         webhook_secret_hint = excluded.webhook_secret_hint,
+         updated_at = excluded.updated_at`
+    )
+      .bind(
+        botId,
+        botName,
+        botTagline,
+        welcomeMessage,
+        parseMode,
+        bannerImageUrl,
+        JSON.stringify(cleanButtons),
+        nextBotTokenEnc,
+        nextBotTokenHint,
+        nextWebhookSecretEnc,
+        nextWebhookSecretHint,
+        updatedAt
+      )
+      .run();
+
+    // Immediately invalidate Worker memory cache so /start replies reflect changes on next request
+    invalidateBotIntroCache(botId);
+
+    const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+    const origin = await resolveRequestOrigin(c, settingsMap);
+    const fresh = await getCachedBotIntro(c.env.MASTER_DB, c.env, botId);
+
+    return c.json({
+      ok: true,
+      cache_invalidated: true,
+      config: serializePublicBotIntro(fresh, origin),
+    });
+  } catch (err) {
+    return c.json(
+      {
+        error: `Failed to save Custom Introduction settings: ${
+          err instanceof Error ? err.message : 'Unexpected database error.'
+        }`,
+      },
+      500
+    );
+  }
+});
+
+/**
+ * POST /api/webhook/telegram/:botId
+ *
+ * Telegram Bot Webhook Handler:
+ *   - Uses Worker in-memory cache (90s TTL, invalidated immediately on Admin save) to avoid D1 reads on every update.
+ *   - When a user sends `/start` in a private chat (DM), replies with the configured Custom Introduction
+ *     (optional banner image via sendPhoto, dynamic placeholder-formatted message, and inline keyboard buttons).
+ */
+app.post('/api/webhook/telegram/:botId', async (c: AppContext) => {
+  const rawBotId = (c.req.param('botId') ?? '').trim();
+  if (!rawBotId || !/^[A-Za-z0-9_-]{1,64}$/.test(rawBotId)) {
+    return c.json({ ok: false, error: 'Invalid botId parameter.' }, 400);
+  }
+
+  const botId = normalizeBotIdSlug(rawBotId);
+  const config = await getCachedBotIntro(c.env.MASTER_DB, c.env, botId);
+
+  // Verify Telegram webhook secret header if configured
+  if (config.webhook_secret) {
+    const providedSecret = (c.req.header('x-telegram-bot-api-secret-token') ?? '').trim();
+    if (!providedSecret || !timingSafeEqual(providedSecret, config.webhook_secret)) {
+      return c.json({ ok: false, error: 'Unauthorized Telegram webhook secret token.' }, 401);
+    }
+  }
+
+  const update = (await c.req.json().catch(() => null)) as {
+    message?: {
+      text?: string;
+      chat?: {
+        id?: number | string;
+        type?: string;
+        title?: string;
+      };
+      from?: {
+        id?: number;
+        first_name?: string;
+        last_name?: string;
+        username?: string;
+      };
+    };
+  } | null;
+
+  const message = update?.message;
+  const chatId = message?.chat?.id;
+  const chatType = message?.chat?.type;
+  const text = typeof message?.text === 'string' ? message.text.trim() : '';
+
+  // Reply only to `/start` sent in a private chat (DM)
+  if (!chatId || chatType !== 'private') {
+    return c.json({ ok: true, ignored: true });
+  }
+
+  const startMatch = text.match(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/i);
+  if (!startMatch) {
+    return c.json({ ok: true, ignored: true });
+  }
+
+  if (!config.bot_token) {
+    return c.json({
+      ok: false,
+      skipped: true,
+      error: 'Telegram Bot Token is not configured in Admin Settings or TELEGRAM_BOT_TOKEN secret.',
+    });
+  }
+
+  const fullName = [message?.from?.first_name, message?.from?.last_name]
+    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+    .join(' ')
+    .trim();
+  const userDisplay =
+    fullName ||
+    (message?.from?.username ? `@${message.from.username}` : 'there');
+  const startPayload = (startMatch[1] ?? '').trim().slice(0, 128);
+  const botDisplayName = config.bot_name || 'Auto Web Delivery';
+  const groupDisplay = startPayload || message?.chat?.title || botDisplayName;
+
+  const formattedMessage = formatBotIntroMessage(
+    config.welcome_message || DEFAULT_BOT_WELCOME_MESSAGE,
+    {
+      user: userDisplay,
+      group: groupDisplay,
+      bot_name: botDisplayName,
+    },
+    config.parse_mode
+  );
+
+  // Build inline keyboard rows (2 buttons per row for compact layout)
+  const validButtons = config.inline_buttons.filter(
+    (b) => b.label.trim().length > 0 && isSafeTelegramButtonUrl(b.url)
+  );
+  const inlineKeyboard: Array<Array<{ text: string; url: string }>> = [];
+  for (let i = 0; i < validButtons.length; i += 2) {
+    const row = validButtons.slice(i, i + 2).map((btn) => ({
+      text: btn.label.trim(),
+      url: btn.url.trim(),
+    }));
+    inlineKeyboard.push(row);
+  }
+  const replyMarkup =
+    inlineKeyboard.length > 0 ? { inline_keyboard: inlineKeyboard } : undefined;
+  const tgParseMode =
+    config.parse_mode === 'HTML'
+      ? 'HTML'
+      : config.parse_mode === 'Markdown'
+        ? 'Markdown'
+        : undefined;
+
+  const callTelegramApi = async (
+    method: 'sendPhoto' | 'sendMessage',
+    payload: Record<string, unknown>
+  ): Promise<{ ok: boolean; status: number; description?: string }> => {
+    const res = await fetch(`https://api.telegram.org/bot${config.bot_token}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+    };
+    return {
+      ok: res.ok && Boolean(data.ok),
+      status: res.status,
+      description: data.description,
+    };
+  };
+
+  try {
+    const hasBanner = Boolean(
+      config.banner_image_url && isSafeIntroBannerUrl(config.banner_image_url)
+    );
+
+    if (hasBanner && formattedMessage.length <= 1024) {
+      let result = await callTelegramApi('sendPhoto', {
+        chat_id: chatId,
+        photo: config.banner_image_url,
+        caption: formattedMessage,
+        ...(tgParseMode ? { parse_mode: tgParseMode } : {}),
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+
+      // Fallback cleanly to plain text if admin's custom HTML/Markdown tags are malformed
+      if (!result.ok && tgParseMode && result.status === 400) {
+        result = await callTelegramApi('sendPhoto', {
+          chat_id: chatId,
+          photo: config.banner_image_url,
+          caption: formattedMessage,
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        });
+      }
+
+      return c.json({
+        ok: result.ok,
+        method: 'sendPhoto',
+        bot_id: botId,
+        ...(result.ok ? {} : { error: result.description || 'Telegram API rejected sendPhoto.' }),
+      });
+    }
+
+    if (hasBanner && formattedMessage.length > 1024) {
+      await callTelegramApi('sendPhoto', {
+        chat_id: chatId,
+        photo: config.banner_image_url,
+      });
+    }
+
+    let result = await callTelegramApi('sendMessage', {
+      chat_id: chatId,
+      text: formattedMessage.slice(0, 4096),
+      ...(tgParseMode ? { parse_mode: tgParseMode } : {}),
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+
+    if (!result.ok && tgParseMode && result.status === 400) {
+      result = await callTelegramApi('sendMessage', {
+        chat_id: chatId,
+        text: formattedMessage.slice(0, 4096),
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+    }
+
+    return c.json({
+      ok: result.ok,
+      method: 'sendMessage',
+      bot_id: botId,
+      ...(result.ok ? {} : { error: result.description || 'Telegram API rejected sendMessage.' }),
+    });
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Telegram webhook delivery failed.',
+      },
+      502
+    );
+  }
 });
 
 // POST /api/admin/github/test — Test saved (or newly entered) GitHub Dispatch Token via GET https://api.github.com/user
@@ -5920,19 +7563,21 @@ app.delete('/api/admin/cf-accounts/:id', verifyAdminAuth, async (c: AppContext) 
   });
 });
 
-// DELETE /api/admin/orders/:id — Delete order/invoice record cleanly, cascade logs/tickets, and release pool capacity
-app.delete('/api/admin/orders/:id', verifyAdminAuth, async (c: AppContext) => {
+// DELETE /api/admin/orders/:id (and /api/admin/deployments/:id) — Delete host/order cleanly, remove orphaned Cloudflare subdomain CNAME record, cascade logs/tickets, and release pool capacity
+async function handleDeleteOrderOrHost(c: AppContext) {
   const id = (c.req.param('id') ?? '').trim();
   if (!id) return c.json({ error: 'Order ID is required.' }, 400);
 
   const existing = await c.env.MASTER_DB.prepare(
-    `SELECT id, domain_normalized, cf_account_id, capacity_weight, status
+    `SELECT id, domain_normalized, branded_subdomain, cf_dns_record_id, cf_account_id, capacity_weight, status
      FROM deployments WHERE id = ?1 LIMIT 1`
   )
     .bind(id)
     .first<{
       id: string;
       domain_normalized: string;
+      branded_subdomain: string | null;
+      cf_dns_record_id: string | null;
       cf_account_id: string | null;
       capacity_weight: number;
       status: string;
@@ -5940,6 +7585,13 @@ app.delete('/api/admin/orders/:id', verifyAdminAuth, async (c: AppContext) => {
 
   if (!existing) {
     return c.json({ error: 'Order not found.' }, 404);
+  }
+
+  // Clean up orphaned Master Domain CNAME record in Cloudflare DNS (`DELETE /zones/{zone_id}/dns_records/{record_id}`)
+  let dnsCleaned = false;
+  if (existing.cf_dns_record_id) {
+    const cleanup = await cleanupAutomatedSubdomainDnsRecord(c.env, existing.cf_dns_record_id);
+    dnsCleaned = cleanup.deleted;
   }
 
   const shouldReleaseCapacity =
@@ -5971,9 +7623,14 @@ app.delete('/api/admin/orders/:id', verifyAdminAuth, async (c: AppContext) => {
     ok: true,
     deleted_id: id,
     domain: existing.domain_normalized,
+    branded_subdomain: existing.branded_subdomain,
+    cleaned_dns_record_id: dnsCleaned ? existing.cf_dns_record_id : null,
     released_capacity: releasedWeight,
   });
-});
+}
+
+app.delete('/api/admin/orders/:id', verifyAdminAuth, handleDeleteOrderOrHost);
+app.delete('/api/admin/deployments/:id', verifyAdminAuth, handleDeleteOrderOrHost);
 
 // GET /api/admin/deployments
 app.get('/api/admin/deployments', verifyAdminAuth, async (c: AppContext) => {
@@ -6149,8 +7806,30 @@ async function allocateBestFitAndCreateZone(
     const expiresAt = addDaysIso(deployment.billing_days || 30);
     const ts = nowIso();
 
+    // Automatically create a clean branded proxied subdomain (e.g. store-abc12.yourdomain.com) on the Master Domain Zone
+    const requestedPrefix =
+      deployment.domain_normalized &&
+      !deployment.domain_normalized.includes('.workers.dev') &&
+      deployment.domain_normalized.endsWith('.preview-app.com')
+        ? deployment.domain_normalized.replace(/\.preview-app\.com$/i, '')
+        : 'store';
+    const subProvision = await provisionAutomatedBrandedSubdomain(c.env, {
+      prefix: requestedPrefix,
+      targetUrlOrHost: workersDevUrl,
+      comment: `ZxStudio reseller host (${deployment.id})`,
+    });
+
+    const brandedSubdomain = subProvision.ok ? subProvision.fqdn : null;
+    const cfDnsRecordId = subProvision.ok ? subProvision.record_id : null;
+    const subdomainDnsStatus: SubdomainDnsStatus | null = subProvision.configured
+      ? subProvision.dns_status
+      : null;
+    const subdomainDnsError =
+      subProvision.configured && !subProvision.ok ? (subProvision.error ?? 'DNS creation error') : null;
+
     if (isFreeSubdomain) {
-      const host = getPublicSiteHost(workersDevUrl);
+      const publicUrl = brandedSubdomain ? `https://${brandedSubdomain}` : workersDevUrl;
+      const host = brandedSubdomain || getPublicSiteHost(workersDevUrl);
       await c.env.MASTER_DB.prepare(
         `UPDATE deployments
          SET cf_account_id = ?1,
@@ -6161,23 +7840,32 @@ async function allocateBestFitAndCreateZone(
              buyer_domain = NULL,
              workers_dev = 1,
              workers_dev_url = ?3,
-             live_url = ?3,
-             client_worker_name = ?4,
-             client_d1_name = ?5,
-             deployed_version = COALESCE(?6, deployed_version),
-             ns_verified_at = ?7,
+             branded_subdomain = ?4,
+             cf_dns_record_id = ?5,
+             subdomain_dns_status = ?6,
+             subdomain_dns_error = ?7,
+             live_url = ?8,
+             client_worker_name = ?9,
+             client_d1_name = ?10,
+             deployed_version = COALESCE(?11, deployed_version),
+             ns_verified_at = ?12,
              ns_deadline_at = NULL,
-             expires_at = ?8,
-             payment_verified_at = ?7,
-             payment_verified_by = ?9,
+             expires_at = ?13,
+             payment_verified_at = ?12,
+             payment_verified_by = ?14,
              status = 'live',
-             updated_at = ?7
-         WHERE id = ?10`
+             updated_at = ?12
+         WHERE id = ?15`
       )
         .bind(
           account.id,
           host,
           workersDevUrl,
+          brandedSubdomain,
+          cfDnsRecordId,
+          subdomainDnsStatus,
+          subdomainDnsError,
+          publicUrl,
           workerName,
           d1Name,
           deployment.bundle_version ?? '1.0.0',
@@ -6198,9 +7886,13 @@ async function allocateBestFitAndCreateZone(
       await writeLog(
         c,
         deployment.id,
-        'success',
+        brandedSubdomain ? 'success' : subdomainDnsError ? 'warn' : 'success',
         'deploy',
-        `Free subdomain mode: skipped custom DNS/NS and assigned workers_dev = true -> ${workersDevUrl}.`
+        brandedSubdomain
+          ? `Automated Subdomain Routing: created proxied CNAME ${brandedSubdomain} -> ${getPublicSiteHost(workersDevUrl)} (record ${cfDnsRecordId}) with Cloudflare SSL.`
+          : subdomainDnsError
+            ? `Automated Subdomain DNS failed (${subdomainDnsError}); using fallback ${workersDevUrl}.`
+            : `Free subdomain mode: assigned workers_dev = true -> ${workersDevUrl}.`
       );
 
       return {
@@ -6211,7 +7903,7 @@ async function allocateBestFitAndCreateZone(
         nameservers: [],
         ns_deadline_at: null,
         workers_dev_url: workersDevUrl,
-        live_url: workersDevUrl,
+        live_url: publicUrl,
       };
     }
 
@@ -6226,21 +7918,29 @@ async function allocateBestFitAndCreateZone(
            buyer_domain = COALESCE(buyer_domain, domain_normalized),
            workers_dev = 1,
            workers_dev_url = ?4,
-           client_worker_name = COALESCE(client_worker_name, ?5),
-           client_d1_name = COALESCE(client_d1_name, ?6),
-           ns_deadline_at = ?7,
-           expires_at = ?8,
-           payment_verified_at = ?9,
-           payment_verified_by = ?10,
+           branded_subdomain = COALESCE(?5, branded_subdomain),
+           cf_dns_record_id = COALESCE(?6, cf_dns_record_id),
+           subdomain_dns_status = COALESCE(?7, subdomain_dns_status),
+           subdomain_dns_error = ?8,
+           client_worker_name = COALESCE(client_worker_name, ?9),
+           client_d1_name = COALESCE(client_d1_name, ?10),
+           ns_deadline_at = ?11,
+           expires_at = ?12,
+           payment_verified_at = ?13,
+           payment_verified_by = ?14,
            status = 'awaiting_ns',
-           updated_at = ?9
-       WHERE id = ?11`
+           updated_at = ?13
+       WHERE id = ?15`
     )
       .bind(
         account.id,
         zone.zoneId,
         JSON.stringify(zone.nameservers),
         workersDevUrl,
+        brandedSubdomain,
+        cfDnsRecordId,
+        subdomainDnsStatus,
+        subdomainDnsError,
         workerName,
         d1Name,
         deadlineAt,
@@ -6263,7 +7963,7 @@ async function allocateBestFitAndCreateZone(
       deployment.id,
       'info',
       'dns',
-      `Zone created (${zone.zoneId}). Awaiting buyer Nameserver update before ${deadlineAt}.`,
+      `Zone created (${zone.zoneId}). Awaiting buyer Nameserver update before ${deadlineAt}.${brandedSubdomain ? ` Branded staging subdomain active at https://${brandedSubdomain}.` : ''}`,
       { nameservers: zone.nameservers.join(',') }
     );
 
@@ -6275,7 +7975,7 @@ async function allocateBestFitAndCreateZone(
       nameservers: zone.nameservers,
       ns_deadline_at: deadlineAt,
       workers_dev_url: workersDevUrl,
-      live_url: null,
+      live_url: brandedSubdomain ? `https://${brandedSubdomain}` : null,
     };
   } catch (err) {
     // Roll back reserved capacity if Cloudflare zone creation fails
@@ -6640,6 +8340,253 @@ app.post('/api/admin/fleet/upgrade', verifyAdminAuth, async (c: AppContext) => {
   }
 
   return c.json({ ok: true, queued_count: targets.length, results });
+});
+
+// POST /api/admin/central-update/push — One-Click Central Update Push to reseller/child hosts
+// Preserves each host's isolated D1 database (client_d1_id), Master R2 prefix, and worker secrets.
+app.post('/api/admin/central-update/push', verifyAdminAuth, async (c: AppContext) => {
+  await ensureSchema(c.env.MASTER_DB);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    project_id?: string;
+    deployment_ids?: string[];
+    force_all?: boolean;
+    release_tag?: string | null;
+    reason?: string;
+  };
+
+  const projectFilter =
+    typeof body.project_id === 'string' && body.project_id.trim() && body.project_id !== 'all'
+      ? body.project_id.trim()
+      : null;
+  const forceAll = Boolean(body.force_all);
+  const releaseTagOverride =
+    typeof body.release_tag === 'string' && body.release_tag.trim() ? body.release_tag.trim() : null;
+  const requestedIds = Array.isArray(body.deployment_ids)
+    ? new Set(body.deployment_ids.map((id) => String(id).trim()).filter(Boolean))
+    : null;
+  const pushReason = (body.reason ?? '').trim() || 'One-Click Central Update Push';
+
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT d.id, d.domain_normalized, d.project_id, d.deployed_version, d.client_d1_id,
+            d.client_worker_name, d.status, d.release_tag,
+            p.name AS project_name, p.bundle_version,
+            a.label AS cf_account_label
+     FROM deployments d
+     JOIN catalog_projects p ON p.id = d.project_id
+     LEFT JOIN cf_accounts a ON (a.id = d.cf_account_id OR a.cf_account_id = d.cf_account_id)
+     WHERE d.cf_account_id IS NOT NULL
+       AND d.status IN ('live', 'suspended')
+       AND (?1 IS NULL OR d.project_id = ?1)
+     ORDER BY d.updated_at DESC`
+  )
+    .bind(projectFilter)
+    .all<{
+      id: string;
+      domain_normalized: string;
+      project_id: string;
+      deployed_version: string | null;
+      client_d1_id: string | null;
+      client_worker_name: string | null;
+      status: string;
+      release_tag: string | null;
+      project_name: string;
+      bundle_version: string;
+      cf_account_label: string | null;
+    }>();
+
+  const targets = rows.results.filter((r) => {
+    if (requestedIds && requestedIds.size > 0) {
+      return requestedIds.has(r.id);
+    }
+    if (forceAll) return true;
+    return isUpgradeAvailable(r.deployed_version, r.bundle_version);
+  });
+
+  const results: Array<{
+    deploymentId: string;
+    domain: string;
+    projectName: string;
+    cfAccountLabel: string | null;
+    workerName: string | null;
+    preservedD1Id: string | null;
+    fromVersion: string;
+    toVersion: string;
+    state: 'updating' | 'failed';
+    message: string;
+  }> = [];
+
+  let dispatchedCount = 0;
+  let failedCount = 0;
+
+  for (const item of targets) {
+    try {
+      await dispatchDeploymentJob(
+        c,
+        item.id,
+        `${pushReason} (preserving D1 DB & worker secrets)`,
+        {
+          targetStatus: 'updating',
+          d1DatabaseId: item.client_d1_id,
+          releaseTag: releaseTagOverride ?? item.release_tag ?? null,
+        }
+      );
+      dispatchedCount++;
+      results.push({
+        deploymentId: item.id,
+        domain: item.domain_normalized,
+        projectName: item.project_name,
+        cfAccountLabel: item.cf_account_label,
+        workerName: item.client_worker_name,
+        preservedD1Id: item.client_d1_id,
+        fromVersion: item.deployed_version ?? '0.0.0',
+        toVersion: releaseTagOverride || item.bundle_version,
+        state: 'updating',
+        message: `Dispatched safely to ${item.cf_account_label ?? 'assigned pool'} (D1 & secrets preserved).`,
+      });
+    } catch (err) {
+      failedCount++;
+      results.push({
+        deploymentId: item.id,
+        domain: item.domain_normalized,
+        projectName: item.project_name,
+        cfAccountLabel: item.cf_account_label,
+        workerName: item.client_worker_name,
+        preservedD1Id: item.client_d1_id,
+        fromVersion: item.deployed_version ?? '0.0.0',
+        toVersion: releaseTagOverride || item.bundle_version,
+        state: 'failed',
+        message: err instanceof Error ? err.message : 'Central update dispatch failed.',
+      });
+    }
+  }
+
+  return c.json({
+    ok: true,
+    queued_count: targets.length,
+    dispatched_count: dispatchedCount,
+    failed_count: failedCount,
+    preserves_database: true,
+    preserves_secrets: true,
+    results,
+  });
+});
+
+// POST /api/admin/deployments/:id/check-domain-ssl — Admin trigger for Cloudflare DNS & SSL verification
+app.post('/api/admin/deployments/:id/check-domain-ssl', verifyAdminAuth, async (c: AppContext) => {
+  const deploymentId = (c.req.param('id') ?? '').trim();
+  if (!deploymentId) return c.json({ ok: false, error: 'Deployment ID is required.' }, 400);
+  return verifyDeploymentDomainAndSsl(c, deploymentId, 'admin');
+});
+
+// GET /api/admin/usage — Admin overview of all reseller host resource usage & quota alerts
+app.get('/api/admin/usage', verifyAdminAuth, async (c: AppContext) => {
+  await ensureSchema(c.env.MASTER_DB);
+  const periods = getCurrentPeriodKeys();
+  const deps = await c.env.MASTER_DB.prepare(
+    `SELECT id, domain, capacity_weight FROM deployments ORDER BY created_at DESC LIMIT 200`
+  ).all<{ id: string; domain: string; capacity_weight: number }>();
+
+  const metricsRows = await c.env.MASTER_DB.prepare(
+    `SELECT deployment_id, period_key, period_type, api_requests, bandwidth_mb,
+            topup_count, quota_requests, quota_bandwidth_mb, quota_topups, updated_at
+     FROM reseller_usage_metrics
+     WHERE (period_type = 'daily' AND period_key = ?1)
+        OR (period_type = 'monthly' AND period_key = ?2)`
+  )
+    .bind(periods.daily, periods.monthly)
+    .all<{
+      deployment_id: string;
+      period_key: string;
+      period_type: 'daily' | 'monthly';
+      api_requests: number;
+      bandwidth_mb: number;
+      topup_count: number;
+      quota_requests: number;
+      quota_bandwidth_mb: number;
+      quota_topups: number;
+      updated_at: string;
+    }>();
+
+  const dailyMap = new Map<string, (typeof metricsRows.results)[number]>();
+  const monthlyMap = new Map<string, (typeof metricsRows.results)[number]>();
+  for (const r of metricsRows.results) {
+    if (r.period_type === 'daily') dailyMap.set(r.deployment_id, r);
+    if (r.period_type === 'monthly') monthlyMap.set(r.deployment_id, r);
+  }
+
+  const usage = deps.results.map((dep) => ({
+    deployment_id: dep.id,
+    domain: dep.domain,
+    daily: buildUsageBucket(periods.daily, 'daily', dep.capacity_weight || 20, dailyMap.get(dep.id)),
+    monthly: buildUsageBucket(periods.monthly, 'monthly', dep.capacity_weight || 20, monthlyMap.get(dep.id)),
+  }));
+
+  return c.json({ ok: true, periods, usage });
+});
+
+// POST /api/admin/deployments/:id/usage — Admin record usage increment or update quotas
+app.post('/api/admin/deployments/:id/usage', verifyAdminAuth, async (c: AppContext) => {
+  await ensureSchema(c.env.MASTER_DB);
+  const deploymentId = (c.req.param('id') ?? '').trim();
+  if (!deploymentId) return c.json({ ok: false, error: 'Deployment ID is required.' }, 400);
+
+  const dep = await c.env.MASTER_DB.prepare(
+    `SELECT id, capacity_weight FROM deployments WHERE id = ?1 LIMIT 1`
+  )
+    .bind(deploymentId)
+    .first<{ id: string; capacity_weight: number }>();
+  if (!dep) return c.json({ ok: false, error: 'Deployment not found.' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    api_requests?: number;
+    bandwidth_mb?: number;
+    topup_count?: number;
+    quota_requests?: number;
+    quota_bandwidth_mb?: number;
+    quota_topups?: number;
+  };
+
+  await incrementResellerUsage(c.env.MASTER_DB, dep.id, dep.capacity_weight || 20, {
+    api_requests: body.api_requests ?? 0,
+    bandwidth_mb: body.bandwidth_mb ?? 0,
+    topup_count: body.topup_count ?? 0,
+  });
+
+  if (
+    body.quota_requests !== undefined ||
+    body.quota_bandwidth_mb !== undefined ||
+    body.quota_topups !== undefined
+  ) {
+    const periods = getCurrentPeriodKeys();
+    const defaults = getDefaultQuotasForWeight(dep.capacity_weight || 20, 'monthly');
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO reseller_usage_metrics (
+         id, deployment_id, period_key, period_type,
+         api_requests, bandwidth_mb, topup_count,
+         quota_requests, quota_bandwidth_mb, quota_topups, updated_at
+       ) VALUES (?1, ?2, ?3, 'monthly', 0, 0, 0, ?4, ?5, ?6, ?7)
+       ON CONFLICT(deployment_id, period_key, period_type) DO UPDATE SET
+         quota_requests = COALESCE(?8, reseller_usage_metrics.quota_requests),
+         quota_bandwidth_mb = COALESCE(?9, reseller_usage_metrics.quota_bandwidth_mb),
+         quota_topups = COALESCE(?10, reseller_usage_metrics.quota_topups),
+         updated_at = ?7`
+    )
+      .bind(
+        newId('usg'),
+        dep.id,
+        periods.monthly,
+        body.quota_requests ?? defaults.quota_requests,
+        body.quota_bandwidth_mb ?? defaults.quota_bandwidth_mb,
+        body.quota_topups ?? defaults.quota_topups,
+        nowIso(),
+        body.quota_requests ?? null,
+        body.quota_bandwidth_mb ?? null,
+        body.quota_topups ?? null
+      )
+      .run();
+  }
+
+  return c.json({ ok: true, deployment_id: dep.id });
 });
 
 // POST /api/admin/deployments/:id/push-update — Admin-only single-site update trigger (preserves D1 DB)
@@ -7380,7 +9327,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
 
     if (deploymentId.startsWith('demo_')) {
       const demoJob = await c.env.MASTER_DB.prepare(
-        `SELECT id, project_id, workers_dev_url, job_token_hash, job_token_expires
+        `SELECT id, project_id, workers_dev_url, branded_subdomain, cf_dns_record_id, job_token_hash, job_token_expires
          FROM demo_deployments WHERE id = ?1 LIMIT 1`
       )
         .bind(deploymentId)
@@ -7388,6 +9335,8 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
           id: string;
           project_id: string;
           workers_dev_url: string;
+          branded_subdomain: string | null;
+          cf_dns_record_id: string | null;
           job_token_hash: string | null;
           job_token_expires: string | null;
         }>();
@@ -7403,10 +9352,13 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       }
 
       const ts = nowIso();
-      const finalDemoUrl =
+      const resolvedWorkerUrl =
         body.live_url && safeHttpsUrl(body.live_url)
           ? safeHttpsUrl(body.live_url)!
           : demoJob.workers_dev_url;
+      const finalDemoUrl = demoJob.branded_subdomain
+        ? `https://${demoJob.branded_subdomain}`
+        : resolvedWorkerUrl;
 
       if (isSucceeded) {
         await c.env.MASTER_DB.batch([
@@ -7417,6 +9369,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
                  client_d1_name = COALESCE(?2, client_d1_name),
                  client_worker_name = COALESCE(?3, client_worker_name),
                  workers_dev_url = ?4,
+                 subdomain_dns_status = CASE WHEN cf_dns_record_id IS NOT NULL THEN 'live_ssl_active' ELSE subdomain_dns_status END,
                  job_token_hash = NULL,
                  last_error = NULL,
                  updated_at = ?5
@@ -7425,7 +9378,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
             resolvedD1Id,
             resolvedD1Name,
             resolvedWorkerName,
-            finalDemoUrl,
+            resolvedWorkerUrl,
             ts,
             demoJob.id
           ),
@@ -7447,7 +9400,8 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
     }
 
     const dep = await c.env.MASTER_DB.prepare(
-      `SELECT id, job_token_hash, job_token_expires, domain_normalized FROM deployments WHERE id = ?1 LIMIT 1`
+      `SELECT id, job_token_hash, job_token_expires, domain_normalized, buyer_domain, branded_subdomain, cf_dns_record_id
+       FROM deployments WHERE id = ?1 LIMIT 1`
     )
       .bind(deploymentId)
       .first<{
@@ -7455,6 +9409,9 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
         job_token_hash: string | null;
         job_token_expires: string | null;
         domain_normalized: string;
+        buyer_domain: string | null;
+        branded_subdomain: string | null;
+        cf_dns_record_id: string | null;
       }>();
 
     if (!dep) {
@@ -7468,9 +9425,11 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
     }
 
     const safeLiveUrl =
-      body.live_url && body.live_url.startsWith('https://')
-        ? body.live_url
-        : `https://${dep.domain_normalized}`;
+      dep.branded_subdomain && !dep.buyer_domain
+        ? `https://${dep.branded_subdomain}`
+        : body.live_url && body.live_url.startsWith('https://')
+          ? body.live_url
+          : `https://${dep.domain_normalized}`;
     const safeAdminSetupUrl =
       body.admin_setup_url && body.admin_setup_url.startsWith('https://')
         ? body.admin_setup_url
@@ -7486,6 +9445,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
              client_worker_name = COALESCE(?3, client_worker_name),
              deployed_version = COALESCE(?4, deployed_version),
              live_url = ?5,
+             subdomain_dns_status = CASE WHEN cf_dns_record_id IS NOT NULL THEN 'live_ssl_active' ELSE subdomain_dns_status END,
              admin_setup_url = COALESCE(?6, admin_setup_url),
              github_run_url = COALESCE(?7, github_run_url),
              job_token_hash = NULL,
@@ -7542,9 +9502,16 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
 async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
   cleanedZones: number;
   suspendedExpired: number;
+  checkedSslCount: number;
+  cleanedSubdomainRecords: number;
 }> {
   if (!env.MASTER_DB) {
-    return { cleanedZones: 0, suspendedExpired: 0 };
+    return {
+      cleanedZones: 0,
+      suspendedExpired: 0,
+      checkedSslCount: 0,
+      cleanedSubdomainRecords: 0,
+    };
   }
   await ensureSchema(env.MASTER_DB);
 
@@ -7639,7 +9606,138 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
     suspendedExpired++;
   }
 
-  return { cleanedZones, suspendedExpired };
+  // Task 3: Periodic Automated Custom Domain & SSL Checker sweep
+  let checkedSslCount = 0;
+  try {
+    const customDomainSites = await env.MASTER_DB.prepare(
+      `SELECT d.id, d.domain_normalized, d.buyer_domain, d.cf_zone_id, a.api_token_enc
+       FROM deployments d
+       JOIN cf_accounts a ON (a.id = d.cf_account_id OR a.cf_account_id = d.cf_account_id)
+       WHERE d.cf_zone_id IS NOT NULL
+         AND d.status IN ('awaiting_ns', 'provisioning', 'live')
+       ORDER BY COALESCE(d.ssl_last_checked_at, '') ASC
+       LIMIT 15`
+    ).all<{
+      id: string;
+      domain_normalized: string;
+      buyer_domain: string | null;
+      cf_zone_id: string;
+      api_token_enc: string;
+    }>();
+
+    if (customDomainSites.results.length > 0) {
+      const encKey = await resolveEncryptionSecret(env);
+      for (const site of customDomainSites.results) {
+        try {
+          const rawToken = (await decryptToken(site.api_token_enc, encKey)).trim();
+          if (!rawToken) continue;
+          const result = await checkZoneDnsAndSslStatus(
+            rawToken,
+            site.cf_zone_id,
+            site.buyer_domain || site.domain_normalized
+          );
+          const sslDbState =
+            result.badge === 'Active & SSL Ready'
+              ? 'active_ssl_ready'
+              : result.badge === 'Checking...'
+                ? 'checking'
+                : 'cname_ns_error';
+          await env.MASTER_DB.prepare(
+            `UPDATE deployments
+             SET ssl_status = ?1,
+                 ssl_last_checked_at = ?2,
+                 ssl_detail = ?3,
+                 ns_verified_at = CASE WHEN ?4 = 1 THEN COALESCE(ns_verified_at, ?2) ELSE ns_verified_at END,
+                 updated_at = ?2
+             WHERE id = ?5`
+          )
+            .bind(sslDbState, ts, result.detail.slice(0, 500), result.zoneActive ? 1 : 0, site.id)
+            .run();
+          checkedSslCount++;
+        } catch {
+          // Non-fatal single-site SSL check failure during cron sweep
+        }
+      }
+    }
+  } catch {
+    // Non-fatal periodic SSL sweep error
+  }
+
+  // Task 4: Automated Cloudflare DNS cleanup for expired demo hosts & cancelled reseller subdomains
+  let cleanedSubdomainRecords = 0;
+  try {
+    const expiredDemos = await env.MASTER_DB.prepare(
+      `SELECT id, branded_subdomain, cf_dns_record_id
+       FROM demo_deployments
+       WHERE expires_at IS NOT NULL
+         AND expires_at <= ?1
+         AND cf_dns_record_id IS NOT NULL
+       LIMIT 25`
+    )
+      .bind(ts)
+      .all<{ id: string; branded_subdomain: string | null; cf_dns_record_id: string }>();
+
+    for (const demo of expiredDemos.results) {
+      try {
+        const res = await cleanupAutomatedSubdomainDnsRecord(env, demo.cf_dns_record_id);
+        if (res.deleted) {
+          await env.MASTER_DB.prepare(
+            `UPDATE demo_deployments
+             SET status = 'expired',
+                 cf_dns_record_id = NULL,
+                 subdomain_dns_status = 'dns_error',
+                 subdomain_dns_error = 'Demo host expired and Cloudflare CNAME record was cleaned up.',
+                 updated_at = ?1
+             WHERE id = ?2`
+          )
+            .bind(ts, demo.id)
+            .run();
+          cleanedSubdomainRecords++;
+        }
+      } catch {
+        // Non-fatal single demo DNS cleanup failure
+      }
+    }
+
+    const cancelledSubs = await env.MASTER_DB.prepare(
+      `SELECT id, branded_subdomain, cf_dns_record_id
+       FROM deployments
+       WHERE status = 'cancelled_ns_expired'
+         AND cf_dns_record_id IS NOT NULL
+       LIMIT 25`
+    ).all<{ id: string; branded_subdomain: string | null; cf_dns_record_id: string }>();
+
+    for (const dep of cancelledSubs.results) {
+      try {
+        const res = await cleanupAutomatedSubdomainDnsRecord(env, dep.cf_dns_record_id);
+        if (res.deleted) {
+          await env.MASTER_DB.prepare(
+            `UPDATE deployments
+             SET cf_dns_record_id = NULL,
+                 subdomain_dns_status = 'dns_error',
+                 updated_at = ?1
+             WHERE id = ?2`
+          )
+            .bind(ts, dep.id)
+            .run();
+          await writeLog(
+            env,
+            dep.id,
+            'warn',
+            'cron',
+            `Cleaned up orphaned Cloudflare DNS CNAME record (${dep.cf_dns_record_id}) for ${dep.branded_subdomain ?? dep.id}.`
+          );
+          cleanedSubdomainRecords++;
+        }
+      } catch {
+        // Non-fatal single deployment DNS cleanup failure
+      }
+    }
+  } catch {
+    // Non-fatal subdomain cleanup task error
+  }
+
+  return { cleanedZones, suspendedExpired, checkedSslCount, cleanedSubdomainRecords };
 }
 
 // ===========================================================================

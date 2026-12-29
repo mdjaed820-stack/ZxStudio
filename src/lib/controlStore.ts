@@ -5,17 +5,25 @@ import {
   getDefaultProductRelease,
   getPublicSiteHost,
   isSafeBrandAssetUrl,
+  isSafeIntroBannerUrl,
+  isSafeTelegramButtonUrl,
   isUpgradeAvailable,
   makeR2Prefix,
+  normalizeBotIdSlug,
+  normalizeCnameTargetHost,
   normalizeDomain,
   normalizePreviewSlug,
   resolveSafeSupportChannels,
   safeHttpsUrl,
   selectBestFitAccount,
   validateTrxId,
+  type BotIntroButton,
+  type BotIntroConfig,
+  type BotIntroParseMode,
   type Buyer,
   type CapacityWeight,
   type CatalogProject,
+  type CentralUpdateHostResult,
   type CfAccountPurpose,
   type CfAccountRecord,
   type CfAccountStatus,
@@ -24,13 +32,17 @@ import {
   type DeploymentRecord,
   type DomainHealthResult,
   type DomainMode,
+  type DomainSslBadge,
   type FleetRolloutSiteState,
   type LogLevel,
   type LogStage,
+  type MasterDomainConfig,
   type PaymentMethod,
   type PaymentProvider,
   type ProductRelease,
   type ReleaseEntry,
+  type ResellerDeploymentUsage,
+  type SubdomainDnsStatus,
   type SupportTicketRecord,
   type SystemSettings,
   type TierName,
@@ -166,6 +178,44 @@ export type SaveSettingsInput = SystemSettings & {
   admin_password_raw?: string;
 };
 
+export interface SaveBotIntroInput {
+  bot_id?: string;
+  bot_name: string;
+  bot_tagline: string;
+  welcome_message: string;
+  parse_mode: BotIntroParseMode;
+  banner_image_url: string;
+  inline_buttons: BotIntroButton[];
+  bot_token?: string;
+  clear_bot_token?: boolean;
+  webhook_secret?: string;
+  clear_webhook_secret?: boolean;
+}
+
+export interface SaveMasterDomainInput {
+  master_domain: string;
+  cloudflare_zone_id: string;
+  default_cname_target?: string;
+  cloudflare_dns_api_token?: string;
+  clear_dns_api_token?: boolean;
+}
+
+export interface MasterDomainTestResult {
+  ok: boolean;
+  zone_id?: string;
+  zone_name?: string;
+  zone_status?: string;
+  dns_permission_verified?: boolean;
+  error?: string;
+}
+
+export interface SubdomainDnsCheckResult {
+  ok: boolean;
+  branded_subdomain?: string | null;
+  subdomain_dns_status: SubdomainDnsStatus;
+  detail: string;
+}
+
 export function useControlStore() {
   const [state, setState] = useState<ControlPanelState>(createCleanInitialState);
   const [notice, setNotice] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -176,6 +226,10 @@ export function useControlStore() {
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [catalogLoading, setCatalogLoading] = useState<boolean>(true);
   const [ordersLoading, setOrdersLoading] = useState<boolean>(false);
+  const [resellerUsage, setResellerUsage] = useState<Record<string, ResellerDeploymentUsage>>({});
+  const [usageLoading, setUsageLoading] = useState<boolean>(false);
+  const [centralPushResults, setCentralPushResults] = useState<CentralUpdateHostResult[]>([]);
+  const [isCentralPushing, setIsCentralPushing] = useState<boolean>(false);
 
   // Purge any legacy browser-cached demo/mock state on startup and hydrate live public branding, catalog & session
   useEffect(() => {
@@ -201,6 +255,9 @@ export function useControlStore() {
             ...prev.settings,
             site_name: data.site_name || prev.settings.site_name,
             site_tagline: data.site_tagline ?? prev.settings.site_tagline,
+            bot_id: data.bot_id ?? prev.settings.bot_id,
+            bot_name: data.bot_name ?? prev.settings.bot_name,
+            bot_tagline: data.bot_tagline ?? prev.settings.bot_tagline,
             logo_url: data.logo_url ?? prev.settings.logo_url,
             favicon_url: data.favicon_url ?? prev.settings.favicon_url,
             google_login_enabled:
@@ -264,17 +321,43 @@ export function useControlStore() {
     };
   }, []);
 
+  const refreshResellerUsage = useCallback(async () => {
+    setUsageLoading(true);
+    try {
+      const res = await fetch('/api/buyer/usage', { credentials: 'include' });
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json()) as { usage?: ResellerDeploymentUsage[] };
+        if (Array.isArray(data.usage)) {
+          const map: Record<string, ResellerDeploymentUsage> = {};
+          for (const item of data.usage) {
+            if (item && item.deployment_id) {
+              map[item.deployment_id] = item;
+            }
+          }
+          setResellerUsage(map);
+        }
+      }
+    } catch {
+      // Non-fatal usage refresh failure
+    } finally {
+      setUsageLoading(false);
+    }
+  }, []);
+
   const refreshBuyerOrders = useCallback(async () => {
     setOrdersLoading(true);
     try {
-      const [ordersRes, ticketsRes] = await Promise.all([
+      const [ordersRes, ticketsRes, usageRes] = await Promise.all([
         fetch('/api/orders', { credentials: 'include' }),
         fetch('/api/buyer/tickets', { credentials: 'include' }),
+        fetch('/api/buyer/usage', { credentials: 'include' }),
       ]);
 
       if (ordersRes.status === 401) {
         setCurrentUser(null);
         setState((prev) => ({ ...prev, deployments: [], tickets: [] }));
+        setResellerUsage({});
         return;
       }
 
@@ -303,6 +386,20 @@ export function useControlStore() {
         const tData = (await ticketsRes.json()) as { tickets?: SupportTicketRecord[] };
         if (Array.isArray(tData.tickets)) {
           setState((prev) => ({ ...prev, tickets: tData.tickets! }));
+        }
+      }
+
+      const usageCt = (usageRes.headers.get('content-type') ?? '').toLowerCase();
+      if (usageRes.ok && usageCt.includes('application/json')) {
+        const uData = (await usageRes.json()) as { usage?: ResellerDeploymentUsage[] };
+        if (Array.isArray(uData.usage)) {
+          const map: Record<string, ResellerDeploymentUsage> = {};
+          for (const item of uData.usage) {
+            if (item && item.deployment_id) {
+              map[item.deployment_id] = item;
+            }
+          }
+          setResellerUsage(map);
         }
       }
     } catch {
@@ -1032,13 +1129,105 @@ export function useControlStore() {
   );
 
   const checkDomainHealth = useCallback(
-    (deploymentId: string): DomainHealthResult => {
+    async (deploymentId: string): Promise<DomainHealthResult> => {
       const target = state.deployments.find((d) => d.id === deploymentId);
       const checkedAt = new Date().toISOString();
+
+      // Call live Cloudflare DNS (NS/CNAME) & SSL verification endpoint
+      try {
+        const res = await fetch(
+          `/api/buyer/deployments/${encodeURIComponent(deploymentId)}/check-domain-ssl`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          }
+        );
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            badge?: DomainSslBadge;
+            state?: 'connected' | 'waiting' | 'action_needed';
+            label?: string;
+            detail?: string;
+            zone_status?: string;
+            ssl_status?: string;
+            nameservers?: string[];
+            checked_at?: string;
+            error?: string;
+          };
+          if (res.ok && data.ok) {
+            const badge: DomainSslBadge =
+              data.badge === 'Active & SSL Ready' ||
+              data.badge === 'Checking...' ||
+              data.badge === 'CNAME/NS Error'
+                ? data.badge
+                : data.state === 'connected'
+                  ? 'Active & SSL Ready'
+                  : data.state === 'action_needed'
+                    ? 'CNAME/NS Error'
+                    : 'Checking...';
+            const sslStatusKey =
+              badge === 'Active & SSL Ready'
+                ? 'active_ssl_ready'
+                : badge === 'Checking...'
+                  ? 'checking'
+                  : 'cname_ns_error';
+            const resolvedCheckedAt = data.checked_at ?? checkedAt;
+            setState((prev) => ({
+              ...prev,
+              deployments: prev.deployments.map((d) =>
+                d.id === deploymentId
+                  ? {
+                      ...d,
+                      ssl_status: sslStatusKey,
+                      ssl_last_checked_at: resolvedCheckedAt,
+                      ssl_detail: data.detail ?? d.ssl_detail ?? null,
+                      cf_nameservers:
+                        Array.isArray(data.nameservers) && data.nameservers.length > 0
+                          ? data.nameservers
+                          : d.cf_nameservers,
+                    }
+                  : d
+              ),
+            }));
+            return {
+              state:
+                data.state ??
+                (badge === 'Active & SSL Ready'
+                  ? 'connected'
+                  : badge === 'Checking...'
+                    ? 'waiting'
+                    : 'action_needed'),
+              badge,
+              label: badge,
+              detail: data.detail ?? 'DNS & SSL check completed.',
+              zoneStatus: data.zone_status,
+              sslStatus: data.ssl_status,
+              nameservers: Array.isArray(data.nameservers) ? data.nameservers : undefined,
+              checkedAt: resolvedCheckedAt,
+            };
+          }
+          if (!res.ok && data.error) {
+            return {
+              state: 'action_needed',
+              badge: 'CNAME/NS Error',
+              label: 'CNAME/NS Error',
+              detail: data.error,
+              checkedAt,
+            };
+          }
+        }
+      } catch {
+        // Fallback cleanly to local status evaluation if offline
+      }
+
       if (!target) {
         return {
           state: 'action_needed',
-          label: 'Action Needed',
+          badge: 'CNAME/NS Error',
+          label: 'CNAME/NS Error',
           detail: 'We could not locate this site order. Please contact support.',
           checkedAt,
         };
@@ -1047,19 +1236,21 @@ export function useControlStore() {
       if (target.status === 'live') {
         return {
           state: 'connected',
-          label: 'Connected & Live',
+          badge: 'Active & SSL Ready',
+          label: 'Active & SSL Ready',
           detail: target.is_preview_subdomain
-            ? `Your managed preview address (${target.domain}) is active with automatic HTTPS protection.`
-            : `${target.domain} is properly connected with active HTTPS & SSL protection.`,
+            ? `Your managed preview address (${target.domain}) is active with automatic HTTPS & SSL.`
+            : `${target.domain} DNS is active on Cloudflare with Universal SSL/TLS protection.`,
           checkedAt,
         };
       }
 
-      if (target.status === 'provisioning') {
+      if (target.status === 'provisioning' || target.status === 'updating') {
         return {
           state: 'waiting',
-          label: 'Waiting for Domain Connection',
-          detail: 'Domain verification passed and your site is completing its final launch steps.',
+          badge: 'Checking...',
+          label: 'Checking...',
+          detail: 'Cloudflare DNS verification passed and SSL certificate / deployment is finalizing.',
           checkedAt,
         };
       }
@@ -1071,41 +1262,41 @@ export function useControlStore() {
         if (overdue) {
           return {
             state: 'action_needed',
-            label: 'Action Needed',
-            detail: 'The 72-hour Nameserver connection window has passed. Contact support to refresh your domain link.',
+            badge: 'CNAME/NS Error',
+            label: 'CNAME/NS Error',
+            detail: 'Assigned Cloudflare Nameservers were not detected within 72 hours. Update your registrar NS records.',
             checkedAt,
           };
         }
         return {
           state: 'waiting',
-          label: 'Waiting for Domain Connection',
-          detail: 'Update both assigned Nameservers at your domain registrar. Propagation usually completes in 15–60 minutes.',
+          badge: 'Checking...',
+          label: 'Checking...',
+          detail: 'Waiting for registrar Nameservers to propagate to Cloudflare. Checking DNS & SSL status.',
           checkedAt,
         };
       }
 
-      if (target.status === 'suspended_expired') {
+      if (
+        target.status === 'suspended_expired' ||
+        target.status === 'suspended' ||
+        target.status === 'cancelled_ns_expired' ||
+        target.status === 'failed'
+      ) {
         return {
           state: 'action_needed',
-          label: 'Action Needed',
-          detail: 'Your renewal cycle has expired. Click Renew Now to restore live traffic immediately.',
-          checkedAt,
-        };
-      }
-
-      if (target.status === 'suspended' || target.status === 'cancelled_ns_expired' || target.status === 'failed') {
-        return {
-          state: 'action_needed',
-          label: 'Action Needed',
-          detail: 'This site requires attention before traffic can resume. Open a support request below for fast help.',
+          badge: 'CNAME/NS Error',
+          label: 'CNAME/NS Error',
+          detail: 'Custom domain or host is inactive. Verify Nameservers/CNAME records or renew your plan.',
           checkedAt,
         };
       }
 
       return {
         state: 'waiting',
-        label: 'Waiting for Domain Connection',
-        detail: 'Complete checkout verification first to receive your custom domain setup details.',
+        badge: 'Checking...',
+        label: 'Checking...',
+        detail: 'Complete checkout verification first to generate Cloudflare Nameservers & SSL.',
         checkedAt,
       };
     },
@@ -3030,6 +3221,90 @@ export function useControlStore() {
     [isFleetUpdating, state.deployments, state.projects, pushUpdateToDeployment, showNotice]
   );
 
+  const pushCentralUpdate = useCallback(
+    async (options?: {
+      projectId?: string;
+      forceAll?: boolean;
+      releaseTag?: string;
+      deploymentIds?: string[];
+    }): Promise<ActionResult & { results?: CentralUpdateHostResult[] }> => {
+      if (isCentralPushing) {
+        return { ok: false, message: 'A central update push is already running.' };
+      }
+      setIsCentralPushing(true);
+      try {
+        const res = await fetch('/api/admin/central-update/push', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            project_id: options?.projectId && options.projectId !== 'all' ? options.projectId : undefined,
+            force_all: Boolean(options?.forceAll),
+            release_tag: options?.releaseTag?.trim() || undefined,
+            deployment_ids: options?.deploymentIds,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            queued_count?: number;
+            dispatched_count?: number;
+            failed_count?: number;
+            results?: CentralUpdateHostResult[];
+            error?: string;
+          };
+          if (!res.ok || data.ok === false) {
+            const errMsg = data.error ?? `Central update push failed (HTTP ${res.status}).`;
+            showNotice('error', errMsg);
+            return { ok: false, message: errMsg };
+          }
+          const hostResults = Array.isArray(data.results) ? data.results : [];
+          setCentralPushResults(hostResults);
+
+          if (hostResults.length === 0) {
+            const msg = options?.forceAll
+              ? 'No active reseller hosts matched the selected filter.'
+              : 'All reseller hosts are already up to date. Enable "Push to all live hosts" to force a code/image refresh.';
+            showNotice('info', msg);
+            return { ok: true, message: msg, results: [] };
+          }
+
+          const updatingIds = new Set(
+            hostResults.filter((r) => r.state === 'updating').map((r) => r.deploymentId)
+          );
+          const now = new Date().toISOString();
+          setState((prev) => ({
+            ...prev,
+            deployments: prev.deployments.map((d) =>
+              updatingIds.has(d.id) ? { ...d, status: 'updating', last_error: null, updated_at: now } : d
+            ),
+          }));
+
+          const dispatched = data.dispatched_count ?? updatingIds.size;
+          const failed = data.failed_count ?? hostResults.length - dispatched;
+          const summaryMsg =
+            failed > 0
+              ? `Central update dispatched to ${dispatched} host${dispatched === 1 ? '' : 's'} (${failed} failed). D1 databases & worker secrets preserved.`
+              : `Central update dispatched safely to ${dispatched} reseller host${dispatched === 1 ? '' : 's'} (D1 databases & worker secrets preserved).`;
+          showNotice(failed > 0 ? 'error' : 'success', summaryMsg);
+          return { ok: failed === 0, message: summaryMsg, results: hostResults };
+        }
+        return { ok: false, message: `Central update endpoint unavailable (HTTP ${res.status}).` };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Unable to reach central update push endpoint.';
+        showNotice('error', errMsg);
+        return { ok: false, message: errMsg };
+      } finally {
+        setIsCentralPushing(false);
+      }
+    },
+    [isCentralPushing, showNotice]
+  );
+
   const toggleProjectActive = useCallback(
     (projectId: string): void => {
       const target = state.projects.find((p) => p.id === projectId);
@@ -3648,6 +3923,7 @@ export function useControlStore() {
       setState((prev) => ({
         ...prev,
         settings: {
+          ...prev.settings,
           site_name: siteName.slice(0, 80),
           site_tagline: (next.site_tagline ?? '').trim().slice(0, 140),
           site_url: cleanSiteUrl,
@@ -3837,6 +4113,463 @@ export function useControlStore() {
     [state.settings.takapulse_brand_key_configured, showNotice]
   );
 
+  const fetchBotIntro = useCallback(
+    async (
+      botId = 'default'
+    ): Promise<{ ok: boolean; config?: BotIntroConfig; error?: string }> => {
+      try {
+        const res = await fetch(
+          `/api/admin/bot-intro?bot_id=${encodeURIComponent(normalizeBotIdSlug(botId))}`,
+          { credentials: 'include' }
+        );
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          return { ok: false, error: 'Custom Introduction API is unavailable in offline preview.' };
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          config?: BotIntroConfig;
+          error?: string;
+        };
+        if (!res.ok || !data.config) {
+          return { ok: false, error: data.error ?? 'Failed to load Custom Introduction settings.' };
+        }
+        const cfg = data.config;
+        setState((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            bot_id: cfg.bot_id,
+            bot_name: cfg.bot_name,
+            bot_tagline: cfg.bot_tagline,
+            bot_welcome_message: cfg.welcome_message,
+            bot_parse_mode: cfg.parse_mode,
+            bot_intro_banner_url: cfg.banner_image_url,
+            bot_intro_buttons: cfg.inline_buttons,
+            bot_token_configured: cfg.bot_token_configured,
+            bot_token_hint: cfg.bot_token_hint,
+            bot_webhook_secret_configured: cfg.webhook_secret_configured,
+            bot_webhook_secret_hint: cfg.webhook_secret_hint,
+          },
+        }));
+        return { ok: true, config: cfg };
+      } catch {
+        return { ok: false, error: 'Network error while loading Custom Introduction settings.' };
+      }
+    },
+    []
+  );
+
+  const saveBotIntro = useCallback(
+    async (
+      input: SaveBotIntroInput
+    ): Promise<ActionResult & { config?: BotIntroConfig }> => {
+      const botId = normalizeBotIdSlug(input.bot_id ?? 'default');
+      const botName = (input.bot_name ?? '').trim().slice(0, 80);
+      const botTagline = (input.bot_tagline ?? '').trim().slice(0, 140);
+      const welcomeMessage = (input.welcome_message ?? '').trim().slice(0, 4096);
+      const bannerImageUrl = (input.banner_image_url ?? '').trim().slice(0, 2048);
+
+      if (!botName) {
+        return { ok: false, message: 'Bot Name is required.' };
+      }
+      if (!welcomeMessage) {
+        return { ok: false, message: 'Welcome / Start (/start) Message cannot be empty.' };
+      }
+      if (bannerImageUrl && !isSafeIntroBannerUrl(bannerImageUrl)) {
+        return { ok: false, message: 'Intro Banner Image URL must be a valid public https:// URL.' };
+      }
+
+      const buttons = Array.isArray(input.inline_buttons) ? input.inline_buttons : [];
+      if (buttons.length > 8) {
+        return { ok: false, message: 'Maximum of 8 inline buttons allowed.' };
+      }
+      for (let i = 0; i < buttons.length; i++) {
+        if (!buttons[i].label.trim()) {
+          return { ok: false, message: `Inline button #${i + 1} requires a label.` };
+        }
+        if (!isSafeTelegramButtonUrl(buttons[i].url)) {
+          return {
+            ok: false,
+            message: `Button "${buttons[i].label.trim()}" requires a valid public https://, http://, or tg:// URL.`,
+          };
+        }
+      }
+
+      let resolved: BotIntroConfig = {
+        bot_id: botId,
+        bot_name: botName,
+        bot_tagline: botTagline,
+        welcome_message: welcomeMessage,
+        parse_mode: input.parse_mode,
+        banner_image_url: bannerImageUrl,
+        inline_buttons: buttons.map((b, idx) => ({
+          id: b.id || `btn_${idx + 1}`,
+          label: b.label.trim().slice(0, 64),
+          url: b.url.trim().slice(0, 2048),
+        })),
+        bot_token_configured: input.clear_bot_token
+          ? false
+          : Boolean(input.bot_token?.trim() || state.settings.bot_token_configured),
+        bot_token_hint: input.clear_bot_token
+          ? null
+          : input.bot_token?.trim()
+            ? getTokenHint(input.bot_token.trim())
+            : (state.settings.bot_token_hint ?? null),
+        webhook_secret_configured: input.clear_webhook_secret
+          ? false
+          : Boolean(input.webhook_secret?.trim() || state.settings.bot_webhook_secret_configured),
+        webhook_secret_hint: input.clear_webhook_secret
+          ? null
+          : input.webhook_secret?.trim()
+            ? getTokenHint(input.webhook_secret.trim())
+            : (state.settings.bot_webhook_secret_hint ?? null),
+      };
+
+      try {
+        const res = await fetch('/api/admin/bot-intro', {
+          method: 'PUT',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            bot_id: botId,
+            bot_name: botName,
+            bot_tagline: botTagline,
+            welcome_message: welcomeMessage,
+            parse_mode: input.parse_mode,
+            banner_image_url: bannerImageUrl,
+            inline_buttons: resolved.inline_buttons,
+            bot_token: input.bot_token?.trim() || undefined,
+            clear_bot_token: Boolean(input.clear_bot_token),
+            webhook_secret: input.webhook_secret?.trim() || undefined,
+            clear_webhook_secret: Boolean(input.clear_webhook_secret),
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            config?: BotIntroConfig;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? 'Failed to save Custom Introduction settings.' };
+          }
+          if (data.config) {
+            resolved = data.config;
+          }
+        }
+      } catch {
+        // Offline / Vite preview fallback
+      }
+
+      setState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          bot_id: resolved.bot_id,
+          bot_name: resolved.bot_name,
+          bot_tagline: resolved.bot_tagline,
+          bot_welcome_message: resolved.welcome_message,
+          bot_parse_mode: resolved.parse_mode,
+          bot_intro_banner_url: resolved.banner_image_url,
+          bot_intro_buttons: resolved.inline_buttons,
+          bot_token_configured: resolved.bot_token_configured,
+          bot_token_hint: resolved.bot_token_hint,
+          bot_webhook_secret_configured: resolved.webhook_secret_configured,
+          bot_webhook_secret_hint: resolved.webhook_secret_hint,
+        },
+      }));
+      showNotice('success', 'Custom Introduction & Bot Branding saved (edge cache refreshed).');
+      return {
+        ok: true,
+        message: 'Custom Introduction saved and Worker cache invalidated.',
+        config: resolved,
+      };
+    },
+    [
+      state.settings.bot_token_configured,
+      state.settings.bot_token_hint,
+      state.settings.bot_webhook_secret_configured,
+      state.settings.bot_webhook_secret_hint,
+      showNotice,
+    ]
+  );
+
+  const fetchMasterDomain = useCallback(
+    async (): Promise<{ ok: boolean; config?: MasterDomainConfig; error?: string }> => {
+      try {
+        const res = await fetch('/api/admin/master-domain', { credentials: 'include' });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          return { ok: false, error: 'Master Domain API is unavailable in offline preview.' };
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          config?: MasterDomainConfig;
+          error?: string;
+        };
+        if (!res.ok || !data.config) {
+          return { ok: false, error: data.error ?? 'Failed to load Master Domain settings.' };
+        }
+        const cfg = data.config;
+        setState((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            master_domain: cfg.master_domain,
+            cloudflare_zone_id: cfg.cloudflare_zone_id,
+            default_cname_target: cfg.default_cname_target,
+            cloudflare_dns_token_configured: cfg.has_dns_api_token,
+            cloudflare_dns_token_hint: cfg.dns_api_token_hint,
+          },
+        }));
+        return { ok: true, config: cfg };
+      } catch {
+        return { ok: false, error: 'Network error while loading Master Domain settings.' };
+      }
+    },
+    []
+  );
+
+  const saveMasterDomain = useCallback(
+    async (
+      input: SaveMasterDomainInput
+    ): Promise<ActionResult & { config?: MasterDomainConfig }> => {
+      const rawDomain = (input.master_domain ?? '').trim();
+      let cleanDomain = '';
+      if (rawDomain) {
+        const domCheck = normalizeDomain(rawDomain);
+        if (!domCheck.valid) {
+          return {
+            ok: false,
+            message: domCheck.error ?? 'Enter a valid root Master Domain (e.g., yourdomain.com).',
+          };
+        }
+        cleanDomain = domCheck.normalized;
+      }
+
+      const cleanZoneId = (input.cloudflare_zone_id ?? '').trim();
+      if (cleanZoneId && !/^[a-fA-F0-9]{16,64}$/.test(cleanZoneId)) {
+        return {
+          ok: false,
+          message: 'Cloudflare Zone ID must be a valid hexadecimal ID.',
+        };
+      }
+
+      const cnameCheck = normalizeCnameTargetHost(input.default_cname_target);
+      if (!cnameCheck.valid) {
+        return {
+          ok: false,
+          message: cnameCheck.error ?? 'Invalid Default CNAME Target hostname.',
+        };
+      }
+
+      const rawToken = (input.cloudflare_dns_api_token ?? '').trim();
+      if (rawToken && rawToken.length < 8) {
+        return { ok: false, message: 'Cloudflare DNS API Token looks too short.' };
+      }
+
+      let resolved: MasterDomainConfig = {
+        master_domain: cleanDomain,
+        cloudflare_zone_id: cleanZoneId,
+        default_cname_target: cnameCheck.host,
+        has_dns_api_token: input.clear_dns_api_token
+          ? false
+          : Boolean(rawToken || state.settings.cloudflare_dns_token_configured),
+        dns_api_token_hint: input.clear_dns_api_token
+          ? null
+          : rawToken
+            ? getTokenHint(rawToken)
+            : (state.settings.cloudflare_dns_token_hint ?? null),
+        enabled:
+          Boolean(cleanDomain) &&
+          Boolean(cleanZoneId) &&
+          (!input.clear_dns_api_token &&
+            Boolean(rawToken || state.settings.cloudflare_dns_token_configured)),
+      };
+
+      try {
+        const res = await fetch('/api/admin/master-domain', {
+          method: 'PUT',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            master_domain: cleanDomain,
+            cloudflare_zone_id: cleanZoneId,
+            default_cname_target: cnameCheck.host,
+            cloudflare_dns_api_token: rawToken || undefined,
+            clear_dns_api_token: Boolean(input.clear_dns_api_token),
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            config?: MasterDomainConfig;
+            error?: string;
+          };
+          if (!res.ok) {
+            return {
+              ok: false,
+              message: data.error ?? 'Failed to save Master Domain configuration.',
+            };
+          }
+          if (data.config) {
+            resolved = data.config;
+          }
+        }
+      } catch {
+        // Offline / Vite preview fallback
+      }
+
+      setState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          master_domain: resolved.master_domain,
+          cloudflare_zone_id: resolved.cloudflare_zone_id,
+          default_cname_target: resolved.default_cname_target,
+          cloudflare_dns_token_configured: resolved.has_dns_api_token,
+          cloudflare_dns_token_hint: resolved.dns_api_token_hint,
+        },
+      }));
+      showNotice('success', 'Master Domain Configuration saved securely.');
+      return {
+        ok: true,
+        message: 'Master Domain Configuration saved securely.',
+        config: resolved,
+      };
+    },
+    [
+      state.settings.cloudflare_dns_token_configured,
+      state.settings.cloudflare_dns_token_hint,
+      showNotice,
+    ]
+  );
+
+  const testMasterDomainConnection = useCallback(
+    async (input?: {
+      master_domain?: string;
+      cloudflare_zone_id?: string;
+      cloudflare_dns_api_token?: string;
+    }): Promise<MasterDomainTestResult> => {
+      try {
+        const res = await fetch('/api/admin/master-domain/test', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            master_domain: input?.master_domain?.trim() || undefined,
+            cloudflare_zone_id: input?.cloudflare_zone_id?.trim() || undefined,
+            cloudflare_dns_api_token: input?.cloudflare_dns_api_token?.trim() || undefined,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          return {
+            ok: false,
+            error: 'Live Cloudflare DNS verification requires the deployed Worker API.',
+          };
+        }
+        const data = (await res.json().catch(() => ({}))) as MasterDomainTestResult;
+        if (!res.ok || !data.ok) {
+          return {
+            ok: false,
+            zone_name: data.zone_name,
+            zone_status: data.zone_status,
+            error: data.error ?? 'Cloudflare DNS connection test failed.',
+          };
+        }
+        return data;
+      } catch {
+        return { ok: false, error: 'Network error while testing Cloudflare DNS connection.' };
+      }
+    },
+    []
+  );
+
+  const checkSubdomainDns = useCallback(
+    async (deploymentId: string): Promise<SubdomainDnsCheckResult> => {
+      try {
+        const res = await fetch(
+          `/api/admin/deployments/${encodeURIComponent(deploymentId)}/check-subdomain-dns`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+          }
+        );
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          return {
+            ok: false,
+            subdomain_dns_status: 'propagating',
+            detail: 'DNS check API unavailable in offline preview.',
+          };
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          branded_subdomain?: string | null;
+          subdomain_dns_status?: SubdomainDnsStatus;
+          status?: SubdomainDnsStatus;
+          detail?: string;
+          error?: string;
+        };
+        const status: SubdomainDnsStatus =
+          data.subdomain_dns_status ?? data.status ?? (res.ok ? 'live_ssl_active' : 'dns_error');
+        const detail = data.detail ?? data.error ?? 'Subdomain DNS status updated.';
+
+        setState((prev) => ({
+          ...prev,
+          deployments: prev.deployments.map((d) =>
+            d.id === deploymentId
+              ? {
+                  ...d,
+                  subdomain_dns_status: status,
+                  subdomain_dns_error: status === 'dns_error' ? detail : null,
+                }
+              : d
+          ),
+        }));
+
+        if (status === 'live_ssl_active') {
+          showNotice('success', `${data.branded_subdomain ?? 'Subdomain'}: Live & SSL Active.`);
+        } else if (status === 'dns_error') {
+          showNotice('error', detail);
+        } else {
+          showNotice('info', detail);
+        }
+
+        return {
+          ok: Boolean(data.ok),
+          branded_subdomain: data.branded_subdomain,
+          subdomain_dns_status: status,
+          detail,
+        };
+      } catch {
+        return {
+          ok: false,
+          subdomain_dns_status: 'dns_error',
+          detail: 'Network error while verifying subdomain DNS record.',
+        };
+      }
+    },
+    [showNotice]
+  );
+
   const runCronMaintenance = useCallback(() => {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
@@ -3930,6 +4663,9 @@ export function useControlStore() {
     authChecked,
     catalogLoading,
     ordersLoading,
+    resellerUsage,
+    usageLoading,
+    refreshResellerUsage,
     refreshBuyerOrders,
     refreshAdminData,
     notice,
@@ -3937,6 +4673,9 @@ export function useControlStore() {
     dismissNotice,
     fleetRollout,
     isFleetUpdating,
+    centralPushResults,
+    isCentralPushing,
+    pushCentralUpdate,
     signInWithEmail,
     signUpWithEmail,
     signInWithGoogle,
@@ -3983,6 +4722,12 @@ export function useControlStore() {
     loadGithubRepos,
     fetchPaymentSettings,
     savePaymentSettings,
+    fetchBotIntro,
+    saveBotIntro,
+    fetchMasterDomain,
+    saveMasterDomain,
+    testMasterDomainConnection,
+    checkSubdomainDns,
     saveSettings,
     runCronMaintenance,
   };

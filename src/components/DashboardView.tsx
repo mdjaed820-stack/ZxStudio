@@ -2,9 +2,9 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpCircle,
+  BarChart3,
   Check,
   CheckCircle2,
-  Clock,
   Copy,
   ExternalLink,
   Globe,
@@ -14,14 +14,16 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   estimateUsdtFromBdt,
   formatPaymentMethodLabel,
   getRenewalCountdown,
+  getSubdomainStatusBadge,
   isUpgradeAvailable,
   normalizeDomain,
   safeHttpsUrl,
@@ -29,7 +31,10 @@ import {
   type CatalogProject,
   type DeploymentRecord,
   type DomainHealthResult,
+  type DomainSslBadge,
   type PaymentMethod,
+  type ResellerDeploymentUsage,
+  type ResellerUsageBucket,
   type SupportTicketRecord,
   type SystemSettings,
 } from '../../lib/types';
@@ -50,6 +55,9 @@ interface DashboardViewProps {
   deployments: DeploymentRecord[];
   tickets: SupportTicketRecord[];
   settings: SystemSettings;
+  usageByDeployment?: Record<string, ResellerDeploymentUsage>;
+  usageLoading?: boolean;
+  onRefreshUsage?: () => Promise<void> | void;
   onSubmitTrxId: (
     deploymentId: string,
     method: PaymentMethod,
@@ -60,7 +68,7 @@ interface DashboardViewProps {
   onAttachCustomDomain: (deploymentId: string, customDomain: string) => ActionResult;
   onRemoveCustomDomain: (deploymentId: string) => ActionResult;
   onCompleteRenewal: (deploymentId: string, method?: PaymentMethod) => ActionResult;
-  onCheckDomainHealth: (deploymentId: string) => DomainHealthResult;
+  onCheckDomainHealth: (deploymentId: string) => Promise<DomainHealthResult> | DomainHealthResult;
   onRequestSiteUpdate?: (deploymentId: string) => Promise<ActionResult>;
   onCreateSupportTicket: (input: {
     deploymentId: string;
@@ -99,6 +107,64 @@ function getProgressIndex(status: DeploymentRecord['status']): number {
   }
 }
 
+function buildFallbackUsageBucket(
+  dep: DeploymentRecord,
+  periodType: 'daily' | 'monthly'
+): ResellerUsageBucket {
+  const iso = new Date().toISOString();
+  const periodKey = periodType === 'daily' ? iso.slice(0, 10) : iso.slice(0, 7);
+  const w = dep.capacity_weight || 20;
+  const isDed = w >= 100;
+  const isMed = w >= 50 && w < 100;
+  const quotaRequests = periodType === 'daily' ? (isDed ? 25000 : isMed ? 10000 : 5000) : isDed ? 500000 : isMed ? 200000 : 100000;
+  const quotaBandwidthMb = periodType === 'daily' ? (isDed ? 1024 : isMed ? 512 : 256) : isDed ? 25600 : isMed ? 10240 : 5120;
+  const quotaTopups = periodType === 'daily' ? (isDed ? 500 : isMed ? 200 : 100) : isDed ? 10000 : isMed ? 4000 : 2000;
+
+  return {
+    period_key: periodKey,
+    period_type: periodType,
+    api_requests: 0,
+    quota_requests: quotaRequests,
+    api_requests_pct: 0,
+    bandwidth_mb: 0,
+    quota_bandwidth_mb: quotaBandwidthMb,
+    bandwidth_pct: 0,
+    topup_count: 0,
+    quota_topups: quotaTopups,
+    topups_pct: 0,
+    overall_pct: 0,
+    alert_level: 'normal',
+    updated_at: dep.updated_at || iso,
+  };
+}
+
+function formatBandwidth(mb: number): string {
+  if (mb >= 1024) {
+    return `${(mb / 1024).toFixed(2)} GB`;
+  }
+  return `${mb.toFixed(mb >= 10 ? 0 : 1)} MB`;
+}
+
+function resolveHostSslBadge(
+  dep: DeploymentRecord,
+  isChecking: boolean,
+  liveHealth?: DomainHealthResult
+): DomainSslBadge {
+  if (isChecking) return 'Checking...';
+  if (liveHealth?.badge) return liveHealth.badge;
+  if (dep.ssl_status === 'active_ssl_ready') return 'Active & SSL Ready';
+  if (dep.ssl_status === 'cname_ns_error') return 'CNAME/NS Error';
+  if (dep.ssl_status === 'checking') return 'Checking...';
+  if (dep.status === 'live') return 'Active & SSL Ready';
+  if (dep.status === 'awaiting_ns' || dep.status === 'provisioning' || dep.status === 'updating') {
+    return 'Checking...';
+  }
+  if (dep.status === 'cancelled_ns_expired' || dep.status === 'failed') {
+    return 'CNAME/NS Error';
+  }
+  return 'Checking...';
+}
+
 export function DashboardView({
   currentUser,
   loading = false,
@@ -106,6 +172,9 @@ export function DashboardView({
   deployments,
   tickets,
   settings,
+  usageByDeployment = {},
+  usageLoading = false,
+  onRefreshUsage,
   onSubmitTrxId,
   onCompleteTakaPulse,
   onAttachCustomDomain,
@@ -119,6 +188,7 @@ export function DashboardView({
 }: DashboardViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
+  const [usagePeriod, setUsagePeriod] = useState<'monthly' | 'daily'>('monthly');
 
   const [copiedValue, setCopiedValue] = useState<string | null>(null);
   const [payingId, setPayingId] = useState<string | null>(null);
@@ -137,8 +207,11 @@ export function DashboardView({
   const [renewTargetId, setRenewTargetId] = useState<string | null>(null);
   const [renewMethod, setRenewMethod] = useState<PaymentMethod>('bkash');
 
-  // Domain Health Check state per order
+  // Automated Custom Domain & SSL Checker state per host
   const [healthResults, setHealthResults] = useState<Record<string, DomainHealthResult>>({});
+  const [checkingDnsIds, setCheckingDnsIds] = useState<Record<string, boolean>>({});
+  const checkFnRef = useRef(onCheckDomainHealth);
+  checkFnRef.current = onCheckDomainHealth;
 
   // Order-linked Support Ticket composer state
   const [supportOrderId, setSupportOrderId] = useState<string | null>(null);
@@ -148,6 +221,35 @@ export function DashboardView({
 
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const buyerOrders = deployments.filter((d) => d.buyer_id === currentUser.id);
+  const pendingSslIdsKey = buyerOrders
+    .filter(
+      (d) =>
+        Boolean(d.cf_zone_id) &&
+        (d.status === 'awaiting_ns' || d.status === 'provisioning' || d.ssl_status === 'checking')
+    )
+    .map((d) => d.id)
+    .join(',');
+
+  // Periodically verify custom domains in "Checking..." / awaiting_ns state via Cloudflare API (every 45s)
+  useEffect(() => {
+    if (!pendingSslIdsKey) return;
+    const ids = pendingSslIdsKey.split(',').filter(Boolean);
+    const runSweep = async () => {
+      for (const id of ids) {
+        setCheckingDnsIds((prev) => ({ ...prev, [id]: true }));
+        try {
+          const res = await checkFnRef.current(id);
+          setHealthResults((prev) => ({ ...prev, [id]: res }));
+        } finally {
+          setCheckingDnsIds((prev) => ({ ...prev, [id]: false }));
+        }
+      }
+    };
+    const timer = window.setInterval(() => {
+      void runSweep();
+    }, 45000);
+    return () => window.clearInterval(timer);
+  }, [pendingSslIdsKey]);
 
   const liveCount = buyerOrders.filter((d) => d.status === 'live').length;
   const attentionCount = buyerOrders.filter((d) => {
@@ -236,11 +338,20 @@ export function DashboardView({
     }
     setAttachingId(null);
     setAttachDomainInput('');
+    // Automatically trigger Cloudflare DNS & SSL verification right after connecting custom domain
+    window.setTimeout(() => {
+      void handleCheckDns(deploymentId);
+    }, 600);
   };
 
-  const handleCheckDns = (deploymentId: string) => {
-    const result = onCheckDomainHealth(deploymentId);
-    setHealthResults((prev) => ({ ...prev, [deploymentId]: result }));
+  const handleCheckDns = async (deploymentId: string) => {
+    setCheckingDnsIds((prev) => ({ ...prev, [deploymentId]: true }));
+    try {
+      const result = await onCheckDomainHealth(deploymentId);
+      setHealthResults((prev) => ({ ...prev, [deploymentId]: result }));
+    } finally {
+      setCheckingDnsIds((prev) => ({ ...prev, [deploymentId]: false }));
+    }
   };
 
   const handleTicketSubmit = (e: FormEvent, deploymentId: string) => {
@@ -424,6 +535,23 @@ export function DashboardView({
               dep.status === 'suspended_expired';
             const urgentRenewal = renewal.state === 'expiring_soon' || renewal.state === 'expired';
             const dnsHealth = healthResults[dep.id];
+            const isCheckingDns = Boolean(checkingDnsIds[dep.id]);
+            const sslBadge = resolveHostSslBadge(dep, isCheckingDns, dnsHealth);
+            const showSslBadge =
+              dep.status !== 'awaiting_payment' &&
+              dep.status !== 'payment_submitted' &&
+              dep.status !== 'cancelled_ns_expired';
+            const hostUsage = usageByDeployment[dep.id];
+            const activeUsageBucket =
+              usagePeriod === 'daily'
+                ? hostUsage?.daily ?? buildFallbackUsageBucket(dep, 'daily')
+                : hostUsage?.monthly ?? buildFallbackUsageBucket(dep, 'monthly');
+            const showMetering =
+              dep.status === 'live' ||
+              dep.status === 'updating' ||
+              dep.status === 'provisioning' ||
+              dep.status === 'suspended' ||
+              dep.status === 'suspended_expired';
             const orderTickets = tickets.filter((t) => t.deployment_id === dep.id);
             const attachPreview =
               attachingId === dep.id && attachDomainInput.trim()
@@ -435,6 +563,12 @@ export function DashboardView({
             );
             const isFreeInstantMode =
               dep.domain_mode === 'free_subdomain' && !hasCustomDomain;
+            const brandedSubdomainHref = dep.branded_subdomain
+              ? safeHttpsUrl(`https://${dep.branded_subdomain}`)
+              : null;
+            const brandedSubdomainBadge = dep.branded_subdomain
+              ? getSubdomainStatusBadge(dep.subdomain_dns_status)
+              : null;
             const canManageDomain =
               dep.status !== 'cancelled_ns_expired' &&
               dep.status !== 'awaiting_payment' &&
@@ -443,7 +577,7 @@ export function DashboardView({
             return (
               <ScrollReveal key={dep.id} immediate={idx === 0} delayMs={Math.min(idx * 55, 140)}>
                 <article className="awd-surface-interactive rounded-2xl p-5 sm:p-6 space-y-5">
-                  {/* Top Header Row: Domain + Status + Micro-Badges + Renewal Countdown */}
+                  {/* Top Header Row: Domain + Status + Automated SSL Badge + Renewal Countdown */}
                   <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -451,7 +585,27 @@ export function DashboardView({
                           <HighlightText text={dep.domain} query={searchQuery} />
                         </h2>
                         <DeploymentStatusText status={dep.status} />
-                        {isFreeInstantMode && (
+                        {showSslBadge && (
+                          <span
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                              sslBadge === 'Active & SSL Ready'
+                                ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                                : sslBadge === 'CNAME/NS Error'
+                                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                  : 'border-amber-400/35 bg-amber-500/12 text-amber-200'
+                            }`}
+                          >
+                            {sslBadge === 'Active & SSL Ready' ? (
+                              <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            ) : sslBadge === 'CNAME/NS Error' ? (
+                              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                            )}
+                            {sslBadge}
+                          </span>
+                        )}
+                        {isFreeInstantMode && !dep.branded_subdomain && (
                           <MicroBadge variant="instant" label="Free Instant Address" />
                         )}
                         {dep.is_preview_subdomain && (
@@ -461,6 +615,58 @@ export function DashboardView({
                           <MicroBadge variant="verified" label="Verified" />
                         )}
                       </div>
+                      {brandedSubdomainHref && brandedSubdomainBadge && (
+                        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl bg-[#0b0c12] border border-indigo-400/20 px-3 py-2">
+                          <Globe className="h-3.5 w-3.5 text-indigo-400 shrink-0" aria-hidden="true" />
+                          <span className="text-[11px] text-slate-400">Branded URL:</span>
+                          <a
+                            href={brandedSubdomainHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-mono text-xs font-medium text-indigo-200 hover:text-white inline-flex items-center gap-1 transition-colors break-all"
+                          >
+                            <span>https://{dep.branded_subdomain}</span>
+                            <ExternalLink className="h-3 w-3 shrink-0 opacity-80" aria-hidden="true" />
+                          </a>
+                          <span
+                            title={dep.subdomain_dns_error ?? brandedSubdomainBadge}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap ${
+                              brandedSubdomainBadge === 'Live & SSL Active'
+                                ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                                : brandedSubdomainBadge === 'DNS Error'
+                                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                  : 'border-amber-400/35 bg-amber-500/12 text-amber-200'
+                            }`}
+                          >
+                            {brandedSubdomainBadge === 'Live & SSL Active' ? (
+                              <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            ) : brandedSubdomainBadge === 'DNS Error' ? (
+                              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                            )}
+                            {brandedSubdomainBadge}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyText(brandedSubdomainHref, 'Branded Subdomain')}
+                            aria-label={`Copy branded subdomain for ${dep.branded_subdomain}`}
+                            className="ml-auto inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white transition-colors"
+                          >
+                            {copiedValue === brandedSubdomainHref ? (
+                              <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                            ) : (
+                              <Copy className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            Copy
+                          </button>
+                          {brandedSubdomainBadge === 'DNS Error' && dep.subdomain_dns_error && (
+                            <p className="w-full text-[11px] text-rose-300/90 mt-0.5">
+                              {dep.subdomain_dns_error}
+                            </p>
+                          )}
+                        </div>
+                      )}
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400 tabular-nums">
                         <span className="text-slate-200 font-medium">
                           <HighlightText text={dep.project_name ?? ''} query={searchQuery} />
@@ -978,33 +1184,185 @@ export function DashboardView({
                     );
                   })()}
 
-                  {/* Domain Health Check Result Banner (human-friendly, zero infra jargon) */}
-                  {dnsHealth && (
-                    <div
-                      role="status"
-                      className={`awd-toast-enter rounded-xl px-4 py-3 border text-xs flex items-start gap-2.5 ${
-                        dnsHealth.state === 'connected'
-                          ? 'bg-emerald-950/35 border-emerald-500/30 text-emerald-200'
-                          : dnsHealth.state === 'action_needed'
-                            ? 'bg-rose-950/40 border-rose-500/30 text-rose-200'
-                            : 'bg-amber-950/35 border-amber-500/30 text-amber-200'
-                      }`}
-                    >
-                      {dnsHealth.state === 'connected' ? (
-                        <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
-                      ) : dnsHealth.state === 'action_needed' ? (
-                        <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-                      ) : (
-                        <Clock className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                  {/* Live Resource Metering (Daily / Monthly D1 Counters with Quota Alerts) */}
+                  {showMetering && (
+                    <div className="pt-4 border-t border-white/[0.08] space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <BarChart3 className="h-4 w-4 text-indigo-400 shrink-0" aria-hidden="true" />
+                          <span className="text-xs font-semibold text-white">Live Resource Metering</span>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            ({activeUsageBucket.overall_pct}% of {usagePeriod} quota used)
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <div
+                            role="group"
+                            aria-label="Resource metering period"
+                            className="inline-flex items-center rounded-lg bg-[#080A10] border border-white/[0.09] p-0.5 text-[11px]"
+                          >
+                            {(['monthly', 'daily'] as const).map((period) => (
+                              <button
+                                key={period}
+                                type="button"
+                                onClick={() => setUsagePeriod(period)}
+                                className={`px-2 py-0.5 rounded-md font-medium capitalize transition-colors ${
+                                  usagePeriod === period
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {period}
+                              </button>
+                            ))}
+                          </div>
+                          {onRefreshUsage && (
+                            <button
+                              type="button"
+                              onClick={() => void onRefreshUsage()}
+                              disabled={usageLoading}
+                              aria-label="Refresh resource usage"
+                              className="h-6 px-2 rounded-md border border-white/[0.1] bg-white/[0.03] hover:bg-white/[0.08] text-[11px] text-slate-300 inline-flex items-center gap-1 disabled:opacity-60"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${usageLoading ? 'animate-spin' : ''}`}
+                                aria-hidden="true"
+                              />
+                              Sync
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {activeUsageBucket.alert_level !== 'normal' && (
+                        <div
+                          role="alert"
+                          className={`rounded-xl px-3.5 py-2.5 border text-xs flex items-start gap-2 ${
+                            activeUsageBucket.alert_level === 'limit_reached' ||
+                            activeUsageBucket.alert_level === 'critical'
+                              ? 'bg-rose-950/45 border-rose-500/35 text-rose-200'
+                              : 'bg-amber-950/40 border-amber-500/35 text-amber-200'
+                          }`}
+                        >
+                          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                          <div>
+                            <span className="font-semibold">
+                              {activeUsageBucket.alert_level === 'limit_reached'
+                                ? `Quota Limit Reached (${activeUsageBucket.overall_pct}% of ${usagePeriod} quota used)`
+                                : `High Resource Usage Alert (${activeUsageBucket.overall_pct}% of ${usagePeriod} quota used)`}
+                            </span>
+                            <span className="block opacity-90 mt-0.5">
+                              {activeUsageBucket.alert_level === 'limit_reached'
+                                ? 'Upgrade your plan tier or contact support to raise your host limits immediately.'
+                                : 'You are approaching your allocated host quota. Monitor traffic or upgrade before hitting 100%.'}
+                            </span>
+                          </div>
+                        </div>
                       )}
-                      <div className="min-w-0">
-                        <div className="font-semibold">{dnsHealth.label}</div>
-                        <p className="mt-0.5 opacity-90 leading-relaxed">{dnsHealth.detail}</p>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {[
+                          {
+                            label: 'API Requests',
+                            valueText: `${activeUsageBucket.api_requests.toLocaleString()} / ${activeUsageBucket.quota_requests.toLocaleString()}`,
+                            pct: activeUsageBucket.api_requests_pct,
+                          },
+                          {
+                            label: 'Bandwidth',
+                            valueText: `${formatBandwidth(activeUsageBucket.bandwidth_mb)} / ${formatBandwidth(activeUsageBucket.quota_bandwidth_mb)}`,
+                            pct: activeUsageBucket.bandwidth_pct,
+                          },
+                          {
+                            label: 'Top-up Orders',
+                            valueText: `${activeUsageBucket.topup_count.toLocaleString()} / ${activeUsageBucket.quota_topups.toLocaleString()}`,
+                            pct: activeUsageBucket.topups_pct,
+                          },
+                        ].map((metric) => {
+                          const barColor =
+                            metric.pct >= 90
+                              ? 'bg-gradient-to-r from-rose-500 to-red-400'
+                              : metric.pct >= 75
+                                ? 'bg-gradient-to-r from-amber-500 to-orange-400'
+                                : 'bg-gradient-to-r from-indigo-500 to-emerald-400';
+                          return (
+                            <div
+                              key={metric.label}
+                              className="rounded-xl bg-[#080A10] border border-white/[0.08] p-3 space-y-2"
+                            >
+                              <div className="flex items-baseline justify-between gap-2 text-[11px]">
+                                <span className="font-medium text-slate-300">{metric.label}</span>
+                                <span
+                                  className={`font-mono font-semibold tabular-nums ${
+                                    metric.pct >= 90
+                                      ? 'text-rose-300'
+                                      : metric.pct >= 75
+                                        ? 'text-amber-300'
+                                        : 'text-indigo-300'
+                                  }`}
+                                >
+                                  {metric.pct}%
+                                </span>
+                              </div>
+                              <div
+                                className="h-2 rounded-full bg-white/[0.06] overflow-hidden"
+                                role="progressbar"
+                                aria-valuenow={metric.pct}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-label={`${metric.label} ${usagePeriod} usage`}
+                              >
+                                <div
+                                  className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                                  style={{ width: `${Math.min(100, Math.max(metric.pct, metric.pct > 0 ? 3 : 0))}%` }}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 font-mono tabular-nums">
+                                <span className="truncate">{metric.valueText}</span>
+                                <span className="shrink-0">{metric.pct}% of {usagePeriod}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
 
-                  {/* Order Utility Bar: Domain Controls + Check DNS Status + Order-Linked Support */}
+                  {/* Automated Domain & SSL Check Result Banner */}
+                  {(dnsHealth || dep.ssl_detail) && (
+                    <div
+                      role="status"
+                      className={`awd-toast-enter rounded-xl px-4 py-3 border text-xs flex items-start gap-2.5 ${
+                        sslBadge === 'Active & SSL Ready'
+                          ? 'bg-emerald-950/35 border-emerald-500/30 text-emerald-200'
+                          : sslBadge === 'CNAME/NS Error'
+                            ? 'bg-rose-950/40 border-rose-500/30 text-rose-200'
+                            : 'bg-amber-950/35 border-amber-500/30 text-amber-200'
+                      }`}
+                    >
+                      {sslBadge === 'Active & SSL Ready' ? (
+                        <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                      ) : sslBadge === 'CNAME/NS Error' ? (
+                        <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+                      ) : (
+                        <Loader2 className="h-4 w-4 text-amber-400 shrink-0 mt-0.5 animate-spin" aria-hidden="true" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold">{sslBadge}</span>
+                          {(dnsHealth?.checkedAt || dep.ssl_last_checked_at) && (
+                            <span className="font-mono text-[10px] opacity-75">
+                              Checked {formatRelativeDate((dnsHealth?.checkedAt || dep.ssl_last_checked_at)!)}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 opacity-90 leading-relaxed">
+                          {dnsHealth?.detail ?? dep.ssl_detail}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Order Utility Bar: Domain Controls + Check DNS & SSL + Order-Linked Support */}
                   <div className="pt-4 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2.5">
                     <div className="flex flex-wrap items-center gap-2">
                       {canManageDomain && (
@@ -1035,11 +1393,16 @@ export function DashboardView({
                       )}
                       <button
                         type="button"
-                        onClick={() => handleCheckDns(dep.id)}
-                        className="awd-press h-9 px-3 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        onClick={() => void handleCheckDns(dep.id)}
+                        disabled={isCheckingDns}
+                        className="awd-press h-9 px-3 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
                       >
-                        <Activity className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
-                        Check DNS Status
+                        {isCheckingDns ? (
+                          <Loader2 className="h-3.5 w-3.5 text-amber-300 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Activity className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                        )}
+                        {isCheckingDns ? 'Checking...' : 'Check DNS & SSL'}
                       </button>
                       <button
                         type="button"

@@ -225,6 +225,9 @@ export default function App() {
             deployments={store.deployments}
             tickets={store.tickets}
             settings={store.settings}
+            usageByDeployment={store.resellerUsage}
+            usageLoading={store.usageLoading}
+            onRefreshUsage={store.refreshResellerUsage}
             onSubmitTrxId={store.submitTrxId}
             onCompleteTakaPulse={store.completeTakaPulsePayment}
             onAttachCustomDomain={(id, d) => store.attachCustomDomain(id, d, 'buyer')}
@@ -358,6 +361,9 @@ export default function App() {
             cronHistory={store.cronHistory}
             fleetRollout={store.fleetRollout}
             isFleetUpdating={store.isFleetUpdating}
+            centralPushResults={store.centralPushResults}
+            isCentralPushing={store.isCentralPushing}
+            onPushCentralUpdate={store.pushCentralUpdate}
             onApprovePayment={store.approvePaymentAndAllocate}
             onRejectPayment={store.rejectPayment}
             onVerifyNsAndProvision={store.verifyNsAndProvision}
@@ -395,6 +401,12 @@ export default function App() {
             onLoadGithubRepos={store.loadGithubRepos}
             onFetchPaymentSettings={store.fetchPaymentSettings}
             onSavePaymentSettings={store.savePaymentSettings}
+            onFetchBotIntro={store.fetchBotIntro}
+            onSaveBotIntro={store.saveBotIntro}
+            onFetchMasterDomain={store.fetchMasterDomain}
+            onSaveMasterDomain={store.saveMasterDomain}
+            onTestMasterDomain={store.testMasterDomainConnection}
+            onCheckSubdomainDns={store.checkSubdomainDns}
             onSaveSettings={store.saveSettings}
             onRunCron={store.runCronMaintenance}
             onExitAdmin={handleAdminLogout}

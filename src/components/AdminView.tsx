@@ -1,6 +1,8 @@
 import {
   Activity,
+  AlertTriangle,
   BookOpen,
+  Bot,
   CalendarPlus,
   Camera,
   Check,
@@ -24,6 +26,7 @@ import {
   Rocket,
   Search,
   Settings,
+  ShieldCheck,
   ShoppingBag,
   Tag,
   Trash2,
@@ -34,12 +37,15 @@ import {
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   computeAdminSummary,
+  getSubdomainStatusBadge,
   isSafeBrandAssetUrl,
   normalizeDomain,
   safeHttpsUrl,
+  type BotIntroConfig,
   type Buyer,
   type CapacityWeight,
   type CatalogProject,
+  type CentralUpdateHostResult,
   type CfAccountPurpose,
   type CfAccountRecord,
   type CfAccountStatus,
@@ -48,6 +54,7 @@ import {
   type DeploymentRecord,
   type DomainMode,
   type FleetRolloutSiteState,
+  type MasterDomainConfig,
   type SystemSettings,
   type TrackedReleaseRecord,
 } from '../../lib/types';
@@ -58,8 +65,12 @@ import type {
   GithubRepoOption,
   GithubReposResult,
   GithubTestResult,
+  MasterDomainTestResult,
   ProductReleaseDraft,
+  SaveBotIntroInput,
+  SaveMasterDomainInput,
   SaveSettingsInput,
+  SubdomainDnsCheckResult,
   TakaPulsePaymentSettings,
 } from '../lib/controlStore';
 import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
@@ -97,6 +108,14 @@ interface AdminViewProps {
   cronHistory: CronRunRecord[];
   fleetRollout?: FleetRolloutSiteState[];
   isFleetUpdating?: boolean;
+  centralPushResults?: CentralUpdateHostResult[];
+  isCentralPushing?: boolean;
+  onPushCentralUpdate?: (options?: {
+    projectId?: string;
+    forceAll?: boolean;
+    releaseTag?: string;
+    deploymentIds?: string[];
+  }) => Promise<ActionResult & { results?: CentralUpdateHostResult[] }>;
   onApprovePayment: (deploymentId: string) => ActionResult;
   onRejectPayment: (deploymentId: string, reason?: string) => ActionResult;
   onVerifyNsAndProvision: (
@@ -199,6 +218,28 @@ interface AdminViewProps {
     takapulse_base_url: string;
     takapulse_brand_key?: string;
   }) => Promise<ActionResult & { settings?: TakaPulsePaymentSettings }>;
+  onFetchBotIntro?: (botId?: string) => Promise<{
+    ok: boolean;
+    config?: BotIntroConfig;
+    error?: string;
+  }>;
+  onSaveBotIntro?: (
+    input: SaveBotIntroInput
+  ) => Promise<ActionResult & { config?: BotIntroConfig }>;
+  onFetchMasterDomain?: () => Promise<{
+    ok: boolean;
+    config?: MasterDomainConfig;
+    error?: string;
+  }>;
+  onSaveMasterDomain?: (
+    input: SaveMasterDomainInput
+  ) => Promise<ActionResult & { config?: MasterDomainConfig }>;
+  onTestMasterDomain?: (input?: {
+    master_domain?: string;
+    cloudflare_zone_id?: string;
+    cloudflare_dns_api_token?: string;
+  }) => Promise<MasterDomainTestResult>;
+  onCheckSubdomainDns?: (deploymentId: string) => Promise<SubdomainDnsCheckResult>;
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
   onRunCron: () => void;
   onExitAdmin?: () => void;
@@ -274,6 +315,9 @@ export function AdminView({
   cronHistory,
   fleetRollout = [],
   isFleetUpdating = false,
+  centralPushResults = [],
+  isCentralPushing = false,
+  onPushCentralUpdate,
   onApprovePayment,
   onRejectPayment,
   onVerifyNsAndProvision,
@@ -310,6 +354,12 @@ export function AdminView({
   onLoadGithubRepos,
   onFetchPaymentSettings,
   onSavePaymentSettings,
+  onFetchBotIntro,
+  onSaveBotIntro,
+  onFetchMasterDomain,
+  onSaveMasterDomain,
+  onTestMasterDomain,
+  onCheckSubdomainDns,
   onSaveSettings,
   onRunCron,
   onExitAdmin,
@@ -321,6 +371,16 @@ export function AdminView({
   };
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [orderSearch, setOrderSearch] = useState('');
+  const [checkingSubdomainId, setCheckingSubdomainId] = useState<string | null>(null);
+
+  // One-Click Central Update Push state
+  const [centralProjectFilter, setCentralProjectFilter] = useState<string>('all');
+  const [centralForceAll, setCentralForceAll] = useState<boolean>(false);
+  const [centralReleaseTag, setCentralReleaseTag] = useState<string>('');
+  const [centralPushFeedback, setCentralPushFeedback] = useState<{
+    kind: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
 
   // Add/Edit Project Modal State
   const [editingProject, setEditingProject] = useState<CatalogProject | 'new' | null>(null);
@@ -786,8 +846,13 @@ export function AdminView({
             )}
             <div>
               <div className="text-xs font-medium text-indigo-300 truncate">
-                {settings.site_name || 'Master Control Plane'}
+                {settings.bot_name?.trim() || settings.site_name || 'Master Control Plane'}
               </div>
+              {settings.bot_tagline?.trim() && (
+                <div className="text-[11px] text-slate-400 mt-0.5 truncate" title={settings.bot_tagline}>
+                  {settings.bot_tagline}
+                </div>
+              )}
               <div className="text-xs text-slate-400 mt-0.5 tabular-nums">
                 {summary.liveCount} live · {summary.freeActiveCapacity}w free
               </div>
@@ -852,14 +917,28 @@ export function AdminView({
           <ScrollReveal immediate>
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-white/[0.08]">
               <div className="min-w-0">
-                <div className="text-xs text-slate-400">
-                  Admin <span aria-hidden="true" className="mx-1.5 text-slate-600">/</span>
-                  <span className="text-indigo-300 font-medium">{currentMeta.label}</span>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                  <span>
+                    Admin <span aria-hidden="true" className="mx-1.5 text-slate-600">/</span>
+                    <span className="text-indigo-300 font-medium">{currentMeta.label}</span>
+                  </span>
+                  {settings.bot_name?.trim() && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-indigo-400/25 bg-[#0b0c12] px-2 py-0.5 text-[11px] font-medium text-indigo-200">
+                      <Bot className="h-3 w-3 text-indigo-400 shrink-0" aria-hidden="true" />
+                      {settings.bot_name.trim()}
+                    </span>
+                  )}
                 </div>
                 <h1 className="mt-1.5 text-2xl sm:text-3xl font-bold tracking-tight [text-wrap:balance] bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent">
-                  {currentMeta.title}
+                  {activeModule === 'overview' && settings.bot_name?.trim()
+                    ? settings.bot_name.trim()
+                    : currentMeta.title}
                 </h1>
-                <p className="mt-1 text-sm text-slate-400">{currentMeta.subtitle}</p>
+                <p className="mt-1 text-sm text-slate-400">
+                  {activeModule === 'overview' && settings.bot_tagline?.trim()
+                    ? settings.bot_tagline.trim()
+                    : currentMeta.subtitle}
+                </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -963,6 +1042,157 @@ export function AdminView({
                   </div>
                 </button>
               </div>
+
+              {/* One-Click Central Update Push (Child / Reseller Hosts — Zero DB or Secret Overwrite) */}
+              {onPushCentralUpdate && (
+                <section className="awd-surface rounded-2xl p-5 border border-indigo-500/25 space-y-4">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-white/[0.08]">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Rocket className="h-4 w-4 text-indigo-400 shrink-0" aria-hidden="true" />
+                        <h2 className="text-sm font-bold text-white">One-Click Central Update Push</h2>
+                        <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-emerald-300">
+                          Preserves Child D1 DB &amp; Secrets
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400">
+                        Safely push central code or image updates to all matching reseller hosts and their assigned Cloudflare pool workers without touching isolated databases or worker secrets.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isCentralPushing}
+                      onClick={async () => {
+                        setCentralPushFeedback(null);
+                        const res = await onPushCentralUpdate({
+                          projectId: centralProjectFilter,
+                          forceAll: centralForceAll,
+                          releaseTag: centralReleaseTag.trim() || undefined,
+                        });
+                        setCentralPushFeedback({
+                          kind: res.ok ? 'success' : 'error',
+                          text: res.message,
+                        });
+                      }}
+                      className="awd-btn-primary h-10 px-4 rounded-xl text-xs font-semibold text-white inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      {isCentralPushing ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          Pushing Updates…
+                        </>
+                      ) : (
+                        <>
+                          <Rocket className="h-3.5 w-3.5" aria-hidden="true" />
+                          Push Central Update
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                    <div>
+                      <label
+                        htmlFor="central-update-pkg"
+                        className="block text-[11px] font-medium text-slate-300 mb-1"
+                      >
+                        Target Package / Reseller Fleet
+                      </label>
+                      <select
+                        id="central-update-pkg"
+                        value={centralProjectFilter}
+                        onChange={(e) => setCentralProjectFilter(e.target.value)}
+                        className="w-full h-9 px-3 rounded-lg bg-[#080A10] border border-white/[0.12] text-xs text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <option value="all">All Reseller Hosts ({deployments.filter((d) => d.cf_account_id && (d.status === 'live' || d.status === 'suspended')).length} active)</option>
+                        {projects.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} (v{p.bundle_version})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="central-update-tag"
+                        className="block text-[11px] font-medium text-slate-300 mb-1"
+                      >
+                        Release Tag / Branch Override (optional)
+                      </label>
+                      <input
+                        id="central-update-tag"
+                        type="text"
+                        value={centralReleaseTag}
+                        onChange={(e) => setCentralReleaseTag(e.target.value)}
+                        placeholder="Leave blank for latest package version"
+                        className="w-full h-9 px-3 rounded-lg bg-[#080A10] border border-white/[0.12] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                    <label className="flex items-center gap-2.5 h-9 px-3 rounded-lg bg-[#080A10] border border-white/[0.09] cursor-pointer text-xs text-slate-200 select-none">
+                      <input
+                        type="checkbox"
+                        checked={centralForceAll}
+                        onChange={(e) => setCentralForceAll(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-white/20 bg-transparent text-indigo-500 focus:ring-indigo-500"
+                      />
+                      <span className="truncate">Push to all live hosts (force refresh)</span>
+                    </label>
+                  </div>
+
+                  {centralPushFeedback && (
+                    <div
+                      role="status"
+                      className={`rounded-xl px-3.5 py-2.5 border text-xs ${
+                        centralPushFeedback.kind === 'error'
+                          ? 'bg-rose-950/45 border-rose-500/35 text-rose-200'
+                          : 'bg-emerald-950/40 border-emerald-500/30 text-emerald-200'
+                      }`}
+                    >
+                      {centralPushFeedback.text}
+                    </div>
+                  )}
+
+                  {centralPushResults.length > 0 && (
+                    <div className="rounded-xl bg-[#080A10] border border-white/[0.08] overflow-hidden">
+                      <div className="px-3.5 py-2 border-b border-white/[0.06] flex items-center justify-between text-[11px] text-slate-400">
+                        <span>Latest Central Push Dispatch Log</span>
+                        <span className="font-mono text-indigo-300 tabular-nums">
+                          {centralPushResults.filter((r) => r.state !== 'failed').length} / {centralPushResults.length} dispatched
+                        </span>
+                      </div>
+                      <ul className="divide-y divide-white/[0.05] max-h-48 overflow-y-auto">
+                        {centralPushResults.map((item) => (
+                          <li
+                            key={item.deploymentId}
+                            className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-semibold text-white">{item.domain}</span>
+                                <span className="text-slate-500">·</span>
+                                <span className="text-slate-300">{item.cfAccountLabel ?? 'Assigned Pool'}</span>
+                                {item.preservedD1Id && (
+                                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-400">
+                                    D1 preserved: {item.preservedD1Id.slice(0, 10)}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-400 truncate mt-0.5">{item.message}</p>
+                            </div>
+                            <span
+                              className={`font-mono text-[11px] font-medium shrink-0 ${
+                                item.state === 'failed' ? 'text-rose-400' : 'text-sky-300'
+                              }`}
+                            >
+                              {item.state === 'failed' ? 'Failed' : `v${item.fromVersion} → v${item.toVersion}`}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </section>
+              )}
 
               {/* 2-Column Command Deck: Pending TrxID Approvals + Pool Utilization */}
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
@@ -1193,19 +1423,92 @@ export function AdminView({
                             dep.expires_at &&
                             Date.parse(dep.expires_at) <= Date.now();
 
+                          const brandedSubdomainHref = dep.branded_subdomain
+                            ? safeHttpsUrl(`https://${dep.branded_subdomain}`)
+                            : null;
+                          const subdomainBadge = dep.branded_subdomain
+                            ? getSubdomainStatusBadge(dep.subdomain_dns_status)
+                            : null;
+
                           return (
                             <tr key={dep.id} className="hover:bg-white/[0.025] transition-colors">
                               <td className="py-3 px-3.5 align-middle">
                                 <div className="flex items-center gap-1.5 whitespace-nowrap">
-                                  <span className="font-mono text-[13px] font-medium text-white">
-                                    {dep.domain}
-                                  </span>
-                                  {dep.domain_mode === 'free_subdomain' && (
+                                  {brandedSubdomainHref && dep.domain === dep.branded_subdomain ? (
+                                    <a
+                                      href={brandedSubdomainHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="font-mono text-[13px] font-medium text-indigo-200 hover:text-white inline-flex items-center gap-1 transition-colors"
+                                    >
+                                      <span>{dep.branded_subdomain}</span>
+                                      <ExternalLink className="h-3 w-3 opacity-70" aria-hidden="true" />
+                                    </a>
+                                  ) : (
+                                    <span className="font-mono text-[13px] font-medium text-white">
+                                      {dep.domain}
+                                    </span>
+                                  )}
+                                  {!dep.branded_subdomain && dep.domain_mode === 'free_subdomain' && (
                                     <span className="font-mono text-[10px] font-medium text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 rounded">
                                       workers.dev
                                     </span>
                                   )}
+                                  {subdomainBadge && (
+                                    <span
+                                      title={dep.subdomain_dns_error ?? subdomainBadge}
+                                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${
+                                        subdomainBadge === 'Live & SSL Active'
+                                          ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                                          : subdomainBadge === 'DNS Error'
+                                            ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                            : 'border-amber-400/35 bg-amber-500/12 text-amber-200'
+                                      }`}
+                                    >
+                                      {subdomainBadge === 'Live & SSL Active' ? (
+                                        <ShieldCheck className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                                      ) : subdomainBadge === 'DNS Error' ? (
+                                        <AlertTriangle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                                      ) : (
+                                        <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" aria-hidden="true" />
+                                      )}
+                                      {subdomainBadge}
+                                    </span>
+                                  )}
+                                  {dep.cf_dns_record_id && onCheckSubdomainDns && (
+                                    <button
+                                      type="button"
+                                      disabled={checkingSubdomainId === dep.id}
+                                      onClick={() => {
+                                        setCheckingSubdomainId(dep.id);
+                                        void onCheckSubdomainDns(dep.id).finally(() =>
+                                          setCheckingSubdomainId((cur) => (cur === dep.id ? null : cur))
+                                        );
+                                      }}
+                                      aria-label={`Verify subdomain DNS for ${dep.branded_subdomain ?? dep.domain}`}
+                                      title="Verify Cloudflare CNAME & SSL status"
+                                      className="h-5 w-5 rounded border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.1] text-slate-300 hover:text-white inline-flex items-center justify-center disabled:opacity-50"
+                                    >
+                                      <RefreshCw
+                                        className={`h-2.5 w-2.5 ${checkingSubdomainId === dep.id ? 'animate-spin' : ''}`}
+                                        aria-hidden="true"
+                                      />
+                                    </button>
+                                  )}
                                 </div>
+                                {brandedSubdomainHref && dep.domain !== dep.branded_subdomain && (
+                                  <div className="mt-0.5 flex items-center gap-1.5 whitespace-nowrap">
+                                    <a
+                                      href={brandedSubdomainHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="font-mono text-[11px] text-indigo-300 hover:text-indigo-200 inline-flex items-center gap-1"
+                                    >
+                                      <span>{dep.branded_subdomain}</span>
+                                      <ExternalLink className="h-2.5 w-2.5 opacity-75" aria-hidden="true" />
+                                    </a>
+                                  </div>
+                                )}
                                 <div className="text-xs text-slate-400 whitespace-nowrap">
                                   {dep.project_name} ({dep.capacity_weight}w) · {dep.buyer_name ?? dep.buyer_email}
                                   {dep.cf_zone_id && (
@@ -1738,6 +2041,11 @@ export function AdminView({
               onSaveSettings={onSaveSettings}
               onFetchPaymentSettings={onFetchPaymentSettings}
               onSavePaymentSettings={onSavePaymentSettings}
+              onFetchBotIntro={onFetchBotIntro}
+              onSaveBotIntro={onSaveBotIntro}
+              onFetchMasterDomain={onFetchMasterDomain}
+              onSaveMasterDomain={onSaveMasterDomain}
+              onTestMasterDomain={onTestMasterDomain}
               onUploadBrandAsset={onUploadBrandAsset}
               onRemoveBrandAsset={onRemoveBrandAsset}
               onTestGithubConnection={onTestGithubConnection}

@@ -185,9 +185,28 @@ export interface DeploymentRecord {
   update_available?: boolean;
   github_run_url: string | null;
   last_error: string | null;
+  ssl_status?: 'checking' | 'active_ssl_ready' | 'cname_ns_error' | null;
+  ssl_last_checked_at?: string | null;
+  ssl_detail?: string | null;
+  branded_subdomain?: string | null;
+  cf_dns_record_id?: string | null;
+  subdomain_dns_status?: SubdomainDnsStatus | null;
+  subdomain_dns_error?: string | null;
   expires_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type SubdomainDnsStatus = 'live_ssl_active' | 'propagating' | 'dns_error';
+export type SubdomainStatusBadge = 'Live & SSL Active' | 'Propagating' | 'DNS Error';
+
+export interface MasterDomainConfig {
+  master_domain: string;
+  cloudflare_zone_id: string;
+  default_cname_target: string;
+  has_dns_api_token: boolean;
+  dns_api_token_hint: string | null;
+  enabled: boolean;
 }
 
 export interface VersionCheckResponse {
@@ -242,6 +261,48 @@ export interface SystemSettings {
   github_token_configured?: boolean;
   github_token_hint?: string | null;
   auto_suspend_expired: boolean;
+  // Custom Introduction & Telegram Bot Branding
+  bot_id?: string;
+  bot_name?: string;
+  bot_tagline?: string;
+  bot_welcome_message?: string;
+  bot_parse_mode?: BotIntroParseMode;
+  bot_intro_banner_url?: string;
+  bot_intro_buttons?: BotIntroButton[];
+  bot_token_configured?: boolean;
+  bot_token_hint?: string | null;
+  bot_webhook_secret_configured?: boolean;
+  bot_webhook_secret_hint?: string | null;
+  // Cloudflare Master Domain Automated Subdomain Routing
+  master_domain?: string;
+  cloudflare_zone_id?: string;
+  default_cname_target?: string;
+  cloudflare_dns_token_configured?: boolean;
+  cloudflare_dns_token_hint?: string | null;
+}
+
+export type BotIntroParseMode = 'HTML' | 'Markdown' | 'plain';
+
+export interface BotIntroButton {
+  id?: string;
+  label: string;
+  url: string;
+}
+
+export interface BotIntroConfig {
+  bot_id: string;
+  bot_name: string;
+  bot_tagline: string;
+  welcome_message: string;
+  parse_mode: BotIntroParseMode;
+  banner_image_url: string;
+  inline_buttons: BotIntroButton[];
+  bot_token_configured: boolean;
+  bot_token_hint: string | null;
+  webhook_secret_configured: boolean;
+  webhook_secret_hint: string | null;
+  webhook_url?: string;
+  updated_at?: string;
 }
 
 export interface CronRunRecord {
@@ -253,12 +314,56 @@ export interface CronRunRecord {
 }
 
 export type DomainHealthState = 'waiting' | 'connected' | 'action_needed';
+export type DomainSslBadge = 'Checking...' | 'Active & SSL Ready' | 'CNAME/NS Error';
 
 export interface DomainHealthResult {
   state: DomainHealthState;
+  badge: DomainSslBadge;
   label: string;
   detail: string;
+  zoneStatus?: string;
+  sslStatus?: string;
+  nameservers?: string[];
   checkedAt: string;
+}
+
+export type ResourceAlertLevel = 'normal' | 'warning' | 'critical' | 'limit_reached';
+
+export interface ResellerUsageBucket {
+  period_key: string;
+  period_type: 'daily' | 'monthly';
+  api_requests: number;
+  quota_requests: number;
+  api_requests_pct: number;
+  bandwidth_mb: number;
+  quota_bandwidth_mb: number;
+  bandwidth_pct: number;
+  topup_count: number;
+  quota_topups: number;
+  topups_pct: number;
+  overall_pct: number;
+  alert_level: ResourceAlertLevel;
+  updated_at: string;
+}
+
+export interface ResellerDeploymentUsage {
+  deployment_id: string;
+  domain: string;
+  daily: ResellerUsageBucket;
+  monthly: ResellerUsageBucket;
+}
+
+export interface CentralUpdateHostResult {
+  deploymentId: string;
+  domain: string;
+  projectName: string;
+  cfAccountLabel: string | null;
+  workerName: string | null;
+  preservedD1Id: string | null;
+  fromVersion: string;
+  toVersion: string;
+  state: 'updating' | 'completed' | 'failed';
+  message: string;
 }
 
 export interface SupportTicketRecord {
@@ -349,6 +454,12 @@ export interface WorkerBindings {
   PAYMENT_GATEWAY_WEBHOOK_SECRET?: string; // Optional HMAC-SHA256 webhook verification secret
   GOOGLE_CLIENT_ID?: string;     // Optional env fallback for Google OAuth Client ID
   GOOGLE_CLIENT_SECRET?: string; // Optional env fallback for Google OAuth Client Secret
+  TELEGRAM_BOT_TOKEN?: string;   // Optional env fallback for Telegram Bot API token
+  TELEGRAM_WEBHOOK_SECRET?: string; // Optional env fallback for X-Telegram-Bot-Api-Secret-Token
+  MASTER_DOMAIN?: string;        // Optional env fallback for automated subdomain routing root domain
+  CLOUDFLARE_ZONE_ID?: string;   // Optional env fallback for master domain Cloudflare Zone ID
+  CLOUDFLARE_DNS_API_TOKEN?: string; // Optional env fallback for master domain Edit zone DNS token
+  DEFAULT_CNAME_TARGET?: string; // Optional fallback CNAME target host
 }
 
 export interface AuthUser {
@@ -849,3 +960,142 @@ export function computeAdminSummary(
     cronEligibleCount,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Custom Introduction & Telegram Bot Branding Helpers
+// ---------------------------------------------------------------------------
+
+const PRIVATE_OR_LOCAL_HOST_REGEX =
+  /^(localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|0\.0\.0\.0|\[::1\])$/i;
+
+export function normalizeBotIdSlug(raw: string | null | undefined): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 64);
+  return cleaned || 'default';
+}
+
+export function isSafeIntroBannerUrl(raw: string | null | undefined): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return true; // optional field
+  if (trimmed.length > 2048) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (PRIVATE_OR_LOCAL_HOST_REGEX.test(parsed.hostname)) return false;
+    return Boolean(parsed.hostname && parsed.hostname.includes('.'));
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeTelegramButtonUrl(raw: string | null | undefined): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (trimmed.toLowerCase().startsWith('tg://')) {
+    return /^tg:\/\/[a-z0-9_/?=&.%+-]{2,200}$/i.test(trimmed);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (PRIVATE_OR_LOCAL_HOST_REGEX.test(parsed.hostname)) return false;
+    return Boolean(parsed.hostname && parsed.hostname.includes('.'));
+  } catch {
+    return false;
+  }
+}
+
+function escapeTelegramHtmlValue(val: string): string {
+  return val
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeTelegramMarkdownValue(val: string): string {
+  return val.replace(/([_*`[\]])/g, '\\$1');
+}
+
+export function formatBotIntroMessage(
+  template: string,
+  vars: { user: string; group: string; bot_name: string },
+  parseMode: BotIntroParseMode = 'HTML'
+): string {
+  const safeVal = (v: string) => {
+    if (parseMode === 'HTML') return escapeTelegramHtmlValue(v);
+    if (parseMode === 'Markdown') return escapeTelegramMarkdownValue(v);
+    return v;
+  };
+  return (template || '')
+    .replace(/\{user\}/gi, safeVal(vars.user || 'there'))
+    .replace(/\{group\}/gi, safeVal(vars.group || vars.bot_name || 'Community'))
+    .replace(/\{bot_name\}/gi, safeVal(vars.bot_name || 'Bot'));
+}
+
+// ---------------------------------------------------------------------------
+// Automated Master Domain Subdomain Routing Helpers
+// ---------------------------------------------------------------------------
+
+export function getSubdomainStatusBadge(
+  status?: SubdomainDnsStatus | string | null
+): SubdomainStatusBadge {
+  if (status === 'live_ssl_active') return 'Live & SSL Active';
+  if (status === 'dns_error') return 'DNS Error';
+  return 'Propagating';
+}
+
+export function normalizeCnameTargetHost(raw: string | null | undefined): {
+  valid: boolean;
+  host: string;
+  error?: string;
+} {
+  const trimmed = (raw ?? '').trim().toLowerCase();
+  if (!trimmed) return { valid: true, host: '' };
+  const check = normalizeDomain(trimmed);
+  if (!check.valid) {
+    return {
+      valid: false,
+      host: '',
+      error: 'CNAME target must be a valid public hostname (for example: app.workers.dev).',
+    };
+  }
+  if (PRIVATE_OR_LOCAL_HOST_REGEX.test(check.normalized)) {
+    return { valid: false, host: '', error: 'Private or loopback hostnames are not allowed.' };
+  }
+  return { valid: true, host: check.normalized };
+}
+
+export function generateSubdomainLabel(rawPrefix?: string | null, randomSuffix?: string): string {
+  const cleanPrefix = (rawPrefix ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 28);
+
+  const suffix = (
+    randomSuffix ??
+    Array.from(crypto.getRandomValues(new Uint8Array(4)))
+      .map((b) => (b % 36).toString(36))
+      .join('')
+      .slice(0, 5)
+  )
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(0, 8) || 'x1a2b';
+
+  const base = cleanPrefix || 'store';
+  const combined = `${base}-${suffix}`
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+
+  return combined.replace(/-$/, '') || `store-${suffix}`;
+}
+
+
