@@ -26,6 +26,10 @@ interface CfZonePayload {
   name: string;
   status: string;
   name_servers?: string[];
+  account?: {
+    id?: string;
+    name?: string;
+  };
 }
 
 async function cfRequest<T>(
@@ -588,7 +592,182 @@ export interface CloudflareDnsRecordResult {
   name?: string;
   content?: string;
   proxied?: boolean;
+  updated?: boolean;
+  routing_mode?: 'worker_custom_domain' | 'dns_cname_proxied' | 'dns_cname_only';
   error?: string;
+}
+
+export interface CloudflareZoneAccountDetails {
+  id: string;
+  name: string;
+  status: string;
+  account_id: string | null;
+  account_name: string | null;
+}
+
+/**
+ * Fetches Zone details including its owning Cloudflare `account.id` (`GET /client/v4/zones/{zone_id}`)
+ * so provisioning can verify whether the Worker and the Domain Zone belong to the same Cloudflare account.
+ */
+export async function fetchZoneDetails(
+  apiToken: string,
+  zoneId: string
+): Promise<CloudflareZoneAccountDetails | null> {
+  const cleanZoneId = zoneId.trim();
+  const cleanToken = apiToken.trim();
+  if (!cleanZoneId || !cleanToken) return null;
+
+  try {
+    const res = await fetch(`${CF_API_BASE}/zones/${encodeURIComponent(cleanZoneId)}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    const payload = (await res.json().catch(() => null)) as CfEnvelope<CfZonePayload> | null;
+    if (!res.ok || !payload?.success || !payload.result?.id) {
+      return null;
+    }
+    return {
+      id: payload.result.id,
+      name: (payload.result.name || '').trim().toLowerCase(),
+      status: payload.result.status || '',
+      account_id: payload.result.account?.id?.trim() || null,
+      account_name: payload.result.account?.name?.trim() || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface CfWorkerDomainPayload {
+  id: string;
+  zone_id: string;
+  zone_name?: string;
+  hostname: string;
+  service: string;
+  environment?: string;
+}
+
+export function parseWorkerCustomDomainRef(
+  recordId: string
+): { isWorkerDomain: true; accountId: string | null; domainId: string } | { isWorkerDomain: false } {
+  const trimmed = recordId.trim();
+  if (!trimmed.startsWith('wdom:')) return { isWorkerDomain: false };
+  const parts = trimmed.slice(5).split(':');
+  if (parts.length >= 2 && parts[0] && parts[1]) {
+    return { isWorkerDomain: true, accountId: parts[0], domainId: parts.slice(1).join(':') };
+  }
+  return { isWorkerDomain: true, accountId: null, domainId: parts[0] || '' };
+}
+
+/**
+ * Attaches a subdomain under a managed zone directly to a Worker in the SAME Cloudflare account
+ * using the Workers Custom Domain API (`PUT /client/v4/accounts/{account_id}/workers/domains`).
+ * This completely avoids `Error 1014: CNAME Cross-User Banned` on proxied `*.workers.dev` CNAMEs.
+ */
+export async function attachWorkerCustomDomain(options: {
+  workerApiToken?: string | null;
+  zoneApiToken?: string | null;
+  accountId: string;
+  zoneId: string;
+  hostname: string;
+  service: string;
+  environment?: string;
+}): Promise<CloudflareDnsRecordResult> {
+  const cleanAccountId = options.accountId.trim();
+  const cleanZoneId = options.zoneId.trim();
+  const cleanHostname = options.hostname.trim().toLowerCase().replace(/\.$/, '');
+  const cleanService = options.service.trim();
+  const cleanEnv = (options.environment || 'production').trim() || 'production';
+
+  const tokenCandidates = Array.from(
+    new Set(
+      [options.workerApiToken?.trim(), options.zoneApiToken?.trim()].filter(
+        (t): t is string => Boolean(t)
+      )
+    )
+  );
+
+  if (!cleanAccountId || !cleanZoneId || !cleanHostname || !cleanService || tokenCandidates.length === 0) {
+    return {
+      ok: false,
+      error: 'Account ID, Zone ID, hostname, Worker service name, and API token are required for Workers Custom Domain.',
+    };
+  }
+
+  const endpoint = `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/workers/domains`;
+  const requestBody = JSON.stringify({
+    zone_id: cleanZoneId,
+    hostname: cleanHostname,
+    service: cleanService,
+    environment: cleanEnv,
+  });
+
+  let lastError = 'Workers Custom Domain API failed.';
+
+  for (const token of tokenCandidates) {
+    try {
+      const attemptAttach = async () => {
+        const res = await fetch(endpoint, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: requestBody,
+          signal: AbortSignal.timeout(8000),
+        });
+        const payload = (await res.json().catch(() => null)) as CfEnvelope<CfWorkerDomainPayload> | null;
+        return { res, payload };
+      };
+
+      let { res, payload } = await attemptAttach();
+
+      // If a stale raw DNS record (e.g. legacy CNAME to workers.dev) blocks Custom Domain attachment, remove & retry once
+      if (!res.ok || !payload?.success || !payload.result?.id) {
+        const errText = formatCfApiErrors(payload?.errors, '');
+        const hasDnsConflict =
+          /already exists|dns record|conflict|81053|10002/i.test(errText) &&
+          Boolean(options.zoneApiToken?.trim() || token);
+        if (hasDnsConflict) {
+          const dnsToken = (options.zoneApiToken || token).trim();
+          const existingDns = await queryCloudflareDnsRecordsByName(dnsToken, cleanZoneId, cleanHostname);
+          if (existingDns.length > 0) {
+            for (const rec of existingDns) {
+              await deleteCloudflareDnsRecord(dnsToken, cleanZoneId, rec.id).catch(() => {});
+            }
+            const retried = await attemptAttach();
+            res = retried.res;
+            payload = retried.payload;
+          }
+        }
+      }
+
+      if (res.ok && payload?.success && payload.result?.id) {
+        return {
+          ok: true,
+          record_id: `wdom:${cleanAccountId}:${payload.result.id}`,
+          name: payload.result.hostname || cleanHostname,
+          content: payload.result.service || cleanService,
+          proxied: true,
+          updated: true,
+          routing_mode: 'worker_custom_domain',
+        };
+      }
+
+      lastError = formatCfApiErrors(
+        payload?.errors,
+        `Workers Custom Domain API failed (HTTP ${res.status}).`
+      );
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Unable to reach Workers Custom Domain API.';
+    }
+  }
+
+  return { ok: false, error: lastError };
 }
 
 interface CfDnsRecordPayload {
@@ -600,27 +779,190 @@ interface CfDnsRecordPayload {
   ttl?: number;
 }
 
+function formatCfApiErrors(
+  errors: Array<{ code?: number; message?: string }> | undefined,
+  fallback: string
+): string {
+  const formatted = Array.isArray(errors)
+    ? errors
+        .map((e) => (e?.code ? `[${e.code}] ${e.message}` : e?.message))
+        .filter(Boolean)
+        .join('; ')
+    : '';
+  return formatted || fallback;
+}
+
+async function queryCloudflareDnsRecordsByName(
+  apiToken: string,
+  zoneId: string,
+  cleanName: string
+): Promise<CfDnsRecordPayload[]> {
+  try {
+    const res = await fetch(
+      `${CF_API_BASE}/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(cleanName)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    const payload = (await res.json().catch(() => null)) as CfEnvelope<CfDnsRecordPayload[]> | null;
+    if (!res.ok || !payload?.success || !Array.isArray(payload.result)) {
+      return [];
+    }
+    return payload.result.filter(
+      (r) => r?.id && (r.name || '').trim().toLowerCase().replace(/\.$/, '') === cleanName
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function updateCloudflareDnsRecordByPut(
+  apiToken: string,
+  zoneId: string,
+  recordId: string,
+  recordBody: {
+    type: 'CNAME';
+    name: string;
+    content: string;
+    proxied: boolean;
+    ttl: number;
+    comment?: string;
+  }
+): Promise<CloudflareDnsRecordResult> {
+  const response = await fetch(
+    `${CF_API_BASE}/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(recordId)}`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(recordBody),
+      signal: AbortSignal.timeout(8000),
+    }
+  );
+
+  const payload = (await response.json().catch(() => null)) as CfEnvelope<CfDnsRecordPayload> | null;
+  if (!response.ok || !payload?.success || !payload.result?.id) {
+    return {
+      ok: false,
+      error: formatCfApiErrors(
+        payload?.errors,
+        `Cloudflare DNS record update failed (HTTP ${response.status}).`
+      ),
+    };
+  }
+
+  return {
+    ok: true,
+    record_id: payload.result.id,
+    name: payload.result.name,
+    content: payload.result.content,
+    proxied: Boolean(payload.result.proxied),
+    updated: true,
+  };
+}
+
+async function upsertExistingRecordsForHost(
+  apiToken: string,
+  zoneId: string,
+  existingRecords: CfDnsRecordPayload[],
+  recordBody: {
+    type: 'CNAME';
+    name: string;
+    content: string;
+    proxied: boolean;
+    ttl: number;
+    comment?: string;
+  }
+): Promise<CloudflareDnsRecordResult | null> {
+  // Prioritize existing CNAME, otherwise A / AAAA / first record matching the host
+  const conflicting = existingRecords.filter((r) =>
+    ['CNAME', 'A', 'AAAA'].includes((r.type || '').toUpperCase())
+  );
+  const candidates = conflicting.length > 0 ? conflicting : existingRecords;
+  if (candidates.length === 0) return null;
+
+  const primary =
+    candidates.find((r) => (r.type || '').toUpperCase() === 'CNAME') ?? candidates[0];
+
+  // If both A and AAAA exist for the same host, remove extras so PUT to CNAME succeeds cleanly
+  if (conflicting.length > 1) {
+    for (const extra of conflicting) {
+      if (extra.id !== primary.id) {
+        await deleteCloudflareDnsRecord(apiToken, zoneId, extra.id).catch(() => {});
+      }
+    }
+  }
+
+  return updateCloudflareDnsRecordByPut(apiToken, zoneId, primary.id, recordBody);
+}
+
 /**
- * Creates a proxied (`proxied: true`) CNAME record on the Master Domain Cloudflare Zone
- * (`POST /client/v4/zones/{zone_id}/dns_records`) so Universal SSL is provisioned automatically.
+ * Idempotently creates or updates a proxied (`proxied: true`) CNAME record on a Cloudflare Zone
+ * (`GET ?name=` -> `PUT` if present, otherwise `POST`, with automatic `81053` conflict fallback to `GET` -> `PUT`)
+ * so Universal SSL is provisioned automatically without failing on rebuilds/redeploys.
  */
 export async function createProxiedCnameRecord(
   apiToken: string,
   zoneId: string,
   subdomainFqdn: string,
   targetHost: string,
-  comment?: string
+  comment?: string,
+  options?: { proxied?: boolean }
 ): Promise<CloudflareDnsRecordResult> {
   const cleanZoneId = zoneId.trim();
   const cleanToken = apiToken.trim();
   const cleanName = subdomainFqdn.trim().toLowerCase().replace(/\.$/, '');
-  const cleanTarget = targetHost.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/\.$/, '');
+  const cleanTarget = targetHost
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(/\.$/, '');
+  const proxiedFlag = options?.proxied !== false;
 
   if (!cleanZoneId || !cleanToken || !cleanName || !cleanTarget) {
     return { ok: false, error: 'Zone ID, API token, subdomain, and CNAME target are required.' };
   }
 
+  const recordBody = {
+    type: 'CNAME' as const,
+    name: cleanName,
+    content: cleanTarget,
+    proxied: proxiedFlag,
+    ttl: 1, // Automatic TTL
+    ...(comment ? { comment: comment.slice(0, 100) } : {}),
+  };
+
   try {
+    // 1. Pre-check for an existing DNS record with the same host name
+    const existingRecords = await queryCloudflareDnsRecordsByName(
+      cleanToken,
+      cleanZoneId,
+      cleanName
+    );
+    if (existingRecords.length > 0) {
+      const updated = await upsertExistingRecordsForHost(
+        cleanToken,
+        cleanZoneId,
+        existingRecords,
+        recordBody
+      );
+      if (updated) {
+        return {
+          ...updated,
+          routing_mode: updated.proxied ? 'dns_cname_proxied' : 'dns_cname_only',
+        };
+      }
+    }
+
+    // 2. Create new record via POST
     const response = await fetch(
       `${CF_API_BASE}/zones/${encodeURIComponent(cleanZoneId)}/dns_records`,
       {
@@ -629,38 +971,62 @@ export async function createProxiedCnameRecord(
           Authorization: `Bearer ${cleanToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          type: 'CNAME',
-          name: cleanName,
-          content: cleanTarget,
-          proxied: true,
-          ttl: 1, // Automatic TTL when proxied
-          ...(comment ? { comment: comment.slice(0, 100) } : {}),
-        }),
+        body: JSON.stringify(recordBody),
         signal: AbortSignal.timeout(8000),
       }
     );
 
     const payload = (await response.json().catch(() => null)) as CfEnvelope<CfDnsRecordPayload> | null;
     if (!response.ok || !payload?.success || !payload.result?.id) {
-      const cfErrors = Array.isArray(payload?.errors)
-        ? payload!.errors
-            .map((e) => (e?.code ? `[${e.code}] ${e.message}` : e?.message))
-            .filter(Boolean)
-            .join('; ')
-        : '';
+      const isAlreadyExists81053 =
+        Array.isArray(payload?.errors) &&
+        payload!.errors.some(
+          (e) =>
+            Number(e?.code) === 81053 ||
+            (typeof e?.message === 'string' && /already exists/i.test(e.message))
+        );
+
+      // 3. Fallback when POST returns [81053] "An A, AAAA, or CNAME record with that host already exists"
+      if (isAlreadyExists81053) {
+        const conflictRecords = await queryCloudflareDnsRecordsByName(
+          cleanToken,
+          cleanZoneId,
+          cleanName
+        );
+        if (conflictRecords.length > 0) {
+          const fallbackUpdated = await upsertExistingRecordsForHost(
+            cleanToken,
+            cleanZoneId,
+            conflictRecords,
+            recordBody
+          );
+          if (fallbackUpdated) {
+            return {
+              ...fallbackUpdated,
+              routing_mode: fallbackUpdated.proxied ? 'dns_cname_proxied' : 'dns_cname_only',
+            };
+          }
+        }
+      }
+
       return {
         ok: false,
-        error: cfErrors || `Cloudflare DNS record creation failed (HTTP ${response.status}).`,
+        error: formatCfApiErrors(
+          payload?.errors,
+          `Cloudflare DNS record creation failed (HTTP ${response.status}).`
+        ),
       };
     }
 
+    const isProxied = Boolean(payload.result.proxied);
     return {
       ok: true,
       record_id: payload.result.id,
       name: payload.result.name,
       content: payload.result.content,
-      proxied: Boolean(payload.result.proxied),
+      proxied: isProxied,
+      updated: false,
+      routing_mode: isProxied ? 'dns_cname_proxied' : 'dns_cname_only',
     };
   } catch (err) {
     return {
@@ -671,19 +1037,71 @@ export async function createProxiedCnameRecord(
 }
 
 /**
- * Deletes an orphaned subdomain DNS record (`DELETE /client/v4/zones/{zone_id}/dns_records/{record_id}`)
+ * Deletes an orphaned subdomain DNS record (`DELETE /zones/{zone_id}/dns_records/{record_id}`)
+ * or Workers Custom Domain binding (`DELETE /accounts/{account_id}/workers/domains/{id}`)
  * when a demo host expires or a reseller host is deleted.
  */
 export async function deleteCloudflareDnsRecord(
   apiToken: string,
   zoneId: string,
-  recordId: string
+  recordId: string,
+  workerApiToken?: string | null
 ): Promise<{ ok: boolean; deleted: boolean; alreadyGone?: boolean; error?: string }> {
   const cleanZoneId = zoneId.trim();
   const cleanToken = apiToken.trim();
   const cleanRecordId = recordId.trim();
 
-  if (!cleanZoneId || !cleanToken || !cleanRecordId) {
+  if (!cleanRecordId || (!cleanToken && !workerApiToken?.trim())) {
+    return { ok: false, deleted: false, error: 'Missing apiToken or recordId.' };
+  }
+
+  const parsedWorkerDomain = parseWorkerCustomDomainRef(cleanRecordId);
+  if (parsedWorkerDomain.isWorkerDomain) {
+    let targetAccountId = parsedWorkerDomain.accountId;
+    if (!targetAccountId && cleanZoneId && cleanToken) {
+      const zoneInfo = await fetchZoneDetails(cleanToken, cleanZoneId);
+      targetAccountId = zoneInfo?.account_id ?? null;
+    }
+    if (!targetAccountId || !parsedWorkerDomain.domainId) {
+      return { ok: false, deleted: false, error: 'Missing account_id or domain_id for Workers Custom Domain cleanup.' };
+    }
+
+    const tokens = Array.from(
+      new Set([workerApiToken?.trim(), cleanToken].filter((t): t is string => Boolean(t)))
+    );
+    let lastError = 'Failed to delete Workers Custom Domain.';
+    for (const token of tokens) {
+      try {
+        const res = await fetch(
+          `${CF_API_BASE}/accounts/${encodeURIComponent(targetAccountId)}/workers/domains/${encodeURIComponent(parsedWorkerDomain.domainId)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        if (res.status === 404) {
+          return { ok: true, deleted: true, alreadyGone: true };
+        }
+        const payload = (await res.json().catch(() => null)) as CfEnvelope<unknown> | null;
+        if (res.ok && payload?.success !== false) {
+          return { ok: true, deleted: true };
+        }
+        lastError = formatCfApiErrors(
+          payload?.errors,
+          `Workers Custom Domain delete failed (HTTP ${res.status}).`
+        );
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'Failed to delete Workers Custom Domain.';
+      }
+    }
+    return { ok: false, deleted: false, error: lastError };
+  }
+
+  if (!cleanZoneId || !cleanToken) {
     return { ok: false, deleted: false, error: 'Missing zoneId, apiToken, or recordId.' };
   }
 
@@ -735,16 +1153,65 @@ export async function deleteCloudflareDnsRecord(
 }
 
 /**
- * Checks whether a Master Domain proxied CNAME record is live & SSL active or has a DNS error.
+ * Checks whether a Master Domain subdomain (Workers Custom Domain or CNAME record) is live & SSL active.
  */
 export async function checkSubdomainDnsRecordStatus(
   apiToken: string,
   zoneId: string,
-  recordId: string
+  recordId: string,
+  workerApiToken?: string | null
 ): Promise<{
   status: 'live_ssl_active' | 'propagating' | 'dns_error';
   detail: string;
 }> {
+  const parsedWorkerDomain = parseWorkerCustomDomainRef(recordId);
+  if (parsedWorkerDomain.isWorkerDomain) {
+    let targetAccountId = parsedWorkerDomain.accountId;
+    if (!targetAccountId && zoneId.trim() && apiToken.trim()) {
+      const zoneInfo = await fetchZoneDetails(apiToken, zoneId);
+      targetAccountId = zoneInfo?.account_id ?? null;
+    }
+    if (!targetAccountId || !parsedWorkerDomain.domainId) {
+      return {
+        status: 'dns_error',
+        detail: 'Unable to resolve Cloudflare Account ID for Workers Custom Domain check.',
+      };
+    }
+
+    const tokens = Array.from(
+      new Set([workerApiToken?.trim(), apiToken.trim()].filter((t): t is string => Boolean(t)))
+    );
+    let lastDetail = 'Workers Custom Domain binding not found.';
+    for (const token of tokens) {
+      try {
+        const res = await fetch(
+          `${CF_API_BASE}/accounts/${encodeURIComponent(targetAccountId)}/workers/domains/${encodeURIComponent(parsedWorkerDomain.domainId)}`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            signal: AbortSignal.timeout(6000),
+          }
+        );
+        const payload = (await res.json().catch(() => null)) as CfEnvelope<CfWorkerDomainPayload> | null;
+        if (res.ok && payload?.success && payload.result?.id) {
+          return {
+            status: 'live_ssl_active',
+            detail: `Workers Custom Domain ${payload.result.hostname} -> Worker "${payload.result.service}" (${payload.result.environment || 'production'}) is active with Cloudflare Edge SSL.`,
+          };
+        }
+        lastDetail =
+          payload?.errors?.[0]?.message ||
+          `Workers Custom Domain check returned HTTP ${res.status}.`;
+      } catch (err) {
+        lastDetail = err instanceof Error ? err.message : 'Failed to verify Workers Custom Domain.';
+      }
+    }
+    return { status: 'dns_error', detail: lastDetail };
+  }
+
   try {
     const response = await fetch(
       `${CF_API_BASE}/zones/${encodeURIComponent(zoneId.trim())}/dns_records/${encodeURIComponent(recordId.trim())}`,
@@ -767,7 +1234,7 @@ export async function checkSubdomainDnsRecordStatus(
     if (!payload.result.proxied) {
       return {
         status: 'propagating',
-        detail: `CNAME ${payload.result.name} exists (DNS-only); enable Cloudflare proxy for automatic edge SSL.`,
+        detail: `CNAME ${payload.result.name} exists (DNS-only fallback to avoid Error 1014 cross-account CNAME ban). Host Worker & Domain Zone in the same Cloudflare account for full Edge SSL.`,
       };
     }
     return {
