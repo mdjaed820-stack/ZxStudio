@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   normalizeCnameTargetHost,
   normalizeDomain,
@@ -70,10 +70,12 @@ export function ManagedDomainsPoolCard({
   const [showToken, setShowToken] = useState(false);
   const [reuseFromDomainId, setReuseFromDomainId] = useState('');
   const [defaultCnameTarget, setDefaultCnameTarget] = useState('');
+  const formRef = useRef<HTMLFormElement | null>(null);
   const [routerAccountId, setRouterAccountId] = useState('');
   const [routerKvNamespaceId, setRouterKvNamespaceId] = useState('');
   const [routerTokenMode, setRouterTokenMode] = useState<'new' | 'reuse'>('new');
   const [routerApiTokenInput, setRouterApiTokenInput] = useState('');
+  const [clearRouterToken, setClearRouterToken] = useState(false);
   const [showRouterToken, setShowRouterToken] = useState(false);
   const [reuseRouterFromDomainId, setReuseRouterFromDomainId] = useState('');
   const [allowForDemo, setAllowForDemo] = useState(true);
@@ -117,6 +119,11 @@ export function ManagedDomainsPoolCard({
 
   const activeCount = managedDomains.filter((d) => d.is_active).length;
 
+  const editingDomain = editingId
+    ? managedDomains.find((d) => d.id === editingId) ?? null
+    : null;
+  const hasSavedRouterToken = Boolean(editingDomain?.has_router_api_token && !clearRouterToken);
+
   const resetForm = () => {
     setEditingId(null);
     setDomainName('');
@@ -130,6 +137,7 @@ export function ManagedDomainsPoolCard({
     setRouterKvNamespaceId('');
     setRouterTokenMode('new');
     setRouterApiTokenInput('');
+    setClearRouterToken(false);
     setShowRouterToken(false);
     setReuseRouterFromDomainId(domainsWithRouterTokens[0]?.id ?? '');
     setAllowForDemo(true);
@@ -141,6 +149,9 @@ export function ManagedDomainsPoolCard({
   const openAddForm = () => {
     resetForm();
     setShowForm(true);
+    window.setTimeout(() => {
+      formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 50);
   };
 
   const openEditForm = (dom: ManagedDomainRecord) => {
@@ -156,6 +167,7 @@ export function ManagedDomainsPoolCard({
     setRouterKvNamespaceId(dom.router_kv_namespace_id || '');
     setRouterTokenMode('new');
     setRouterApiTokenInput('');
+    setClearRouterToken(false);
     setShowRouterToken(false);
     setReuseRouterFromDomainId('');
     setAllowForDemo(dom.allow_for_demo);
@@ -163,6 +175,9 @@ export function ManagedDomainsPoolCard({
     setIsActive(dom.is_active);
     setFormFeedback(null);
     setShowForm(true);
+    window.setTimeout(() => {
+      formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 50);
   };
 
   const handleTestFormConnection = async () => {
@@ -340,6 +355,7 @@ export function ManagedDomainsPoolCard({
             routerTokenMode === 'reuse' && reuseRouterFromDomainId
               ? reuseRouterFromDomainId
               : undefined,
+          clear_router_api_token: clearRouterToken || undefined,
           allow_for_demo: allowForDemo,
           allow_for_reseller: allowForReseller,
           is_active: isActive,
@@ -495,6 +511,7 @@ export function ManagedDomainsPoolCard({
       {/* Add / Edit Managed Domain Form */}
       {showForm && (
         <form
+          ref={formRef}
           onSubmit={handleSubmitForm}
           className="rounded-xl bg-[#06070c] border border-indigo-400/25 p-4 sm:p-5 space-y-4"
         >
@@ -711,32 +728,34 @@ export function ManagedDomainsPoolCard({
           </div>
 
           {/* Reverse Proxy Router Worker (ROUTES_KV) */}
-          <div className="rounded-xl border border-cyan-500/20 bg-[#0b0c12]/80 p-4 space-y-3">
+          <div className="rounded-xl border border-cyan-500/25 bg-[#0b0c12]/90 p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Database className="h-4 w-4 text-cyan-400 shrink-0" aria-hidden="true" />
                 <span className="text-xs font-semibold text-white">
-                  Reverse Proxy Router Worker (<code className="font-mono text-cyan-300">ROUTES_KV</code>)
+                  Reverse Proxy Router (<code className="font-mono text-cyan-300">ROUTES_KV</code>)
                 </span>
               </div>
               <span className="text-[11px] text-slate-400">
-                Eliminates Error 1014 for cross-account <code className="font-mono">*.workers.dev</code> targets
+                Auto-syncs subdomains to <code className="font-mono">ROUTES_KV</code> &amp; eliminates Error 1014
               </span>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <div>
                 <label htmlFor="pool-router-account-id" className="block text-xs font-medium text-slate-300 mb-1">
-                  Router Account ID (<code className="font-mono text-cyan-300">router_account_id</code>)
+                  Router Account ID (Cloudflare)
                 </label>
                 <input
                   id="pool-router-account-id"
+                  name="router_account_id"
+                  type="text"
                   value={routerAccountId}
                   onChange={(e) => {
                     setRouterAccountId(e.target.value);
                     setFormFeedback(null);
                   }}
-                  placeholder="32-char Account ID owning zx-router"
+                  placeholder="32-char Cloudflare Account ID"
                   autoComplete="off"
                   className="w-full h-10 px-3 rounded-lg bg-[#06070c] border border-white/[0.12] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500"
                 />
@@ -744,16 +763,18 @@ export function ManagedDomainsPoolCard({
 
               <div>
                 <label htmlFor="pool-router-kv-id" className="block text-xs font-medium text-slate-300 mb-1">
-                  KV Namespace ID (<code className="font-mono text-cyan-300">router_kv_namespace_id</code>)
+                  Router KV Namespace ID (<code className="font-mono text-cyan-300">ROUTES_KV</code>)
                 </label>
                 <input
                   id="pool-router-kv-id"
+                  name="router_kv_namespace_id"
+                  type="text"
                   value={routerKvNamespaceId}
                   onChange={(e) => {
                     setRouterKvNamespaceId(e.target.value);
                     setFormFeedback(null);
                   }}
-                  placeholder="ROUTES_KV namespace ID"
+                  placeholder="32-char ROUTES_KV Namespace ID"
                   autoComplete="off"
                   className="w-full h-10 px-3 rounded-lg bg-[#06070c] border border-white/[0.12] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500"
                 />
@@ -762,43 +783,65 @@ export function ManagedDomainsPoolCard({
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="pool-router-token" className="text-xs font-medium text-slate-300">
-                    Router KV API Token
+                    Router API Token (KV Edit)
                   </label>
-                  {domainsWithRouterTokens.length > 0 && (
-                    <div className="inline-flex rounded-md border border-white/[0.1] bg-[#06070c] p-0.5 text-[10px]">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRouterTokenMode('new');
-                          setFormFeedback(null);
-                        }}
-                        className={`px-1.5 py-0.5 rounded font-medium ${
-                          routerTokenMode === 'new'
-                            ? 'bg-cyan-500/25 text-cyan-200'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        New
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRouterTokenMode('reuse');
-                          if (!reuseRouterFromDomainId && domainsWithRouterTokens[0]) {
-                            setReuseRouterFromDomainId(domainsWithRouterTokens[0].id);
-                          }
-                          setFormFeedback(null);
-                        }}
-                        className={`px-1.5 py-0.5 rounded font-medium ${
-                          routerTokenMode === 'reuse'
-                            ? 'bg-cyan-500/25 text-cyan-200'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        Reuse
-                      </button>
-                    </div>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {hasSavedRouterToken && (
+                      <>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-300">
+                          <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                          Saved {editingDomain?.router_api_token_hint ?? '••••'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setClearRouterToken(true);
+                            setRouterApiTokenInput('');
+                            setRouterTokenMode('new');
+                          }}
+                          className="text-[10px] text-rose-300 hover:text-rose-200 underline"
+                        >
+                          Clear
+                        </button>
+                      </>
+                    )}
+                    {domainsWithRouterTokens.length > 0 && (
+                      <div className="inline-flex rounded-md border border-white/[0.1] bg-[#06070c] p-0.5 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRouterTokenMode('new');
+                            setFormFeedback(null);
+                          }}
+                          className={`px-1.5 py-0.5 rounded font-medium ${
+                            routerTokenMode === 'new'
+                              ? 'bg-cyan-500/25 text-cyan-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          New
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRouterTokenMode('reuse');
+                            setClearRouterToken(false);
+                            if (!reuseRouterFromDomainId && domainsWithRouterTokens[0]) {
+                              setReuseRouterFromDomainId(domainsWithRouterTokens[0].id);
+                            }
+                            setFormFeedback(null);
+                          }}
+                          className={`px-1.5 py-0.5 rounded font-medium ${
+                            routerTokenMode === 'reuse'
+                              ? 'bg-cyan-500/25 text-cyan-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Reuse
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {routerTokenMode === 'reuse' && domainsWithRouterTokens.length > 0 ? (
@@ -821,16 +864,18 @@ export function ManagedDomainsPoolCard({
                   <div className="relative">
                     <input
                       id="pool-router-token"
+                      name="router_api_token"
                       type={showRouterToken ? 'text' : 'password'}
                       value={routerApiTokenInput}
                       onChange={(e) => {
                         setRouterApiTokenInput(e.target.value);
+                        if (clearRouterToken) setClearRouterToken(false);
                         setFormFeedback(null);
                       }}
                       placeholder={
-                        editingId
-                          ? 'Leave blank to keep saved Router KV token'
-                          : 'Workers KV Storage: Edit permission'
+                        hasSavedRouterToken
+                          ? 'Saved •••••• (leave blank to keep, or paste new)'
+                          : 'Workers KV Storage: Edit API token'
                       }
                       autoComplete="new-password"
                       className="w-full h-10 pl-3 pr-10 rounded-lg bg-[#06070c] border border-white/[0.12] text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500"
@@ -848,6 +893,11 @@ export function ManagedDomainsPoolCard({
                       )}
                     </button>
                   </div>
+                )}
+                {clearRouterToken && (
+                  <p className="text-[10px] text-amber-300">
+                    Saved Router API token will be cleared when you click Save Changes.
+                  </p>
                 )}
               </div>
             </div>
@@ -960,14 +1010,18 @@ export function ManagedDomainsPoolCard({
                           <span className="text-rose-300">Missing</span>
                         )}
                       </span>
-                      {dom.router_kv_namespace_id && dom.router_account_id && (
-                        <span>
-                          ROUTES_KV:{' '}
-                          <span className={dom.has_router_api_token ? 'text-cyan-300' : 'text-amber-300'}>
-                            {dom.router_kv_namespace_id.slice(0, 8)}… ({dom.router_api_token_hint ?? (dom.has_router_api_token ? 'Token Ready' : 'No Token')})
+                      <span>
+                        ROUTES_KV:{' '}
+                        {dom.router_account_id && dom.router_kv_namespace_id && dom.has_router_api_token ? (
+                          <span className="text-cyan-300">
+                            {dom.router_kv_namespace_id.slice(0, 8)}… ({dom.router_api_token_hint ?? 'Token Ready'})
                           </span>
-                        </span>
-                      )}
+                        ) : dom.router_account_id || dom.router_kv_namespace_id || dom.has_router_api_token ? (
+                          <span className="text-amber-300">Incomplete (click Edit)</span>
+                        ) : (
+                          <span className="text-slate-500">Not configured</span>
+                        )}
+                      </span>
                       {dom.default_cname_target && (
                         <span>CNAME fallback: {dom.default_cname_target}</span>
                       )}
@@ -1040,9 +1094,10 @@ export function ManagedDomainsPoolCard({
                       type="button"
                       onClick={() => openEditForm(dom)}
                       aria-label={`Edit ${dom.domain_name}`}
-                      className="h-8 w-8 rounded-lg border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.1] text-slate-300 hover:text-white inline-flex items-center justify-center"
+                      className="h-8 px-2.5 rounded-lg border border-white/[0.12] bg-white/[0.05] hover:bg-white/[0.1] text-[11px] font-medium text-slate-200 hover:text-white inline-flex items-center gap-1.5 whitespace-nowrap"
                     >
-                      <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Edit3 className="h-3 w-3" aria-hidden="true" />
+                      Edit
                     </button>
 
                     {isConfirmingDelete ? (

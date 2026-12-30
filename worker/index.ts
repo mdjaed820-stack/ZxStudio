@@ -292,6 +292,7 @@ const ALLOWED_SCHEMA_TABLES = new Set([
   'deployment_logs',
   'support_tickets',
   'demo_deployments',
+  'managed_domains',
 ]);
 
 async function getTableColumns(
@@ -1341,8 +1342,32 @@ async function hydrateManagedDomainRuntime(
   };
 }
 
+let managedDomainsRouterColsReady = false;
+
+async function ensureManagedDomainsRouterColumns(
+  db: HonoAppEnv['Bindings']['MASTER_DB'] | undefined
+): Promise<void> {
+  if (!db) return;
+  await ensureSchema(db);
+  if (managedDomainsRouterColsReady) return;
+  const cols = await getTableColumns(db, 'managed_domains');
+  const required: Array<[string, string]> = [
+    ['router_account_id', `ALTER TABLE managed_domains ADD COLUMN router_account_id TEXT NOT NULL DEFAULT ''`],
+    ['router_kv_namespace_id', `ALTER TABLE managed_domains ADD COLUMN router_kv_namespace_id TEXT NOT NULL DEFAULT ''`],
+    ['router_api_token_enc', `ALTER TABLE managed_domains ADD COLUMN router_api_token_enc TEXT NOT NULL DEFAULT ''`],
+    ['router_api_token_hint', `ALTER TABLE managed_domains ADD COLUMN router_api_token_hint TEXT`],
+  ];
+  for (const [col, sql] of required) {
+    if (!cols.has(col)) {
+      await safeAlterAddColumn(db, sql);
+    }
+  }
+  managedDomainsRouterColsReady = true;
+}
+
 async function listManagedDomains(env: HonoAppEnv['Bindings']): Promise<ManagedDomainRecord[]> {
   if (!env.MASTER_DB) return [];
+  await ensureManagedDomainsRouterColumns(env.MASTER_DB);
   await ensureLegacyMasterDomainMigrated(env);
   const rows = await env.MASTER_DB.prepare(
     `SELECT * FROM managed_domains ORDER BY is_active DESC, created_at ASC`
@@ -7733,6 +7758,7 @@ app.get('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) => 
 
 // POST /api/admin/managed-domains — Add a base domain to the Managed Domains Pool (supports reusing DNS/Router tokens)
 app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) => {
+  await ensureManagedDomainsRouterColumns(c.env.MASTER_DB);
   const body = (await c.req.json().catch(() => ({}))) as {
     domain_name?: string;
     zone_id?: string;
@@ -7879,6 +7905,7 @@ app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) =>
 });
 
 async function handleUpdateManagedDomain(c: AppContext) {
+  await ensureManagedDomainsRouterColumns(c.env.MASTER_DB);
   const id = (c.req.param('id') ?? '').trim();
   if (!id) return c.json({ error: 'Managed domain ID is required.' }, 400);
 
@@ -9178,6 +9205,8 @@ app.post('/api/admin/test-all-apis', verifyAdminAuth, async (c: AppContext) => {
       if (!c.env.MASTER_DB) {
         return { status: 'error', summary: 'Database unavailable.' };
       }
+      await ensureManagedDomainsRouterColumns(c.env.MASTER_DB);
+      await ensureLegacyMasterDomainMigrated(c.env);
       const rows = await c.env.MASTER_DB.prepare(
         `SELECT * FROM managed_domains WHERE is_active = 1 ORDER BY created_at ASC`
       ).all<ManagedDomainDbRow>();
