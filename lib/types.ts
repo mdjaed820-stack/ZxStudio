@@ -537,6 +537,31 @@ export type HonoAppEnv = {
   };
 };
 
+export type ApiDiagnosticStatus = 'ok' | 'error' | 'warning' | 'unconfigured';
+
+export interface ApiDiagnosticCheckResult {
+  key: string;
+  label: string;
+  status: ApiDiagnosticStatus;
+  latency_ms: number;
+  summary: string;
+  detail?: string;
+}
+
+export interface AllApisTestResult {
+  ok: boolean;
+  tested_at: string;
+  summary: {
+    total: number;
+    passed: number;
+    failed: number;
+    warnings: number;
+    unconfigured: number;
+  };
+  checks: ApiDiagnosticCheckResult[];
+  error?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Pure Domain Normalization & Validation
 // ---------------------------------------------------------------------------

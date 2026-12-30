@@ -20,6 +20,7 @@ import {
   selectBestFitAccount,
   validateHostAgainstProtectedRoots,
   validateTrxId,
+  type AllApisTestResult,
   type BotIntroButton,
   type BotIntroConfig,
   type BotIntroParseMode,
@@ -5073,6 +5074,58 @@ export function useControlStore() {
     [showNotice]
   );
 
+  const testAllAdminApis = useCallback(async (): Promise<AllApisTestResult> => {
+    try {
+      const res = await fetch('/api/admin/test-all-apis', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = (await res.json().catch(() => null)) as
+        | (AllApisTestResult & { error?: string })
+        | null;
+
+      if (!res.ok || !data || !Array.isArray(data.checks)) {
+        const message =
+          data?.error ??
+          (res.status === 401
+            ? 'Admin session expired. Sign in again to run API diagnostics.'
+            : `All-API test failed (HTTP ${res.status}).`);
+        showNotice('error', message);
+        return {
+          ok: false,
+          tested_at: new Date().toISOString(),
+          summary: { total: 0, passed: 0, failed: 1, warnings: 0, unconfigured: 0 },
+          checks: [],
+          error: message,
+        };
+      }
+
+      if (data.summary.failed > 0) {
+        showNotice(
+          'error',
+          `API Diagnostics: ${data.summary.passed} passed, ${data.summary.failed} failed, ${data.summary.unconfigured} unconfigured.`
+        );
+      } else {
+        showNotice(
+          'success',
+          `API Diagnostics passed (${data.summary.passed} online, ${data.summary.warnings} warnings, ${data.summary.unconfigured} unconfigured).`
+        );
+      }
+      return data;
+    } catch {
+      const message = 'Network error while running All API diagnostics.';
+      showNotice('error', message);
+      return {
+        ok: false,
+        tested_at: new Date().toISOString(),
+        summary: { total: 0, passed: 0, failed: 1, warnings: 0, unconfigured: 0 },
+        checks: [],
+        error: message,
+      };
+    }
+  }, [showNotice]);
+
   const runCronMaintenance = useCallback(() => {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
@@ -5239,6 +5292,7 @@ export function useControlStore() {
     deleteManagedDomain,
     testManagedDomainConnection,
     checkSubdomainDns,
+    testAllAdminApis,
     saveSettings,
     runCronMaintenance,
   };

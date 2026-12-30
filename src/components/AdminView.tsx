@@ -44,6 +44,7 @@ import {
   ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
   validateHostAgainstProtectedRoots,
+  type AllApisTestResult,
   type BotIntroConfig,
   type Buyer,
   type CapacityWeight,
@@ -268,6 +269,7 @@ interface AdminViewProps {
     cloudflare_dns_api_token?: string;
   }) => Promise<MasterDomainTestResult>;
   onCheckSubdomainDns?: (deploymentId: string) => Promise<SubdomainDnsCheckResult>;
+  onTestAllApis?: () => Promise<AllApisTestResult>;
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
   onRunCron: () => void;
   onExitAdmin?: () => void;
@@ -392,6 +394,7 @@ export function AdminView({
   onDeleteManagedDomain,
   onTestManagedDomain,
   onCheckSubdomainDns,
+  onTestAllApis,
   onSaveSettings,
   onRunCron,
   onExitAdmin,
@@ -2113,6 +2116,7 @@ export function AdminView({
               onUploadBrandAsset={onUploadBrandAsset}
               onRemoveBrandAsset={onRemoveBrandAsset}
               onTestGithubConnection={onTestGithubConnection}
+              onTestAllApis={onTestAllApis}
               onRunCron={onRunCron}
             />
           )}

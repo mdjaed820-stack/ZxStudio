@@ -1,8 +1,10 @@
 import {
+  Activity,
   AlertTriangle,
   Check,
   CheckCircle2,
   Chrome,
+  CircleSlash,
   Copy,
   CreditCard,
   Eye,
@@ -24,11 +26,13 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
+  XCircle,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   isSafeBrandAssetUrl,
   resolveRuntimeOrigin,
+  type AllApisTestResult,
   type BotIntroConfig,
   type CronRunRecord,
   type DeploymentLog,
@@ -95,6 +99,7 @@ interface AdminSettingsPanelProps {
   onUploadBrandAsset?: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
   onRemoveBrandAsset?: (target: 'logo' | 'favicon') => Promise<ActionResult>;
   onTestGithubConnection?: (inlineToken?: string) => Promise<GithubTestResult>;
+  onTestAllApis?: () => Promise<AllApisTestResult>;
   onRunCron: () => void;
 }
 
@@ -136,6 +141,7 @@ export function AdminSettingsPanel({
   onUploadBrandAsset,
   onRemoveBrandAsset,
   onTestGithubConnection,
+  onTestAllApis,
   onRunCron,
 }: AdminSettingsPanelProps) {
   const [form, setForm] = useState<SystemSettings>(settings);
@@ -148,6 +154,8 @@ export function AdminSettingsPanel({
     kind: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [allApisTesting, setAllApisTesting] = useState(false);
+  const [allApisResult, setAllApisResult] = useState<AllApisTestResult | null>(null);
   const [uploadingTarget, setUploadingTarget] = useState<'logo' | 'favicon' | null>(null);
   const [adminPasswordInput, setAdminPasswordInput] = useState('');
   const [saving, setSaving] = useState(false);
@@ -372,6 +380,17 @@ export function AdminSettingsPanel({
     }
   };
 
+  const handleTestAllApis = async () => {
+    if (!onTestAllApis) return;
+    setAllApisTesting(true);
+    try {
+      const res = await onTestAllApis();
+      setAllApisResult(res);
+    } finally {
+      setAllApisTesting(false);
+    }
+  };
+
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -448,6 +467,158 @@ export function AdminSettingsPanel({
 
   return (
     <div className="space-y-6">
+      {/* ALL-IN-ONE PLATFORM API DIAGNOSTICS CARD */}
+      <section className="awd-surface rounded-2xl p-5 sm:p-6 space-y-4 border border-sky-400/20">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <Activity className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
+                System &amp; Integrations API Diagnostics
+              </h2>
+              {allApisResult && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                    allApisResult.summary.failed > 0
+                      ? 'border-rose-500/35 bg-rose-500/15 text-rose-300'
+                      : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                  }`}
+                >
+                  {allApisResult.summary.passed}/{allApisResult.summary.total} Passed
+                  {allApisResult.summary.failed > 0 ? ` · ${allApisResult.summary.failed} Failed` : ''}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Run a live non-destructive check across D1, R2, GitHub Actions, Managed Domains DNS, ROUTES_KV Router, Cloudflare Pool accounts, TakaPulse, Telegram Bot, and Google OAuth.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={allApisTesting || !onTestAllApis}
+            onClick={() => void handleTestAllApis()}
+            className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto disabled:opacity-60"
+          >
+            {allApisTesting ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                Testing All APIs…
+              </>
+            ) : (
+              <>
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                Test All APIs
+              </>
+            )}
+          </button>
+        </div>
+
+        {allApisResult?.error && allApisResult.checks.length === 0 && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-500/35 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2"
+          >
+            <XCircle className="h-4 w-4 text-rose-400 shrink-0" aria-hidden="true" />
+            <span>{allApisResult.error}</span>
+          </div>
+        )}
+
+        {allApisResult && allApisResult.checks.length > 0 && (
+          <div className="space-y-3 pt-2 border-t border-white/[0.08]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+              <div className="flex flex-wrap items-center gap-3 tabular-nums">
+                <span className="text-emerald-300 font-medium">
+                  {allApisResult.summary.passed} Online
+                </span>
+                <span className="text-rose-300 font-medium">
+                  {allApisResult.summary.failed} Failed
+                </span>
+                <span className="text-amber-300 font-medium">
+                  {allApisResult.summary.warnings} Warnings
+                </span>
+                <span className="text-slate-400">
+                  {allApisResult.summary.unconfigured} Unconfigured
+                </span>
+              </div>
+              <span className="font-mono text-slate-500">
+                Checked {formatRelativeDate(allApisResult.tested_at)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {allApisResult.checks.map((item) => {
+                const statusStyle =
+                  item.status === 'ok'
+                    ? 'border-emerald-500/25 bg-emerald-950/20'
+                    : item.status === 'error'
+                      ? 'border-rose-500/35 bg-rose-950/30'
+                      : item.status === 'warning'
+                        ? 'border-amber-500/30 bg-amber-950/20'
+                        : 'border-white/[0.08] bg-[#070910]';
+
+                return (
+                  <div
+                    key={item.key}
+                    className={`rounded-xl border p-3 space-y-1.5 ${statusStyle}`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {item.status === 'ok' ? (
+                          <CheckCircle2
+                            className="h-3.5 w-3.5 text-emerald-400 shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : item.status === 'error' ? (
+                          <XCircle
+                            className="h-3.5 w-3.5 text-rose-400 shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : item.status === 'warning' ? (
+                          <AlertTriangle
+                            className="h-3.5 w-3.5 text-amber-400 shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <CircleSlash
+                            className="h-3.5 w-3.5 text-slate-500 shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="text-xs font-semibold text-white truncate">
+                          {item.label}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                        {item.latency_ms}ms
+                      </span>
+                    </div>
+                    <p
+                      className={`text-[11px] leading-snug ${
+                        item.status === 'error'
+                          ? 'text-rose-200'
+                          : item.status === 'warning'
+                            ? 'text-amber-200'
+                            : item.status === 'ok'
+                              ? 'text-emerald-200/90'
+                              : 'text-slate-400'
+                      }`}
+                    >
+                      {item.summary}
+                    </p>
+                    {item.detail && (
+                      <p className="text-[10px] font-mono text-slate-400 break-words leading-relaxed">
+                        {item.detail}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* DEDICATED TAKAPULSE PAYMENT GATEWAY CARD */}
       <form
         id="takapulse-settings"

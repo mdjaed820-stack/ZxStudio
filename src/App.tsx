@@ -415,6 +415,7 @@ export default function App() {
             onSaveMasterDomain={store.saveMasterDomain}
             onTestMasterDomain={store.testMasterDomainConnection}
             onCheckSubdomainDns={store.checkSubdomainDns}
+            onTestAllApis={store.testAllAdminApis}
             onSaveSettings={store.saveSettings}
             onRunCron={store.runCronMaintenance}
             onExitAdmin={handleAdminLogout}
