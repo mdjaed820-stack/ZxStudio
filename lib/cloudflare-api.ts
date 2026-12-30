@@ -663,12 +663,20 @@ export function parseWorkerCustomDomainRef(
   return { isWorkerDomain: true, accountId: null, domainId: parts[0] || '' };
 }
 
+export function normalizeKvSubdomainKey(raw: string | null | undefined): string {
+  const rawStr = (raw ?? '').trim();
+  if (!rawStr) return '';
+  const withoutScheme = rawStr.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  const hostPart = withoutScheme.split(/[/?#]/)[0] ?? '';
+  return hostPart.trim().replace(/^[^@]*@/, '').replace(/:\d+$/, '').replace(/\.+$/, '').toLowerCase();
+}
+
 export function formatRouterKvRouteRef(
   accountId: string,
   namespaceId: string,
   subdomainFqdn: string
 ): string {
-  return `kvroute:${accountId.trim()}:${namespaceId.trim()}:${subdomainFqdn.trim().toLowerCase().replace(/\.$/, '')}`;
+  return `kvroute:${accountId.trim()}:${namespaceId.trim()}:${normalizeKvSubdomainKey(subdomainFqdn)}`;
 }
 
 export function parseRouterKvRouteRef(
@@ -684,7 +692,7 @@ export function parseRouterKvRouteRef(
       isRouterKv: true,
       accountId: parts[0].trim(),
       namespaceId: parts[1].trim(),
-      fqdn: parts.slice(2).join(':').trim().toLowerCase().replace(/\.$/, ''),
+      fqdn: normalizeKvSubdomainKey(parts.slice(2).join(':')),
     };
   }
   return { isRouterKv: false };
@@ -766,7 +774,7 @@ export async function upsertRouterKvRoute(options: {
   const cleanToken = options.apiToken.trim();
   const cleanAccountId = options.accountId.trim();
   const cleanNamespaceId = options.namespaceId.trim();
-  const cleanSubdomain = options.subdomainFqdn.trim().toLowerCase().replace(/\.$/, '');
+  const cleanSubdomain = normalizeKvSubdomainKey(options.subdomainFqdn);
   const cleanTargetHost = extractCleanOutputHostname(options.targetOriginUrl, cleanSubdomain);
 
   if (!cleanToken || !cleanAccountId || !cleanNamespaceId || !cleanSubdomain || !cleanTargetHost) {
@@ -776,7 +784,7 @@ export async function upsertRouterKvRoute(options: {
     };
   }
 
-  let resolvedRoot = options.rootDomain?.trim().toLowerCase().replace(/\.$/, '') || null;
+  let resolvedRoot = options.rootDomain?.trim().toLowerCase().replace(/\.+$/, '') || null;
   if (!resolvedRoot && options.zoneId?.trim() && options.zoneApiToken?.trim()) {
     const zoneDetails = await fetchZoneDetails(options.zoneApiToken, options.zoneId);
     resolvedRoot = zoneDetails?.name || null;
@@ -809,7 +817,10 @@ export async function upsertRouterKvRoute(options: {
       cleanSubdomain
     );
     for (const rec of exactDnsRecords) {
-      await deleteCloudflareDnsRecord(cleanZoneToken, cleanZoneId, rec.id).catch(() => {});
+      const recName = normalizeKvSubdomainKey(rec.name);
+      if (recName && recName === cleanSubdomain && !recName.startsWith('*.')) {
+        await deleteCloudflareDnsRecord(cleanZoneToken, cleanZoneId, rec.id).catch(() => {});
+      }
     }
   }
 
@@ -873,7 +884,7 @@ export async function deleteRouterKvRoute(options: {
   const cleanToken = options.apiToken.trim();
   const cleanAccountId = options.accountId.trim();
   const cleanNamespaceId = options.namespaceId.trim();
-  const cleanSubdomain = options.subdomainFqdn.trim().toLowerCase().replace(/\.$/, '');
+  const cleanSubdomain = normalizeKvSubdomainKey(options.subdomainFqdn);
 
   if (!cleanToken || !cleanAccountId || !cleanNamespaceId || !cleanSubdomain) {
     return { ok: false, deleted: false, error: 'Missing Router KV credentials or subdomain key.' };
@@ -1004,15 +1015,38 @@ export function isStrictSubdomainHost(
 export async function resolveWorkerOutputHostnameFromCloudflare(
   apiToken: string,
   cfAccountId: string,
-  workerName: string
+  workerName: string,
+  options?: {
+    fallbackAccountSubdomain?: string | null;
+    allowSubdomainFallbackOnSuccess?: boolean;
+  }
 ): Promise<string | null> {
   const cleanToken = apiToken.trim();
   const cleanAccountId = cfAccountId.trim();
   const cleanWorker = workerName.trim().toLowerCase();
-  if (!cleanToken || !cleanAccountId || !cleanWorker) return null;
+  if (!cleanAccountId || !cleanWorker) return null;
+
+  const rawFallbackSub = (options?.fallbackAccountSubdomain ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\.workers\.dev.*$/i, '')
+    .replace(/[^a-z0-9-]/g, '');
+  const validFallbackSub =
+    rawFallbackSub &&
+    rawFallbackSub !== 'edge-pool' &&
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(rawFallbackSub)
+      ? rawFallbackSub
+      : null;
+
+  if (!cleanToken) {
+    return options?.allowSubdomainFallbackOnSuccess && validFallbackSub
+      ? extractCleanOutputHostname(`${cleanWorker}.${validFallbackSub}.workers.dev`)
+      : null;
+  }
 
   try {
-    // Verify the Worker script actually exists on this account before trusting its workers.dev host
+    // Verify the Worker script exists on this account before resolving its workers.dev host
     const scriptRes = await fetch(
       `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/workers/scripts/${encodeURIComponent(cleanWorker)}`,
       {
@@ -1024,13 +1058,24 @@ export async function resolveWorkerOutputHostnameFromCloudflare(
       }
     );
     if (!scriptRes.ok) {
+      // If token lacks Workers Scripts: Read (401/403) after a confirmed build success, resolve via account workers subdomain
+      if ((scriptRes.status === 401 || scriptRes.status === 403) && options?.allowSubdomainFallbackOnSuccess) {
+        const subFromApi = await fetchAccountWorkersSubdomain(cleanToken, cleanAccountId);
+        const resolvedSub = subFromApi || validFallbackSub;
+        if (resolvedSub) {
+          return extractCleanOutputHostname(`${cleanWorker}.${resolvedSub}.workers.dev`);
+        }
+      }
       return null;
     }
 
-    const accountSub = await fetchAccountWorkersSubdomain(cleanToken, cleanAccountId);
+    const accountSub = (await fetchAccountWorkersSubdomain(cleanToken, cleanAccountId)) || validFallbackSub;
     if (!accountSub) return null;
     return extractCleanOutputHostname(`${cleanWorker}.${accountSub}.workers.dev`);
   } catch {
+    if (options?.allowSubdomainFallbackOnSuccess && validFallbackSub) {
+      return extractCleanOutputHostname(`${cleanWorker}.${validFallbackSub}.workers.dev`);
+    }
     return null;
   }
 }
@@ -1551,7 +1596,7 @@ export async function checkSubdomainDnsRecordStatus(
       }
       return {
         status: 'live_ssl_active',
-        detail: `Reverse Proxy Router (ROUTES_KV) ${parsedKvRoute.fqdn} -> ${targetOrigin} is active with Cloudflare Edge SSL.`,
+        detail: `Synced to ROUTES_KV (${parsedKvRoute.fqdn} -> ${targetOrigin}). Cloudflare Edge SSL active.`,
       };
     } catch (err) {
       return {

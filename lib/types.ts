@@ -521,6 +521,7 @@ export interface WorkerBindings {
   ROUTER_ACCOUNT_ID?: string;    // Optional env fallback for Reverse Proxy Router Cloudflare Account ID
   ROUTER_KV_NAMESPACE_ID?: string; // Optional env fallback for ROUTES_KV namespace ID
   ROUTER_API_TOKEN?: string;     // Optional env fallback for Workers KV Storage: Edit token
+  ZXSTUDIO_BRIDGE_SECRET?: string; // Shared secret (X-Bridge-Secret) for TakaPulse -> ZxStudio APK Build Bridge
 }
 
 export interface AuthUser {
@@ -608,7 +609,30 @@ export function normalizeDomain(rawInput: string): NormalizedDomainResult {
   return { valid: true, normalized: cleaned };
 }
 
-export const PREVIEW_SUBDOMAIN_ROOT = 'preview-app.com';
+export const DEFAULT_MANAGED_ROOT_DOMAIN = 'jahid.one';
+export const PREVIEW_SUBDOMAIN_ROOT = DEFAULT_MANAGED_ROOT_DOMAIN;
+
+export function resolveActiveManagedRootDomain(
+  managedDomains?: Array<{
+    domain_name?: string | null;
+    is_active?: boolean;
+    allow_for_reseller?: boolean;
+    allow_for_demo?: boolean;
+  }> | null,
+  purpose: 'reseller' | 'demo' = 'reseller'
+): string {
+  const list = Array.isArray(managedDomains) ? managedDomains : [];
+  const active = list.filter((d) => d && d.is_active !== false && Boolean(d.domain_name?.trim()));
+  const matched =
+    active.find((d) =>
+      purpose === 'demo' ? d.allow_for_demo !== false : d.allow_for_reseller !== false
+    ) ?? active[0];
+  if (matched?.domain_name) {
+    const check = normalizeDomain(matched.domain_name);
+    if (check.valid) return check.normalized;
+  }
+  return DEFAULT_MANAGED_ROOT_DOMAIN;
+}
 
 export function buildWorkersDevUrl(workerName: string, accountSubdomain: string): string {
   const safeWorker = workerName
@@ -648,16 +672,25 @@ const RESERVED_PREVIEW_SLUGS = new Set([
   'docs',
 ]);
 
-export function normalizePreviewSlug(rawInput: string): {
+export function normalizePreviewSlug(
+  rawInput: string,
+  rootDomain: string = DEFAULT_MANAGED_ROOT_DOMAIN
+): {
   valid: boolean;
   slug: string;
   fullDomain: string;
   error?: string;
 } {
+  const activeRoot = normalizeDomain(rootDomain).normalized || DEFAULT_MANAGED_ROOT_DOMAIN;
+  const escapedRoot = activeRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rootSuffixRegex = new RegExp(`\\.${escapedRoot}$`, 'i');
+
   const cleaned = (rawInput ?? '')
     .trim()
     .toLowerCase()
-    .replace(/\.preview-app\.com$/i, '')
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(rootSuffixRegex, '')
     .replace(/[^a-z0-9-]/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
@@ -667,7 +700,7 @@ export function normalizePreviewSlug(rawInput: string): {
       valid: false,
       slug: '',
       fullDomain: '',
-      error: 'Choose a preview name between 3 and 32 letters, numbers, or hyphens.',
+      error: 'Choose a subdomain name between 3 and 32 letters, numbers, or hyphens.',
     };
   }
 
@@ -676,7 +709,7 @@ export function normalizePreviewSlug(rawInput: string): {
       valid: false,
       slug: '',
       fullDomain: '',
-      error: 'Preview name must start and end with a letter or number.',
+      error: 'Subdomain name must start and end with a letter or number.',
     };
   }
 
@@ -685,14 +718,14 @@ export function normalizePreviewSlug(rawInput: string): {
       valid: false,
       slug: '',
       fullDomain: '',
-      error: 'That preview name is reserved. Try adding your brand name.',
+      error: 'That subdomain name is reserved. Try adding your brand name.',
     };
   }
 
   return {
     valid: true,
     slug: cleaned,
-    fullDomain: `${cleaned}.${PREVIEW_SUBDOMAIN_ROOT}`,
+    fullDomain: `${cleaned}.${activeRoot}`,
   };
 }
 
@@ -1329,6 +1362,219 @@ export function normalizeCustomSubdomainLabel(rawLabel: string): {
   }
   return { valid: true, label: cleaned };
 }
+
+// ---------------------------------------------------------------------------
+// Auto-Fill Product Details & Description Generator
+// ---------------------------------------------------------------------------
+
+export const LEGACY_GENERIC_PRODUCT_DESCRIPTION =
+  'Pre-built bundle deployed with isolated site data and automatic HTTPS protection.';
+
+export interface AutoProductDetailsResult {
+  tagline: string;
+  description: string;
+  features: string[];
+}
+
+function humanizeProductTitle(rawName?: string | null, rawRepo?: string | null): string {
+  const repoLeaf = (rawRepo ?? '').split('/').pop()?.trim() ?? '';
+  const candidate = (rawName ?? '').trim() || repoLeaf || 'Managed App';
+  return candidate
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function buildAutoProductDetails(input: {
+  name?: string | null;
+  slug?: string | null;
+  github_repo?: string | null;
+  domain_mode?: DomainMode;
+  root_domain?: string | null;
+}): AutoProductDetailsResult {
+  const root = normalizeDomain(input.root_domain ?? '').normalized || DEFAULT_MANAGED_ROOT_DOMAIN;
+  const repoLeaf = (input.github_repo ?? '').split('/').pop() ?? '';
+  const haystack = `${input.name ?? ''} ${input.slug ?? ''} ${repoLeaf}`.toLowerCase();
+  const displayName = humanizeProductTitle(input.name, input.github_repo);
+  const hostingFeature =
+    input.domain_mode === 'free_subdomain'
+      ? `Free instant subdomain (*.${root}) with Auto SSL`
+      : `Custom domain or free *.${root} subdomain with Auto SSL`;
+
+  if (/tele[-_\s]?group|group[-_\s]?bot|tg[-_\s]?group/.test(haystack)) {
+    return {
+      tagline: 'Automated Telegram group moderation, welcome flows & member management bot',
+      description:
+        `${displayName} is a managed Telegram group automation and moderation bot with an integrated web control panel. It automates smart welcome greetings with custom media and inline CTA buttons, anti-spam and flood filtering, scheduled group broadcasts, admin role permissions, and member activity analytics with isolated database storage.`,
+      features: [
+        'Custom welcome intro cards, rules & inline CTA buttons',
+        'Anti-spam, link filtering & automated flood protection',
+        'Scheduled announcements, triggers & admin command logs',
+        hostingFeature,
+      ],
+    };
+  }
+
+  if (/topup[-_\s]?buzz|topup|recharge/.test(haystack)) {
+    return {
+      tagline: 'Automated game credit, diamond & digital top-up storefront',
+      description:
+        `${displayName} is a complete digital top-up and game credit storefront engineered for instant local and crypto payments. Buyers browse game/app top-up packages, complete checkout via bKash, Nagad, Rocket, or USDT, and receive automated order fulfillment with live order tracking, reseller rate tiers, and an isolated store admin dashboard.`,
+      features: [
+        'Game credits, vouchers & mobile top-up SKU catalog',
+        'Instant bKash, Nagad, Rocket & USDT checkout integration',
+        'Live order queue, reseller pricing & profit analytics',
+        hostingFeature,
+      ],
+    };
+  }
+
+  if (/telesync|sync[-_\s]?cloud/.test(haystack)) {
+    return {
+      tagline: 'Telegram-backed cloud storage, file indexing & instant streaming portal',
+      description:
+        `${displayName} turns Telegram bots and private channels into an organized edge cloud drive and fast media streaming portal. Upload, index, and categorize files with shareable expiring download links, folder permissions, search filtering, and a responsive web workspace backed by isolated D1 metadata.`,
+      features: [
+        'Unlimited Telegram channel & bot file indexing',
+        'Fast edge streaming & shareable download links',
+        'Folder hierarchy, search & access-token protection',
+        hostingFeature,
+      ],
+    };
+  }
+
+  if (/televault|vault|passdesk/.test(haystack)) {
+    return {
+      tagline: 'Encrypted digital vault, license key delivery & private file locker',
+      description:
+        `${displayName} is a secure digital asset vault and automated delivery system built on Cloudflare Workers and D1. Safely store license keys, private bundles, credentials, and digital downloads with verified buyer authentication, one-time access links, and instant Telegram delivery alerts.`,
+      features: [
+        'Encrypted license key, account & digital asset vault',
+        'One-time buyer unlock links & expiry protection',
+        'Telegram bot notifications & automated stock alerts',
+        hostingFeature,
+      ],
+    };
+  }
+
+  if (/teleshop|tele[-_\s]?shop/.test(haystack)) {
+    return {
+      tagline: 'Telegram Mini App & web storefront for digital goods and subscriptions',
+      description:
+        `${displayName} is an all-in-one Telegram-integrated e-commerce storefront and Mini App for selling digital products, subscriptions, and services. It includes catalog and stock management, instant mobile wallet & crypto payments, automated Telegram receipt notifications, and a private merchant dashboard.`,
+      features: [
+        'Telegram Mini App + responsive web storefront',
+        'Automated digital stock & subscription delivery',
+        'Mobile wallet, TrxID & crypto checkout workflows',
+        hostingFeature,
+      ],
+    };
+  }
+
+  if (/tg[-_\s]?task|task[-_\s]?bot/.test(haystack)) {
+    return {
+      tagline: 'Telegram micro-task, referral reward & campaign automation bot',
+      description:
+        `${displayName} automates paid micro-tasks, Telegram channel/group join verification, multi-level referral rewards, and user payout requests directly inside Telegram alongside a web admin dashboard. Built for community growth campaigns, airdrop tasks, and reward portals.`,
+      features: [
+        'Real-time Telegram channel & group join verification',
+        'Referral tracking, task quotas & user reward wallet',
+        'Admin payout approval queue & anti-abuse checks',
+        hostingFeature,
+      ],
+    };
+  }
+
+  if (/takapulse|pay|gateway|wallet|checkout/.test(haystack)) {
+    return {
+      tagline: 'Automated payment gateway, TrxID verification & merchant checkout hub',
+      description:
+        `${displayName} is a dedicated payment collection and merchant checkout platform supporting mobile wallets (bKash, Nagad, Rocket) and crypto payouts. Includes instant webhook verification, merchant API keys, invoice links, and a real-time transaction audit dashboard.`,
+      features: [
+        'Hosted checkout pages with instant webhook callbacks',
+        'Mobile wallet SMS/TrxID matching & merchant API keys',
+        'Real-time settlement ledger & anti-duplicate checks',
+        hostingFeature,
+      ],
+    };
+  }
+
+  if (/smm|boost/.test(haystack)) {
+    return {
+      tagline: 'Automated social media growth & SMM reseller service panel',
+      description:
+        `${displayName} is a full-featured SMM and digital marketing panel with automated provider API syncing, tiered service pricing, drip-feed order tracking, wallet deposits, and a fast client order dashboard.`,
+      features: [
+        'Multi-provider SMM API sync & automated order status',
+        'Custom profit margins, service categories & refills',
+        'Client wallet top-up & real-time order history',
+        hostingFeature,
+      ],
+    };
+  }
+
+  if (/\bbot\b|\btg\b|telegram/.test(haystack)) {
+    return {
+      tagline: 'Managed Telegram bot backend, webhook automation & web admin console',
+      description:
+        `${displayName} is a serverless Telegram bot and web control dashboard running on Cloudflare Workers and D1. It processes instant webhook updates, inline keyboards, subscriber management, broadcast campaigns, and live operational logs with zero VPS maintenance.`,
+      features: [
+        'Zero-downtime Telegram webhook & inline command engine',
+        'Web admin panel for subscribers, broadcasts & settings',
+        'Isolated D1 database & R2 media prefix per instance',
+        hostingFeature,
+      ],
+    };
+  }
+
+  return {
+    tagline: `Managed ${displayName} web application with isolated D1 database & Auto SSL`,
+    description:
+      `${displayName} is a production-ready cloud web application deployed on an isolated Cloudflare Worker with its own private D1 database, R2 media namespace, automatic HTTPS protection, and one-click managed updates.`,
+    features: [
+      'Isolated Worker runtime & private D1 SQL database',
+      'Dedicated R2 cloud media prefix with zero shared state',
+      'One-click managed release updates with DB preservation',
+      hostingFeature,
+    ],
+  };
+}
+
+export function resolveProductDetails(
+  project: Pick<CatalogProject, 'name' | 'slug' | 'github_repo' | 'tagline' | 'description' | 'features' | 'domain_mode'>,
+  rootDomain: string = DEFAULT_MANAGED_ROOT_DOMAIN
+): {
+  tagline: string;
+  description: string;
+  features: string[];
+} {
+  const auto = buildAutoProductDetails({
+    name: project.name,
+    slug: project.slug,
+    github_repo: project.github_repo,
+    domain_mode: project.domain_mode,
+    root_domain: rootDomain,
+  });
+
+  const cleanTagline = (project.tagline ?? '').trim();
+  const cleanDesc = (project.description ?? '').trim();
+  const isGenericBoilerplate =
+    !cleanDesc ||
+    cleanDesc === LEGACY_GENERIC_PRODUCT_DESCRIPTION ||
+    cleanTagline === 'Managed edge web deployment';
+
+  const features =
+    Array.isArray(project.features) && project.features.length > 0
+      ? project.features
+      : auto.features;
+
+  return {
+    tagline: cleanTagline && cleanTagline !== 'Managed edge web deployment' ? cleanTagline : auto.tagline,
+    description: !isGenericBoilerplate && cleanDesc ? cleanDesc : auto.description,
+    features,
+  };
+}
+
 
 
 

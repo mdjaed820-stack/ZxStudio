@@ -8,6 +8,7 @@ import {
   Copy,
   ExternalLink,
   Globe,
+  Info,
   KeyRound,
   LifeBuoy,
   Loader2,
@@ -27,6 +28,7 @@ import {
   isUpgradeAvailable,
   normalizeDomain,
   PROTECTED_ROOT_DOMAINS,
+  resolveActiveManagedRootDomain,
   ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
   validateHostAgainstProtectedRoots,
@@ -36,6 +38,7 @@ import {
   type DomainHealthResult,
   type DomainSslBadge,
   type PaymentMethod,
+  type PublicManagedDomainOption,
   type ResellerDeploymentUsage,
   type ResellerUsageBucket,
   type SupportTicketRecord,
@@ -48,6 +51,7 @@ import {
   HighlightText,
   MicroBadge,
 } from './MotionPrimitives';
+import { ProjectDetailsModal } from './ProjectDetailsModal';
 import { ScrollReveal } from './ScrollReveal';
 import { DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
 
@@ -59,6 +63,7 @@ interface DashboardViewProps {
   tickets: SupportTicketRecord[];
   settings: SystemSettings;
   protectedRootDomains?: string[];
+  publicManagedDomains?: PublicManagedDomainOption[];
   usageByDeployment?: Record<string, ResellerDeploymentUsage>;
   usageLoading?: boolean;
   onRefreshUsage?: () => Promise<void> | void;
@@ -177,6 +182,7 @@ export function DashboardView({
   tickets,
   settings,
   protectedRootDomains = [...PROTECTED_ROOT_DOMAINS],
+  publicManagedDomains = [],
   usageByDeployment = {},
   usageLoading = false,
   onRefreshUsage,
@@ -191,6 +197,7 @@ export function DashboardView({
   onNotifyCopy,
   onGoCatalog,
 }: DashboardViewProps) {
+  const activeManagedRoot = resolveActiveManagedRootDomain(publicManagedDomains, 'reseller');
   const [searchQuery, setSearchQuery] = useState('');
   const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
   const [usagePeriod, setUsagePeriod] = useState<'monthly' | 'daily'>('monthly');
@@ -218,11 +225,15 @@ export function DashboardView({
   const checkFnRef = useRef(onCheckDomainHealth);
   checkFnRef.current = onCheckDomainHealth;
 
-  // Order-linked Support Ticket composer state
+  // Order-linked Support Ticket composer & Project Details modal state
   const [supportOrderId, setSupportOrderId] = useState<string | null>(null);
   const [ticketSubject, setTicketSubject] = useState('');
   const [ticketMessage, setTicketMessage] = useState('');
   const [ticketError, setTicketError] = useState<string | null>(null);
+  const [detailsTarget, setDetailsTarget] = useState<{
+    project: CatalogProject | null;
+    deployment: DeploymentRecord;
+  } | null>(null);
 
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const buyerOrders = deployments.filter((d) => d.buyer_id === currentUser.id);
@@ -681,11 +692,15 @@ export function DashboardView({
                             )}
                             Copy
                           </button>
-                          {brandedSubdomainBadge === 'DNS Error' && dep.subdomain_dns_error && (
+                          {brandedSubdomainBadge === 'DNS Error' && dep.subdomain_dns_error ? (
                             <p className="w-full text-[11px] text-rose-300/90 mt-0.5">
                               {dep.subdomain_dns_error}
                             </p>
-                          )}
+                          ) : dep.ssl_detail ? (
+                            <p className="w-full text-[11px] font-mono text-emerald-300/90 mt-0.5">
+                              {dep.ssl_detail}
+                            </p>
+                          ) : null}
                         </div>
                       )}
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400 tabular-nums">
@@ -1427,6 +1442,19 @@ export function DashboardView({
                       </button>
                       <button
                         type="button"
+                        onClick={() =>
+                          setDetailsTarget({
+                            project: proj ?? null,
+                            deployment: dep,
+                          })
+                        }
+                        className="awd-press h-9 px-3 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Info className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                        View Details
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => {
                           setTicketError(null);
                           setSupportOrderId((prev) => (prev === dep.id ? null : dep.id));
@@ -1740,6 +1768,15 @@ export function DashboardView({
             </div>
           </div>
         </div>
+      )}
+
+      {detailsTarget && (
+        <ProjectDetailsModal
+          project={detailsTarget.project}
+          deployment={detailsTarget.deployment}
+          activeManagedRoot={activeManagedRoot}
+          onClose={() => setDetailsTarget(null)}
+        />
       )}
     </div>
   );

@@ -39,3 +39,5 @@ crons = ["0 */6 * * *"]
 # - SESSION_SECRET                 (random 32-byte signing key for buyer/admin JWT sessions)
 # - PAYMENT_GATEWAY_API_KEY        (central TakaPulse X-API-Key for POST /api/v1/payment/create)
 # - PAYMENT_GATEWAY_WEBHOOK_SECRET (HMAC-SHA256 secret for verifying TakaPulse webhooks)
+# - ZXSTUDIO_BRIDGE_SECRET         (shared X-Bridge-Secret for TakaPulse -> ZxStudio APK Build Bridge)
+

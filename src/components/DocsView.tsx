@@ -96,8 +96,8 @@ Workflow contract:
 3. Step 1 (Fetch & Mask): POST to "\${{ inputs.callback_url }}/api/internal/deploy-context" with JSON {"deployment_id","job_token"}. Immediately mask cf_api_token, cf_account_id, and admin_setup_token using "::add-mask::" before exporting to GITHUB_ENV.
 4. Step 2 (Build): Install dependencies and run "${cleanBuild}".
 5. Step 3 (Client D1 + Migrations): If d1_database_id is empty, run \`npx wrangler d1 create "\${D1_NAME}"\` and parse the returned UUID. Render wrangler.template.toml by substituting __WORKER_NAME__, __CUSTOM_DOMAIN__, __D1_NAME__, __D1_ID__, __DEPLOYMENT_ID__, and __R2_PREFIX__ into wrangler.toml, then apply SQL migrations from "${cleanMigrations}/" using \`npx wrangler d1 migrations apply "\${D1_NAME}" --remote\`.
-6. Step 4 (Deploy): Run \`npx wrangler deploy\`.
-7. Step 5 (Callback — always run): POST completion status ("live" or "failed"), d1_database_id, worker_name, and error message (if any) back to "\${{ inputs.callback_url }}/api/internal/deploy-complete" authenticated with the same job_token.`;
+6. Step 4 (Deploy): Run \`npx wrangler deploy\`, capture the deployed \`https://*.workers.dev\` URL from the Wrangler output into \`CAPTURED_WORKERS_URL\`.
+7. Step 5 (Callback — always run): POST completion status ("live" or "failed"), d1_database_id, worker_name, workers_dev_url (using CAPTURED_WORKERS_URL), live_url, and error message (if any) back to "\${{ inputs.callback_url }}/api/internal/deploy-complete" authenticated with the same job_token.`;
 
     const prompt3 = `Audit this entire repository ("${cleanSlug}") for any runtime database schema creation or migration logic inside API routes, middleware, or worker startup handlers (e.g. CREATE TABLE, ALTER TABLE, CREATE INDEX, or bootstrap schema helpers).
 

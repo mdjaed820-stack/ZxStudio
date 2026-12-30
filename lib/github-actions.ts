@@ -121,3 +121,319 @@ export async function triggerProvisionWorkflow(params: DispatchProvisionParams):
 
   return { ok: true, status: response.status };
 }
+
+export interface ApkBuildDispatchInputs {
+  app_name: string;
+  base_url: string;
+  brand_key: string;
+  logo_url: string;
+  package_suffix: string;
+}
+
+export interface DispatchApkBuildParams {
+  githubToken: string;
+  repo: string;
+  workflowFile?: string;
+  ref?: string;
+  inputs: ApkBuildDispatchInputs;
+}
+
+export interface ApkArtifactInfo {
+  id: number;
+  name: string;
+  size_in_bytes: number;
+  expired: boolean;
+  archive_download_url: string;
+  download_url: string;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+}
+
+export interface ApkBuildStatusResult {
+  ok: boolean;
+  repo: string;
+  workflow: string;
+  run_id: number | null;
+  run_number: number | null;
+  name: string | null;
+  status: string;
+  conclusion: string | null;
+  head_branch: string | null;
+  head_sha: string | null;
+  html_url: string | null;
+  run_url: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  download_url: string | null;
+  artifact_download_url: string | null;
+  release_download_url: string | null;
+  artifacts: ApkArtifactInfo[];
+}
+
+export function isValidGithubRepoSlug(repo: string): boolean {
+  return REPO_FORMAT_REGEX.test(repo.trim());
+}
+
+export async function triggerApkBuildWorkflow(
+  params: DispatchApkBuildParams
+): Promise<{ ok: boolean; status: number; repo: string; workflow: string; ref: string }> {
+  const cleanRepo = params.repo.trim();
+  if (!REPO_FORMAT_REGEX.test(cleanRepo)) {
+    throw new Error('Invalid GitHub repository format. Expected owner/repo.');
+  }
+
+  const workflowFile = (params.workflowFile ?? 'build-apk.yml').trim() || 'build-apk.yml';
+  if (!WORKFLOW_FILE_REGEX.test(workflowFile)) {
+    throw new Error('Invalid GitHub workflow filename.');
+  }
+
+  const cleanGithubToken = typeof params.githubToken === 'string' ? params.githubToken.trim() : '';
+  if (!cleanGithubToken) {
+    throw new Error('Aborted APK build dispatch: missing GitHub PAT in ZxStudio settings/env.');
+  }
+
+  const ref = (params.ref ?? 'main').trim() || 'main';
+  const endpoint = `https://api.github.com/repos/${cleanRepo}/actions/workflows/${encodeURIComponent(
+    workflowFile
+  )}/dispatches`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${cleanGithubToken}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'ZxStudio-ControlPanel/1.0',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    body: JSON.stringify({
+      ref,
+      inputs: {
+        app_name: params.inputs.app_name,
+        base_url: params.inputs.base_url,
+        brand_key: params.inputs.brand_key,
+        logo_url: params.inputs.logo_url,
+        package_suffix: params.inputs.package_suffix,
+      },
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => 'GitHub dispatch rejected');
+    throw new Error(`GitHub Actions APK dispatch failed (${response.status}): ${errText.slice(0, 300)}`);
+  }
+
+  return { ok: true, status: response.status, repo: cleanRepo, workflow: workflowFile, ref };
+}
+
+export async function fetchApkBuildStatus(params: {
+  githubToken: string;
+  repo: string;
+  workflowFile?: string;
+  runId?: number | null;
+}): Promise<ApkBuildStatusResult> {
+  const cleanRepo = params.repo.trim();
+  if (!REPO_FORMAT_REGEX.test(cleanRepo)) {
+    throw new Error('Invalid GitHub repository format. Expected owner/repo.');
+  }
+
+  const workflowFile = (params.workflowFile ?? 'build-apk.yml').trim() || 'build-apk.yml';
+  if (!WORKFLOW_FILE_REGEX.test(workflowFile)) {
+    throw new Error('Invalid GitHub workflow filename.');
+  }
+
+  const cleanGithubToken = typeof params.githubToken === 'string' ? params.githubToken.trim() : '';
+  if (!cleanGithubToken) {
+    throw new Error('Missing GitHub PAT in ZxStudio settings/env.');
+  }
+
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${cleanGithubToken}`,
+    'User-Agent': 'ZxStudio-ControlPanel/1.0',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+
+  type GitHubWorkflowRun = {
+    id: number;
+    run_number?: number;
+    name?: string;
+    display_title?: string;
+    status?: string;
+    conclusion?: string | null;
+    head_branch?: string;
+    head_sha?: string;
+    html_url?: string;
+    created_at?: string;
+    updated_at?: string;
+  };
+
+  let latestRun: GitHubWorkflowRun | null = null;
+
+  if (params.runId && Number.isFinite(params.runId) && params.runId > 0) {
+    const runRes = await fetch(
+      `https://api.github.com/repos/${cleanRepo}/actions/runs/${Math.trunc(params.runId)}`,
+      { method: 'GET', headers, signal: AbortSignal.timeout(10000) }
+    );
+    if (runRes.status === 404) {
+      return {
+        ok: true,
+        repo: cleanRepo,
+        workflow: workflowFile,
+        run_id: null,
+        run_number: null,
+        name: null,
+        status: 'not_found',
+        conclusion: null,
+        head_branch: null,
+        head_sha: null,
+        html_url: null,
+        run_url: null,
+        created_at: null,
+        updated_at: null,
+        download_url: null,
+        artifact_download_url: null,
+        release_download_url: null,
+        artifacts: [],
+      };
+    }
+    if (!runRes.ok) {
+      const errText = await runRes.text().catch(() => 'GitHub API error');
+      throw new Error(`GitHub Actions run lookup failed (${runRes.status}): ${errText.slice(0, 250)}`);
+    }
+    latestRun = (await runRes.json()) as GitHubWorkflowRun;
+  } else {
+    const runsUrl = `https://api.github.com/repos/${cleanRepo}/actions/workflows/${encodeURIComponent(
+      workflowFile
+    )}/runs?per_page=1`;
+    const runsRes = await fetch(runsUrl, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!runsRes.ok) {
+      const errText = await runsRes.text().catch(() => 'GitHub API error');
+      throw new Error(`GitHub Actions status lookup failed (${runsRes.status}): ${errText.slice(0, 250)}`);
+    }
+
+    const runsPayload = (await runsRes.json()) as { workflow_runs?: GitHubWorkflowRun[] };
+    latestRun = runsPayload.workflow_runs?.[0] ?? null;
+  }
+
+  if (!latestRun) {
+    return {
+      ok: true,
+      repo: cleanRepo,
+      workflow: workflowFile,
+      run_id: null,
+      run_number: null,
+      name: null,
+      status: 'not_found',
+      conclusion: null,
+      head_branch: null,
+      head_sha: null,
+      html_url: null,
+      run_url: null,
+      created_at: null,
+      updated_at: null,
+      download_url: null,
+      artifact_download_url: null,
+      release_download_url: null,
+      artifacts: [],
+    };
+  }
+
+  const artifactsRes = await fetch(
+    `https://api.github.com/repos/${cleanRepo}/actions/runs/${latestRun.id}/artifacts?per_page=20`,
+    {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(10000),
+    }
+  );
+
+  let artifacts: ApkArtifactInfo[] = [];
+  if (artifactsRes.ok) {
+    const artifactsPayload = (await artifactsRes.json()) as {
+      artifacts?: Array<{
+        id: number;
+        name: string;
+        size_in_bytes: number;
+        expired?: boolean;
+        archive_download_url: string;
+        created_at?: string;
+        updated_at?: string;
+        expires_at?: string;
+      }>;
+    };
+    artifacts = (artifactsPayload.artifacts ?? []).map((item) => ({
+      id: item.id,
+      name: item.name,
+      size_in_bytes: item.size_in_bytes,
+      expired: Boolean(item.expired),
+      archive_download_url: item.archive_download_url,
+      download_url: item.archive_download_url,
+      created_at: item.created_at ?? '',
+      updated_at: item.updated_at ?? '',
+      expires_at: item.expires_at ?? '',
+    }));
+  }
+
+  const activeArtifacts = artifacts.filter((a) => !a.expired);
+  const preferredArtifact =
+    activeArtifacts.find((a) => /\.apk$/i.test(a.name) || /apk/i.test(a.name)) ??
+    activeArtifacts[0] ??
+    artifacts[0] ??
+    null;
+
+  // Also check latest GitHub Release if run succeeded (some APK workflows attach direct .apk assets)
+  let releaseDownloadUrl: string | null = null;
+  if (latestRun.conclusion === 'success') {
+    try {
+      const relRes = await fetch(`https://api.github.com/repos/${cleanRepo}/releases/latest`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (relRes.ok) {
+        const relPayload = (await relRes.json()) as {
+          assets?: Array<{ name?: string; browser_download_url?: string }>;
+        };
+        const apkAsset = (relPayload.assets ?? []).find(
+          (asset) => asset.browser_download_url && /\.apk$/i.test(asset.name ?? '')
+        );
+        releaseDownloadUrl = apkAsset?.browser_download_url ?? null;
+      }
+    } catch {
+      // Release lookup is optional; artifact URL still returned
+    }
+  }
+
+  const artifactDownloadUrl = preferredArtifact?.archive_download_url ?? null;
+  const primaryDownloadUrl = releaseDownloadUrl ?? artifactDownloadUrl;
+
+  return {
+    ok: true,
+    repo: cleanRepo,
+    workflow: workflowFile,
+    run_id: latestRun.id,
+    run_number: latestRun.run_number ?? null,
+    name: latestRun.display_title ?? latestRun.name ?? null,
+    status: latestRun.status ?? 'unknown',
+    conclusion: latestRun.conclusion ?? null,
+    head_branch: latestRun.head_branch ?? null,
+    head_sha: latestRun.head_sha ?? null,
+    html_url: latestRun.html_url ?? null,
+    run_url: latestRun.html_url ?? null,
+    created_at: latestRun.created_at ?? null,
+    updated_at: latestRun.updated_at ?? null,
+    download_url: primaryDownloadUrl,
+    artifact_download_url: artifactDownloadUrl,
+    release_download_url: releaseDownloadUrl,
+    artifacts,
+  };
+}
+

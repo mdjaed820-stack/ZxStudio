@@ -16,6 +16,7 @@ import {
   FlaskConical,
   GitBranch,
   Globe,
+  Info,
   LayoutGrid,
   Loader2,
   Lock,
@@ -28,6 +29,7 @@ import {
   Settings,
   ShieldCheck,
   ShoppingBag,
+  Sparkles,
   Tag,
   Trash2,
   Upload,
@@ -36,11 +38,15 @@ import {
 } from 'lucide-react';
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  buildAutoProductDetails,
   computeAdminSummary,
   getSubdomainStatusBadge,
   isSafeBrandAssetUrl,
+  LEGACY_GENERIC_PRODUCT_DESCRIPTION,
   normalizeDomain,
   PROTECTED_ROOT_DOMAINS,
+  resolveActiveManagedRootDomain,
+  resolveProductDetails,
   ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
   validateHostAgainstProtectedRoots,
@@ -60,6 +66,7 @@ import {
   type FleetRolloutSiteState,
   type ManagedDomainRecord,
   type MasterDomainConfig,
+  type PublicManagedDomainOption,
   type SystemSettings,
   type TrackedReleaseRecord,
 } from '../../lib/types';
@@ -90,6 +97,7 @@ import { CfAccountManagerView } from './CfAccountManagerView';
 import { DocsView } from './DocsView';
 import { AnimatedCounter } from './MotionPrimitives';
 import { PackagePreview } from './PackagePreview';
+import { ProjectDetailsModal } from './ProjectDetailsModal';
 import { ReleasesView } from './ReleasesView';
 import { ScrollReveal } from './ScrollReveal';
 import { AccountStatusText, DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
@@ -175,6 +183,8 @@ interface AdminViewProps {
     id?: string;
     name: string;
     tagline: string;
+    description?: string;
+    features?: string[];
     capacity_weight: CapacityWeight;
     domain_mode: DomainMode;
     price_bdt: number;
@@ -240,6 +250,7 @@ interface AdminViewProps {
     input: SaveBotIntroInput
   ) => Promise<ActionResult & { config?: BotIntroConfig }>;
   managedDomains?: ManagedDomainRecord[];
+  publicManagedDomains?: PublicManagedDomainOption[];
   protectedRootDomains?: string[];
   onFetchManagedDomains?: () => Promise<{
     ok: boolean;
@@ -387,6 +398,7 @@ export function AdminView({
   onFetchBotIntro,
   onSaveBotIntro,
   managedDomains = [],
+  publicManagedDomains = [],
   protectedRootDomains = [...PROTECTED_ROOT_DOMAINS],
   onFetchManagedDomains,
   onCreateManagedDomain,
@@ -417,10 +429,18 @@ export function AdminView({
     text: string;
   } | null>(null);
 
+  const activeManagedRoot = resolveActiveManagedRootDomain(
+    publicManagedDomains.length > 0 ? publicManagedDomains : managedDomains,
+    'reseller'
+  );
+
   // Add/Edit Project Modal State
   const [editingProject, setEditingProject] = useState<CatalogProject | 'new' | null>(null);
   const [projName, setProjName] = useState('');
   const [projTagline, setProjTagline] = useState('');
+  const [projDescription, setProjDescription] = useState('');
+  const [taglineTouched, setTaglineTouched] = useState(false);
+  const [descriptionTouched, setDescriptionTouched] = useState(false);
   const [projWeight, setProjWeight] = useState<CapacityWeight>(50);
   const [projDomainMode, setProjDomainMode] = useState<DomainMode>('custom_domain');
   const [projPrice, setProjPrice] = useState('2500');
@@ -435,6 +455,10 @@ export function AdminView({
   const [projReleases, setProjReleases] = useState<ProductReleaseDraft[]>([]);
   const [projError, setProjError] = useState<string | null>(null);
   const [projSaving, setProjSaving] = useState(false);
+  const [detailModalTarget, setDetailModalTarget] = useState<{
+    project?: CatalogProject | null;
+    deployment?: DeploymentRecord | null;
+  } | null>(null);
 
   // GitHub Repo Dropdown State inside Add/Edit Package Modal
   const [githubRepos, setGithubRepos] = useState<GithubRepoOption[]>([]);
@@ -667,6 +691,28 @@ export function AdminView({
     }
   };
 
+  const applyAutoDetails = (
+    nameVal: string,
+    repoVal: string,
+    modeVal: DomainMode,
+    force = false
+  ) => {
+    const auto = buildAutoProductDetails({
+      name: nameVal,
+      github_repo: repoVal,
+      domain_mode: modeVal,
+      root_domain: activeManagedRoot,
+    });
+    if (force || !taglineTouched || !projTagline.trim()) {
+      setProjTagline(auto.tagline);
+      if (force) setTaglineTouched(false);
+    }
+    if (force || !descriptionTouched || !projDescription.trim()) {
+      setProjDescription(auto.description);
+      if (force) setDescriptionTouched(false);
+    }
+  };
+
   const openProjectEditor = (target: CatalogProject | 'new') => {
     setProjError(null);
     setReposError(null);
@@ -675,6 +721,9 @@ export function AdminView({
     if (target === 'new') {
       setProjName('');
       setProjTagline('');
+      setProjDescription('');
+      setTaglineTouched(false);
+      setDescriptionTouched(false);
       setProjWeight(50);
       setProjDomainMode('custom_domain');
       setProjPrice('2500');
@@ -688,8 +737,18 @@ export function AdminView({
       setProjActive(true);
       setProjReleases([]);
     } else {
+      const resolved = resolveProductDetails(target, activeManagedRoot);
       setProjName(target.name);
-      setProjTagline(target.tagline);
+      setProjTagline(resolved.tagline);
+      setProjDescription(resolved.description);
+      setTaglineTouched(
+        Boolean(target.tagline && target.tagline !== 'Managed edge web deployment')
+      );
+      setDescriptionTouched(
+        Boolean(
+          target.description && target.description !== LEGACY_GENERIC_PRODUCT_DESCRIPTION
+        )
+      );
       setProjWeight(target.capacity_weight);
       setProjDomainMode(target.domain_mode ?? 'custom_domain');
       setProjPrice(String(target.price_bdt));
@@ -764,10 +823,22 @@ export function AdminView({
     setProjError(null);
     setProjSaving(true);
     try {
+      const auto = buildAutoProductDetails({
+        name: projName,
+        slug: editingProject !== 'new' && editingProject ? editingProject.slug : projName,
+        github_repo: projRepo,
+        domain_mode: projDomainMode,
+        root_domain: activeManagedRoot,
+      });
       const res = await onSaveProject({
         id: editingProject && editingProject !== 'new' ? editingProject.id : undefined,
         name: projName,
-        tagline: projTagline,
+        tagline: projTagline.trim() || auto.tagline,
+        description: projDescription.trim() || auto.description,
+        features:
+          editingProject && editingProject !== 'new' && editingProject.features.length > 0
+            ? editingProject.features
+            : auto.features,
         capacity_weight: projWeight,
         domain_mode: projDomainMode,
         price_bdt: Number(projPrice),
@@ -1520,7 +1591,7 @@ export function AdminView({
                                       {subdomainBadge}
                                     </span>
                                   )}
-                                  {dep.cf_dns_record_id && onCheckSubdomainDns && (
+                                  {(dep.cf_dns_record_id || dep.branded_subdomain) && onCheckSubdomainDns && (
                                     <button
                                       type="button"
                                       disabled={checkingSubdomainId === dep.id}
@@ -1531,7 +1602,7 @@ export function AdminView({
                                         );
                                       }}
                                       aria-label={`Verify subdomain DNS for ${dep.branded_subdomain ?? dep.domain}`}
-                                      title="Verify Cloudflare CNAME & SSL status"
+                                      title="Verify or sync ROUTES_KV / Cloudflare DNS & SSL status"
                                       className="h-5 w-5 rounded border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.1] text-slate-300 hover:text-white inline-flex items-center justify-center disabled:opacity-50"
                                     >
                                       <RefreshCw
@@ -1565,6 +1636,20 @@ export function AdminView({
                                 {dep.workers_dev_url && dep.buyer_domain && (
                                   <div className="font-mono text-[10px] text-indigo-300/80 whitespace-nowrap truncate max-w-[260px]">
                                     fallback: {dep.workers_dev_url.replace(/^https?:\/\//, '')}
+                                  </div>
+                                )}
+                                {(dep.subdomain_dns_error || dep.ssl_detail) && (
+                                  <div
+                                    className={`font-mono text-[10px] whitespace-nowrap truncate max-w-[300px] mt-0.5 ${
+                                      dep.subdomain_dns_status === 'dns_error'
+                                        ? 'text-rose-300'
+                                        : 'text-emerald-300/90'
+                                    }`}
+                                    title={dep.subdomain_dns_error ?? dep.ssl_detail ?? undefined}
+                                  >
+                                    {dep.subdomain_dns_status === 'dns_error'
+                                      ? dep.subdomain_dns_error ?? dep.ssl_detail
+                                      : dep.ssl_detail}
                                   </div>
                                 )}
                               </td>
@@ -1741,6 +1826,20 @@ export function AdminView({
                                   >
                                     <Activity className="h-3 w-3" aria-hidden="true" />
                                     Check Health
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDetailModalTarget({
+                                        project: projects.find((p) => p.id === dep.project_id) ?? null,
+                                        deployment: dep,
+                                      })
+                                    }
+                                    aria-label={`View details for ${dep.domain}`}
+                                    className="h-7 px-2 rounded-md border border-indigo-400/25 bg-indigo-500/10 hover:bg-indigo-500/20 text-xs font-medium text-indigo-200 inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Info className="h-3 w-3" aria-hidden="true" />
+                                    View Details
                                   </button>
                                   <button
                                     type="button"
@@ -1923,7 +2022,7 @@ export function AdminView({
                                             : 'text-indigo-300 bg-indigo-500/10 border-indigo-500/25'
                                         }`}
                                       >
-                                        {p.domain_mode === 'free_subdomain' ? '*.workers.dev' : 'Custom Domain'}
+                                        {p.domain_mode === 'free_subdomain' ? `*.${activeManagedRoot}` : 'Custom Domain'}
                                       </span>
                                     </div>
                                     <div className="font-mono text-[11px] text-slate-400">{p.github_repo}</div>
@@ -2020,6 +2119,14 @@ export function AdminView({
                                   >
                                     <Camera className="h-3.5 w-3.5" aria-hidden="true" />
                                     Photo
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDetailModalTarget({ project: p, deployment: null })}
+                                    className="h-8 px-2.5 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200 inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Info className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                                    View Details
                                   </button>
                                   <button
                                     type="button"
@@ -2184,7 +2291,13 @@ export function AdminView({
                   id="proj-name"
                   required
                   value={projName}
-                  onChange={(e) => setProjName(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setProjName(val);
+                    if (editingProject === 'new') {
+                      applyAutoDetails(val, projRepo, projDomainMode, false);
+                    }
+                  }}
                   className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -2211,11 +2324,17 @@ export function AdminView({
                   <select
                     id="proj-domain-mode"
                     value={projDomainMode}
-                    onChange={(e) => setProjDomainMode(e.target.value as DomainMode)}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as DomainMode;
+                      setProjDomainMode(nextMode);
+                      if (editingProject === 'new') {
+                        applyAutoDetails(projName, projRepo, nextMode, false);
+                      }
+                    }}
                     className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   >
                     <option value="custom_domain">Custom Domain (DNS / NS)</option>
-                    <option value="free_subdomain">Free Subdomain (*.workers.dev)</option>
+                    <option value="free_subdomain">Free Subdomain (*.{activeManagedRoot})</option>
                   </select>
                 </div>
               </div>
@@ -2227,8 +2346,39 @@ export function AdminView({
                 <input
                   id="proj-tagline"
                   value={projTagline}
-                  onChange={(e) => setProjTagline(e.target.value)}
-                  className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  onChange={(e) => {
+                    setTaglineTouched(true);
+                    setProjTagline(e.target.value);
+                  }}
+                  placeholder="Short one-line summary shown on catalog cards"
+                  className="w-full h-10 px-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label htmlFor="proj-description" className="block text-xs font-medium text-slate-300">
+                    Details &amp; Description
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => applyAutoDetails(projName, projRepo, projDomainMode, true)}
+                    className="h-6 px-2 rounded-md border border-indigo-400/30 bg-indigo-500/12 hover:bg-indigo-500/20 text-[11px] font-medium text-indigo-200 inline-flex items-center gap-1 transition-colors"
+                  >
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                    Auto-Fill Details
+                  </button>
+                </div>
+                <textarea
+                  id="proj-description"
+                  rows={4}
+                  value={projDescription}
+                  onChange={(e) => {
+                    setDescriptionTouched(true);
+                    setProjDescription(e.target.value);
+                  }}
+                  placeholder="Describe what this script, bot, or web app does, its key modules, and setup highlights..."
+                  className="w-full p-3 rounded-lg bg-[#06080f] border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-y"
                 />
               </div>
 
@@ -2365,6 +2515,18 @@ export function AdminView({
                               onClick={() => {
                                 setProjRepo(repo.full_name);
                                 setShowRepoPicker(false);
+                                if (editingProject === 'new') {
+                                  const nextName = projName.trim() ? projName : repo.name;
+                                  if (!projName.trim()) {
+                                    setProjName(repo.name);
+                                  }
+                                  applyAutoDetails(
+                                    nextName,
+                                    repo.full_name,
+                                    projDomainMode,
+                                    false
+                                  );
+                                }
                               }}
                               className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors ${
                                 selected
@@ -3127,6 +3289,15 @@ export function AdminView({
           dedicatedDemoAccount={dedicatedDemoAccount}
           onDeploy={handleDeployProjectDemo}
           onClose={() => setDemoBuildProject(null)}
+        />
+      )}
+
+      {detailModalTarget && (
+        <ProjectDetailsModal
+          project={detailModalTarget.project}
+          deployment={detailModalTarget.deployment}
+          activeManagedRoot={activeManagedRoot}
+          onClose={() => setDetailModalTarget(null)}
         />
       )}
     </div>

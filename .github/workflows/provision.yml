@@ -111,6 +111,7 @@ jobs:
           MASTER_R2_BUCKET=$(jq -r '.master_r2_bucket // "zxstudio-assets"' "$HTTP_BODY")
           ADMIN_SETUP_TOKEN=$(jq -r '.admin_setup_token // empty' "$HTTP_BODY")
           IS_DEMO=$(jq -r '.is_demo // false' "$HTTP_BODY")
+          USE_WORKERS_DEV=$(jq -r '.use_workers_dev // .workers_dev // false' "$HTTP_BODY")
           WORKERS_DEV_URL=$(jq -r '.workers_dev_url // empty' "$HTTP_BODY")
           rm -f "$HTTP_BODY"
 
@@ -144,6 +145,7 @@ jobs:
             echo "MASTER_R2_BUCKET=${MASTER_R2_BUCKET}"
             echo "ADMIN_SETUP_TOKEN=${ADMIN_SETUP_TOKEN}"
             echo "IS_DEMO=${IS_DEMO}"
+            echo "USE_WORKERS_DEV=${USE_WORKERS_DEV}"
             echo "WORKERS_DEV_URL=${WORKERS_DEV_URL}"
           } >> "$GITHUB_ENV"
 
@@ -203,8 +205,8 @@ jobs:
             for (const [k, v] of Object.entries(map)) {
               out = out.split(k).join(v);
             }
-            if (process.env.IS_DEMO === "true" || (process.env.CUSTOM_DOMAIN || "").endsWith(".workers.dev")) {
-              out = out.replace(/^routes\s*=.*$/m, "# Demo/free subdomain uses workers.dev (no custom zone route)\nworkers_dev = true");
+            if (process.env.IS_DEMO === "true" || process.env.USE_WORKERS_DEV === "true" || (process.env.CUSTOM_DOMAIN || "").endsWith(".workers.dev")) {
+              out = out.replace(/^routes\s*=.*$/m, "# Managed/demo subdomain routes via workers.dev + ROUTES_KV\nworkers_dev = true");
             }
             fs.writeFileSync("wrangler.toml", out, "utf8");
           ' \
@@ -216,7 +218,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npx --yes wrangler@latest deploy
+          DEPLOY_LOG=$(mktemp)
+          npx --yes wrangler@latest deploy 2>&1 | tee "$DEPLOY_LOG"
+          CAPTURED_WORKERS_URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.workers\.dev' "$DEPLOY_LOG" | tail -n 1 || true)
+          rm -f "$DEPLOY_LOG"
+          if [ -n "$CAPTURED_WORKERS_URL" ]; then
+            echo "CAPTURED_WORKERS_URL=${CAPTURED_WORKERS_URL}" >> "$GITHUB_ENV"
+          fi
 
       - name: Step 5 — Report completion callback (always)
         if: always()
@@ -239,12 +247,14 @@ jobs:
             ERR_MSG="${DEPLOY_ERROR:-Workflow finished with status: ${JOB_STATUS}. Check GitHub Actions logs.}"
           fi
 
-          if [ -n "${WORKERS_DEV_URL:-}" ] && [ "${IS_DEMO:-false}" = "true" ]; then
-            LIVE_URL="${WORKERS_DEV_URL}"
+          OUTPUT_WORKERS_URL="${CAPTURED_WORKERS_URL:-${WORKERS_DEV_URL:-}}"
+
+          if [ -n "${OUTPUT_WORKERS_URL}" ] && { [ "${IS_DEMO:-false}" = "true" ] || [ "${USE_WORKERS_DEV:-false}" = "true" ]; }; then
+            LIVE_URL="${OUTPUT_WORKERS_URL}"
           elif [ -n "${CUSTOM_DOMAIN:-}" ]; then
             LIVE_URL="https://${CUSTOM_DOMAIN}"
           else
-            LIVE_URL=""
+            LIVE_URL="${OUTPUT_WORKERS_URL}"
           fi
 
           BODY=$(jq -n \
@@ -255,6 +265,7 @@ jobs:
             --arg d1id "${D1_ID:-}" \
             --arg d1name "${D1_NAME:-}" \
             --arg wname "${WORKER_NAME:-}" \
+            --arg wurl "${OUTPUT_WORKERS_URL}" \
             --arg live "$LIVE_URL" \
             --arg run "$RUN_URL" \
             --arg err "$ERR_MSG" \
@@ -268,6 +279,9 @@ jobs:
               client_d1_name: ($d1name | if . == "" then null else . end),
               worker_name: ($wname | if . == "" then null else . end),
               client_worker_name: ($wname | if . == "" then null else . end),
+              workers_dev_url: ($wurl | if . == "" then null else . end),
+              worker_url: ($wurl | if . == "" then null else . end),
+              output_url: ($wurl | if . == "" then null else . end),
               live_url: ($live | if . == "" then null else . end),
               github_run_url: $run,
               error: ($err | if . == "" then null else . end),

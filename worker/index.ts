@@ -27,6 +27,7 @@ import {
   fetchAccountWorkersSubdomain,
   fetchZoneDetails,
   isStrictSubdomainHost,
+  normalizeKvSubdomainKey,
   parseRouterKvRouteRef,
   parseWorkerCustomDomainRef,
   resolveWorkerOutputHostnameFromCloudflare,
@@ -43,7 +44,12 @@ import {
   sha256Hex,
   timingSafeEqual,
 } from '../lib/crypto';
-import { triggerProvisionWorkflow } from '../lib/github-actions';
+import {
+  fetchApkBuildStatus,
+  isValidGithubRepoSlug,
+  triggerApkBuildWorkflow,
+  triggerProvisionWorkflow,
+} from '../lib/github-actions';
 import {
   createTakaPulseCheckout,
   validateGatewayOrigin,
@@ -51,7 +57,9 @@ import {
   type TakaPulseWebhookPayload,
 } from '../lib/takapulse-api';
 import {
+  buildAutoProductDetails,
   buildWorkersDevUrl,
+  DEFAULT_MANAGED_ROOT_DOMAIN,
   formatBotIntroMessage,
   generateSubdomainLabel,
   getPublicSiteHost,
@@ -59,6 +67,7 @@ import {
   isSafeIntroBannerUrl,
   isSafeTelegramButtonUrl,
   isUpgradeAvailable,
+  LEGACY_GENERIC_PRODUCT_DESCRIPTION,
   makeR2Prefix,
   normalizeBotIdSlug,
   normalizeCnameTargetHost,
@@ -66,6 +75,7 @@ import {
   normalizeDomain,
   normalizePreviewSlug,
   PROTECTED_ROOT_DOMAINS,
+  resolveProductDetails,
   resolveSafeSupportChannels,
   ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
@@ -1382,6 +1392,7 @@ async function getProtectedManagedRootNames(env: HonoAppEnv['Bindings']): Promis
   }
   if (!env.MASTER_DB) return Array.from(roots);
   try {
+    await ensureManagedDomainsRouterColumns(env.MASTER_DB);
     await ensureLegacyMasterDomainMigrated(env);
     const rows = await env.MASTER_DB.prepare(
       `SELECT domain_name FROM managed_domains`
@@ -1409,6 +1420,7 @@ async function resolveManagedDomainById(
 ): Promise<ManagedDomainRuntimeRecord | null> {
   const id = (managedDomainId ?? '').trim();
   if (!id || !env.MASTER_DB) return null;
+  await ensureManagedDomainsRouterColumns(env.MASTER_DB);
   await ensureLegacyMasterDomainMigrated(env);
   const row = await env.MASTER_DB.prepare(
     `SELECT * FROM managed_domains WHERE id = ?1 LIMIT 1`
@@ -1425,6 +1437,7 @@ async function resolveManagedDomainByRootName(
 ): Promise<ManagedDomainRuntimeRecord | null> {
   const clean = (domainName ?? '').trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
   if (!clean || !env.MASTER_DB) return null;
+  await ensureManagedDomainsRouterColumns(env.MASTER_DB);
   await ensureLegacyMasterDomainMigrated(env);
   const row = await env.MASTER_DB.prepare(
     `SELECT * FROM managed_domains WHERE LOWER(domain_name) = ?1 LIMIT 1`
@@ -1441,6 +1454,7 @@ async function pickActiveManagedDomainForPurpose(
   preferredDomainId?: string | null
 ): Promise<ManagedDomainRuntimeRecord | null> {
   if (!env.MASTER_DB) return null;
+  await ensureManagedDomainsRouterColumns(env.MASTER_DB);
   await ensureLegacyMasterDomainMigrated(env);
 
   const hasRoutingCredentials = (d: ManagedDomainRuntimeRecord) =>
@@ -1521,6 +1535,7 @@ async function reserveBrandedSubdomainPlan(
     exactSubdomainLabel?: string | null;
     exactFqdn?: string | null;
     excludeDeploymentId?: string | null;
+    skipPurposeCheck?: boolean;
   }
 ): Promise<SubdomainTargetResolution> {
   const purpose = options.purpose ?? 'reseller';
@@ -1530,7 +1545,10 @@ async function reserveBrandedSubdomainPlan(
   let exactPrefixToUse: string | null = null;
 
   if (options.exactFqdn && options.exactFqdn.trim()) {
-    const hostCheck = validateHostAgainstProtectedRoots(options.exactFqdn, protectedRoots);
+    const hostCheck = validateHostAgainstProtectedRoots(
+      normalizeKvSubdomainKey(options.exactFqdn),
+      protectedRoots
+    );
     if (!hostCheck.valid) {
       const emptyFail = {
         configured: true,
@@ -1551,13 +1569,31 @@ async function reserveBrandedSubdomainPlan(
       };
     }
     if (hostCheck.matchedManagedRoot) {
-      selectedDomain = await resolveManagedDomainByRootName(env, hostCheck.matchedManagedRoot);
-      if (!selectedDomain || !selectedDomain.is_active) {
+      selectedDomain =
+        (await resolveManagedDomainByRootName(env, hostCheck.matchedManagedRoot)) ||
+        (options.managedDomainId ? await resolveManagedDomainById(env, options.managedDomainId) : null);
+      if (selectedDomain && !selectedDomain.is_active && !options.skipPurposeCheck) {
         return {
           configured: true,
           ok: false,
           fqdn: hostCheck.normalized,
-          managed_domain_id: selectedDomain?.id ?? null,
+          managed_domain_id: selectedDomain.id,
+          root_domain: hostCheck.matchedManagedRoot,
+          zone_id: '',
+          api_token: '',
+          default_cname_target: '',
+          router_account_id: '',
+          router_kv_namespace_id: '',
+          router_api_token: '',
+          error: `Managed domain "${hostCheck.matchedManagedRoot}" is not active in the Managed Domains Pool.`,
+        };
+      }
+      if (!selectedDomain && !options.skipPurposeCheck) {
+        return {
+          configured: true,
+          ok: false,
+          fqdn: hostCheck.normalized,
+          managed_domain_id: null,
           root_domain: hostCheck.matchedManagedRoot,
           zone_id: '',
           api_token: '',
@@ -1569,8 +1605,10 @@ async function reserveBrandedSubdomainPlan(
         };
       }
       if (
-        (purpose === 'demo' && !selectedDomain.allow_for_demo) ||
-        (purpose === 'reseller' && !selectedDomain.allow_for_reseller)
+        selectedDomain &&
+        !options.skipPurposeCheck &&
+        ((purpose === 'demo' && !selectedDomain.allow_for_demo) ||
+          (purpose === 'reseller' && !selectedDomain.allow_for_reseller))
       ) {
         return {
           configured: true,
@@ -1790,6 +1828,7 @@ async function provisionAutomatedBrandedSubdomain(
     workerName?: string | null;
     comment?: string;
     excludeDeploymentId?: string | null;
+    skipPurposeCheck?: boolean;
   }
 ): Promise<ProvisionSubdomainOutcome> {
   const plan = await reserveBrandedSubdomainPlan(env, {
@@ -1799,6 +1838,7 @@ async function provisionAutomatedBrandedSubdomain(
     exactSubdomainLabel: options.exactSubdomainLabel,
     exactFqdn: options.exactFqdn,
     excludeDeploymentId: options.excludeDeploymentId,
+    skipPurposeCheck: options.skipPurposeCheck,
   });
 
   if (!plan.configured) {
@@ -2126,27 +2166,44 @@ async function provisionAutomatedBrandedSubdomain(
  */
 async function resolveVerifiedLiveOutputHostname(options: {
   callbackUrls: Array<string | null | undefined>;
+  fallbackStoredUrls?: Array<string | null | undefined>;
   forbiddenHost?: string | null;
   cfAccountId?: string | null;
   workerApiToken?: string | null;
   workerName?: string | null;
+  fallbackAccountSubdomain?: string | null;
+  allowSubdomainFallbackOnSuccess?: boolean;
 }): Promise<string | null> {
+  const forbiddenClean = normalizeKvSubdomainKey(options.forbiddenHost);
   for (const candidate of options.callbackUrls) {
-    const clean = extractCleanOutputHostname(candidate, options.forbiddenHost);
+    const clean = extractCleanOutputHostname(candidate, forbiddenClean || options.forbiddenHost);
     if (clean) return clean;
   }
 
   const cleanToken = (options.workerApiToken ?? '').trim();
   const cleanAccountId = (options.cfAccountId ?? '').trim();
   const cleanWorkerName = (options.workerName ?? '').trim();
-  if (cleanToken && cleanAccountId && cleanWorkerName) {
+  if (cleanAccountId && cleanWorkerName && (cleanToken || options.allowSubdomainFallbackOnSuccess)) {
     const verifiedFromCf = await resolveWorkerOutputHostnameFromCloudflare(
       cleanToken,
       cleanAccountId,
-      cleanWorkerName
+      cleanWorkerName,
+      {
+        fallbackAccountSubdomain: options.fallbackAccountSubdomain,
+        allowSubdomainFallbackOnSuccess: options.allowSubdomainFallbackOnSuccess,
+      }
     );
-    if (verifiedFromCf && verifiedFromCf !== options.forbiddenHost) {
+    if (verifiedFromCf && verifiedFromCf !== forbiddenClean) {
       return verifiedFromCf;
+    }
+  }
+
+  if (Array.isArray(options.fallbackStoredUrls)) {
+    for (const stored of options.fallbackStoredUrls) {
+      const clean = extractCleanOutputHostname(stored, forbiddenClean || options.forbiddenHost);
+      if (clean && !clean.includes('.edge-pool.workers.dev')) {
+        return clean;
+      }
     }
   }
 
@@ -3017,7 +3074,7 @@ app.use('*', async (c: AppContext, next: Next) => {
     c.header('Access-Control-Allow-Origin', origin);
     c.header('Vary', 'Origin');
     c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Job-Token, X-Requested-With');
+    c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Bridge-Secret, X-Job-Token, X-Requested-With');
     c.header('Access-Control-Allow-Credentials', 'true');
   }
 
@@ -4072,12 +4129,30 @@ app.get('/api/catalog', async (c: AppContext) => {
       loadProductReleasesByProjectMap(c.env.MASTER_DB, true),
     ]);
 
+    const activeResellerDomain = await pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null);
+    const activeRoot = activeResellerDomain?.domain_name || DEFAULT_MANAGED_ROOT_DOMAIN;
+
     const projects = rows.results.map((r: Record<string, unknown>) => {
       const pid = String(r.id ?? '');
       const rels = releasesMap.get(pid) ?? [];
       const prodRels = productReleasesMap.get(pid) ?? [];
+      const rawFeatures = parseJsonStringArray(r.features_json);
+      const resolved = resolveProductDetails(
+        {
+          name: String(r.name ?? ''),
+          slug: String(r.slug ?? ''),
+          github_repo: '',
+          tagline: String(r.tagline ?? ''),
+          description: String(r.description ?? ''),
+          features: rawFeatures,
+          domain_mode: r.domain_mode === 'free_subdomain' ? 'free_subdomain' : 'custom_domain',
+        },
+        activeRoot
+      );
       return {
         ...r,
+        tagline: resolved.tagline,
+        description: resolved.description,
         release_feed_url:
           typeof r.release_feed_url === 'string' ? safeHttpsUrl(r.release_feed_url) : null,
         thumbnail_url:
@@ -4085,7 +4160,7 @@ app.get('/api/catalog', async (c: AppContext) => {
             ? r.thumbnail_url
             : null,
         is_active: r.is_active === 1,
-        features: parseJsonStringArray(r.features_json),
+        features: resolved.features,
         releases: rels,
         product_releases: prodRels,
       };
@@ -4575,7 +4650,9 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
   if (projectDomainMode === 'free_subdomain') {
     targetDomain = `pending-${deploymentId.slice(4)}`;
   } else if (usePreview) {
-    const slugCheck = normalizePreviewSlug(body.preview_slug ?? body.domain ?? '');
+    const activeResellerDomain = await pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null);
+    const activeRoot = activeResellerDomain?.domain_name || DEFAULT_MANAGED_ROOT_DOMAIN;
+    const slugCheck = normalizePreviewSlug(body.preview_slug ?? body.domain ?? '', activeRoot);
     if (!slugCheck.valid) {
       return c.json({ error: slugCheck.error }, 400);
     }
@@ -4948,14 +5025,16 @@ async function attachCustomDomainToDeployment(
   if (domainCheck.matchedManagedRoot) {
     let orderCfAccountId: string | null = null;
     let orderCfToken: string | null = null;
+    let orderAccountSubdomain: string | null = null;
     if (order.cf_account_id) {
       const cfAcctRow = await c.env.MASTER_DB.prepare(
-        `SELECT cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
+        `SELECT cf_account_id, api_token_enc, account_subdomain FROM cf_accounts WHERE id = ?1 OR cf_account_id = ?1 LIMIT 1`
       )
         .bind(order.cf_account_id)
-        .first<{ cf_account_id: string; api_token_enc: string }>();
+        .first<{ cf_account_id: string; api_token_enc: string; account_subdomain: string | null }>();
       if (cfAcctRow) {
         orderCfAccountId = cfAcctRow.cf_account_id;
+        orderAccountSubdomain = cfAcctRow.account_subdomain;
         try {
           const encSecret = await resolveEncryptionSecret(c.env);
           orderCfToken = (await decryptToken(cfAcctRow.api_token_enc, encSecret)).trim() || null;
@@ -4973,6 +5052,8 @@ async function attachCustomDomainToDeployment(
             cfAccountId: orderCfAccountId,
             workerApiToken: orderCfToken,
             workerName: order.client_worker_name,
+            fallbackAccountSubdomain: orderAccountSubdomain,
+            allowSubdomainFallbackOnSuccess: true,
           })
         : null;
 
@@ -4988,6 +5069,7 @@ async function attachCustomDomainToDeployment(
         workerName: order.client_worker_name || null,
         comment: `ZxStudio reseller subdomain (${deploymentId})`,
         excludeDeploymentId: deploymentId,
+        skipPurposeCheck: true,
       });
       if (!subRes.ok || !subRes.fqdn) {
         return c.json(
@@ -5009,6 +5091,13 @@ async function attachCustomDomainToDeployment(
         );
       }
 
+      const routeStatusNote =
+        subRes.routing_mode === 'router_kv'
+          ? `Synced to ROUTES_KV (${subRes.fqdn} -> https://${verifiedLiveOutputHost})`
+          : subRes.warning
+            ? `Subdomain ${subRes.fqdn} -> ${verifiedLiveOutputHost}. Warning: ${subRes.warning}`
+            : `Subdomain ${subRes.fqdn} -> ${verifiedLiveOutputHost}`;
+
       const ts = nowIso();
       await c.env.MASTER_DB.prepare(
         `UPDATE deployments
@@ -5020,10 +5109,11 @@ async function attachCustomDomainToDeployment(
              managed_domain_id = ?3,
              subdomain_dns_status = ?4,
              subdomain_dns_error = ?5,
-             live_url = ?6,
+             ssl_detail = ?6,
+             live_url = ?7,
              is_preview_subdomain = 0,
-             updated_at = ?7
-         WHERE id = ?8`
+             updated_at = ?8
+         WHERE id = ?9`
       )
         .bind(
           subRes.fqdn,
@@ -5031,6 +5121,7 @@ async function attachCustomDomainToDeployment(
           subRes.managed_domain_id,
           subRes.dns_status,
           subRes.warning ?? null,
+          routeStatusNote,
           `https://${subRes.fqdn}`,
           ts,
           deploymentId
@@ -5043,7 +5134,7 @@ async function attachCustomDomainToDeployment(
         subRes.warning ? 'warn' : 'success',
         'dns',
         subRes.routing_mode === 'router_kv'
-          ? `Route synced to ROUTES_KV: ${subRes.fqdn} -> https://${verifiedLiveOutputHost} (${subRes.record_id}).`
+          ? `Synced to ROUTES_KV: ${subRes.fqdn} -> https://${verifiedLiveOutputHost} (${subRes.record_id}).`
           : subRes.warning
             ? `${actor === 'admin' ? 'Admin' : 'Reseller'} attached managed subdomain ${subRes.fqdn} -> ${verifiedLiveOutputHost} (record ${subRes.record_id}). Warning: ${subRes.warning}`
             : `${actor === 'admin' ? 'Admin' : 'Reseller'} attached managed subdomain ${subRes.fqdn} -> ${verifiedLiveOutputHost} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}) with automatic Cloudflare SSL.`
@@ -5057,10 +5148,7 @@ async function attachCustomDomainToDeployment(
         managed_domain_id: subRes.managed_domain_id,
         subdomain_dns_status: subRes.dns_status,
         routing_mode: subRes.routing_mode,
-        route_status_message:
-          subRes.routing_mode === 'router_kv'
-            ? `Route synced to ROUTES_KV (${subRes.fqdn} -> https://${verifiedLiveOutputHost})`
-            : undefined,
+        route_status_message: routeStatusNote,
         warning: subRes.warning ?? undefined,
         status: order.status,
         nameservers: [],
@@ -6164,6 +6252,28 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
   const tierName: TierName =
     body.capacity_weight === 100 ? 'dedicated' : body.capacity_weight === 50 ? 'shared_medium' : 'shared_light';
   const domainMode: DomainMode = body.domain_mode ?? 'custom_domain';
+  const cleanSlug = body.slug.trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const activeResellerDomain = await pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null);
+  const activeRoot = activeResellerDomain?.domain_name || DEFAULT_MANAGED_ROOT_DOMAIN;
+  const autoDetails = buildAutoProductDetails({
+    name: body.name,
+    slug: cleanSlug,
+    github_repo: body.github_repo,
+    domain_mode: domainMode,
+    root_domain: activeRoot,
+  });
+  const rawTagline = (body.tagline ?? '').trim();
+  const finalTagline =
+    rawTagline && rawTagline !== 'Managed edge web deployment' ? rawTagline : autoDetails.tagline;
+  const rawDescription = (body.description ?? '').trim();
+  const finalDescription =
+    rawDescription && rawDescription !== LEGACY_GENERIC_PRODUCT_DESCRIPTION
+      ? rawDescription
+      : autoDetails.description;
+  const finalFeatures =
+    Array.isArray(body.features) && body.features.length > 0
+      ? body.features.map((f) => String(f).trim()).filter(Boolean)
+      : autoDetails.features;
   const id = newId('proj');
   const ts = nowIso();
 
@@ -6176,10 +6286,10 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
   )
     .bind(
       id,
-      body.slug.trim().toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+      cleanSlug,
       body.name.trim(),
-      (body.tagline ?? '').trim(),
-      (body.description ?? '').trim(),
+      finalTagline,
+      finalDescription,
       tierName,
       body.capacity_weight,
       Math.max(0, Math.round(body.price_bdt ?? 0)),
@@ -6192,7 +6302,7 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
       (body.github_workflow ?? 'provision.yml').trim(),
       (body.bundle_version ?? '1.0.0').trim(),
       domainMode,
-      JSON.stringify(Array.isArray(body.features) ? body.features : []),
+      JSON.stringify(finalFeatures),
       body.is_active === false ? 0 : 1,
       ts
     )
@@ -6207,16 +6317,28 @@ app.post('/api/admin/projects', verifyAdminAuth, async (c: AppContext) => {
     savedProductReleases = syncRes.releases;
   }
 
-  return c.json({ ok: true, id, product_releases: savedProductReleases }, 201);
+  return c.json(
+    {
+      ok: true,
+      id,
+      tagline: finalTagline,
+      description: finalDescription,
+      features: finalFeatures,
+      product_releases: savedProductReleases,
+    },
+    201
+  );
 });
 
-// PATCH /api/admin/projects/:id — Update weight, pricing, demo link, thumbnail, repo, version, domain_mode, product_releases, or active state
+// PATCH /api/admin/projects/:id — Update weight, pricing, demo link, thumbnail, description, features, repo, version, domain_mode, product_releases, or active state
 app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
   await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
   const id = c.req.param('id');
   const body = (await c.req.json().catch(() => ({}))) as {
     name?: string;
     tagline?: string;
+    description?: string;
+    features?: string[];
     capacity_weight?: number;
     price_bdt?: number;
     renewal_bdt?: number;
@@ -6233,11 +6355,20 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
   };
 
   const existing = await c.env.MASTER_DB.prepare(
-    `SELECT id, demo_url, release_feed_url, thumbnail_url FROM catalog_projects WHERE id = ?1`
+    `SELECT id, slug, name, tagline, description, features_json, domain_mode, github_repo,
+            demo_url, release_feed_url, thumbnail_url
+     FROM catalog_projects WHERE id = ?1`
   )
     .bind(id)
     .first<{
       id: string;
+      slug: string;
+      name: string;
+      tagline: string;
+      description: string;
+      features_json: string;
+      domain_mode: DomainMode | null;
+      github_repo: string;
       demo_url: string | null;
       release_feed_url: string | null;
       thumbnail_url: string | null;
@@ -6311,10 +6442,51 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
           ? 'shared_light'
           : null;
 
+  const activeResellerDomain = await pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null);
+  const activeRoot = activeResellerDomain?.domain_name || DEFAULT_MANAGED_ROOT_DOMAIN;
+  const effectiveName = (body.name ?? existing.name).trim();
+  const effectiveRepo = (body.github_repo ?? existing.github_repo).trim();
+  const effectiveDomainMode: DomainMode =
+    (body.domain_mode ?? existing.domain_mode) === 'free_subdomain' ? 'free_subdomain' : 'custom_domain';
+  const autoDetails = buildAutoProductDetails({
+    name: effectiveName,
+    slug: existing.slug,
+    github_repo: effectiveRepo,
+    domain_mode: effectiveDomainMode,
+    root_domain: activeRoot,
+  });
+
+  const nextTagline: string | null =
+    body.tagline !== undefined
+      ? body.tagline.trim() && body.tagline.trim() !== 'Managed edge web deployment'
+        ? body.tagline.trim()
+        : autoDetails.tagline
+      : null;
+
+  const nextDescription: string | null =
+    body.description !== undefined
+      ? body.description.trim() && body.description.trim() !== LEGACY_GENERIC_PRODUCT_DESCRIPTION
+        ? body.description.trim()
+        : autoDetails.description
+      : existing.description === LEGACY_GENERIC_PRODUCT_DESCRIPTION || !existing.description?.trim()
+        ? autoDetails.description
+        : null;
+
+  const nextFeaturesJson: string | null =
+    body.features !== undefined
+      ? JSON.stringify(
+          Array.isArray(body.features) && body.features.length > 0
+            ? body.features.map((f) => String(f).trim()).filter(Boolean)
+            : autoDetails.features
+        )
+      : null;
+
   await c.env.MASTER_DB.prepare(
     `UPDATE catalog_projects
      SET name = COALESCE(?1, name),
          tagline = COALESCE(?2, tagline),
+         description = COALESCE(?18, description),
+         features_json = COALESCE(?19, features_json),
          capacity_weight = COALESCE(?3, capacity_weight),
          tier_name = COALESCE(?4, tier_name),
          price_bdt = COALESCE(?5, price_bdt),
@@ -6333,7 +6505,7 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
   )
     .bind(
       body.name ?? null,
-      body.tagline ?? null,
+      nextTagline,
       body.capacity_weight ?? null,
       tierName,
       body.price_bdt !== undefined ? Math.max(0, Math.round(body.price_bdt)) : null,
@@ -6348,7 +6520,9 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
       body.release_notes_json ?? null,
       body.is_active !== undefined ? (body.is_active ? 1 : 0) : null,
       nowIso(),
-      id
+      id,
+      nextDescription,
+      nextFeaturesJson
     )
     .run();
 
@@ -6380,6 +6554,9 @@ app.patch('/api/admin/projects/:id', verifyAdminAuth, async (c: AppContext) => {
     ok: true,
     flagged_updates: flaggedUpdates,
     thumbnail_url: nextThumbUrl,
+    tagline: nextTagline ?? existing.tagline,
+    description: nextDescription ?? existing.description,
+    features: parseJsonStringArray(nextFeaturesJson ?? existing.features_json),
     ...(syncedProductReleases !== undefined ? { product_releases: syncedProductReleases } : {}),
   });
 });
@@ -8231,56 +8408,207 @@ async function handleTestManagedDomain(c: AppContext) {
 app.post('/api/admin/managed-domains/test', verifyAdminAuth, handleTestManagedDomain);
 app.post('/api/admin/managed-domains/:id/test', verifyAdminAuth, handleTestManagedDomain);
 
-// POST /api/admin/deployments/:id/check-subdomain-dns — Live check of Managed Domain ROUTES_KV / Custom Domain / CNAME status
+// POST /api/admin/deployments/:id/check-subdomain-dns — Live check & on-demand sync of Managed Domain ROUTES_KV / Custom Domain / CNAME status
 app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, async (c: AppContext) => {
+  await ensureManagedDomainsRouterColumns(c.env.MASTER_DB);
   const id = (c.req.param('id') ?? '').trim();
   if (!id) return c.json({ error: 'Deployment ID is required.' }, 400);
 
   const dep = await c.env.MASTER_DB.prepare(
-    `SELECT id, branded_subdomain, cf_dns_record_id, managed_domain_id FROM deployments WHERE id = ?1 LIMIT 1`
+    `SELECT id, status, cf_account_id, client_worker_name, workers_dev_url, domain_normalized, buyer_domain, branded_subdomain, cf_dns_record_id, managed_domain_id, subdomain_dns_status
+     FROM deployments WHERE id = ?1 LIMIT 1`
   )
     .bind(id)
     .first<{
       id: string;
+      status: string;
+      cf_account_id: string | null;
+      client_worker_name: string | null;
+      workers_dev_url: string | null;
+      domain_normalized: string;
+      buyer_domain: string | null;
       branded_subdomain: string | null;
       cf_dns_record_id: string | null;
       managed_domain_id: string | null;
+      subdomain_dns_status: SubdomainDnsStatus | null;
     }>();
   if (!dep) return c.json({ error: 'Deployment not found.' }, 404);
-  if (!dep.cf_dns_record_id) {
-    return c.json({ ok: false, status: 'dns_error', detail: 'No Managed Domain DNS or Router KV record is attached to this host.' }, 400);
-  }
 
-  let zoneId = '';
-  let apiToken = '';
-  let routerToken = '';
-  if (dep.managed_domain_id) {
-    const dom = await resolveManagedDomainById(c.env, dep.managed_domain_id);
-    if (dom) {
-      zoneId = dom.zone_id;
-      apiToken = dom.api_token;
-      routerToken = dom.router_api_token;
-    }
-  }
-  if ((!zoneId || !apiToken || !routerToken) && dep.branded_subdomain) {
-    const lowerFqdn = dep.branded_subdomain.trim().toLowerCase();
-    const allDomains = await c.env.MASTER_DB.prepare(`SELECT * FROM managed_domains`).all<ManagedDomainDbRow>();
-    for (const row of allDomains.results) {
-      if (lowerFqdn.endsWith(`.${row.domain_name.toLowerCase()}`)) {
-        const hydrated = await hydrateManagedDomainRuntime(c.env, row);
-        if (!zoneId) zoneId = hydrated.zone_id;
-        if (!apiToken) apiToken = hydrated.api_token;
-        if (!routerToken) routerToken = hydrated.router_api_token;
+  const protectedRoots = await getProtectedManagedRootNames(c.env);
+  let targetFqdn = dep.branded_subdomain ? normalizeKvSubdomainKey(dep.branded_subdomain) : null;
+  if (!targetFqdn) {
+    for (const candidate of [dep.buyer_domain, dep.domain_normalized]) {
+      if (!candidate) continue;
+      const hostCheck = validateHostAgainstProtectedRoots(
+        normalizeKvSubdomainKey(candidate),
+        protectedRoots
+      );
+      if (hostCheck.valid && hostCheck.matchedManagedRoot) {
+        targetFqdn = hostCheck.normalized;
         break;
       }
     }
   }
-  if (!zoneId || !apiToken || !routerToken) {
-    const cfg = await resolveMasterDomainRuntimeConfig(c.env);
-    if (!zoneId) zoneId = cfg.cloudflare_zone_id;
-    if (!apiToken) apiToken = cfg.api_token;
-    if (!routerToken) routerToken = cfg.router_api_token;
+
+  let matchedDom: ManagedDomainRuntimeRecord | null = null;
+  if (dep.managed_domain_id) {
+    matchedDom = await resolveManagedDomainById(c.env, dep.managed_domain_id);
   }
+  if (!matchedDom && targetFqdn) {
+    const allDomains = await c.env.MASTER_DB.prepare(`SELECT * FROM managed_domains`).all<ManagedDomainDbRow>();
+    for (const row of allDomains.results) {
+      if (targetFqdn.endsWith(`.${row.domain_name.toLowerCase()}`)) {
+        matchedDom = await hydrateManagedDomainRuntime(c.env, row);
+        break;
+      }
+    }
+  }
+
+  const globalCfg = await resolveMasterDomainRuntimeConfig(c.env);
+  const routerConfigured = Boolean(
+    (matchedDom?.router_account_id && matchedDom?.router_kv_namespace_id && matchedDom?.router_api_token) ||
+      (globalCfg.router_account_id && globalCfg.router_kv_namespace_id && globalCfg.router_api_token)
+  );
+  const needsSync =
+    Boolean(targetFqdn) &&
+    (!dep.cf_dns_record_id ||
+      dep.subdomain_dns_status === 'dns_error' ||
+      (routerConfigured && !dep.cf_dns_record_id.startsWith('kvroute:')));
+
+  if (needsSync && targetFqdn && dep.status === 'live') {
+    let cfAccountIdRaw: string | null = null;
+    let rawWorkerTok: string | null = null;
+    let accountSubdomain: string | null = null;
+    if (dep.cf_account_id) {
+      const cfAcct = await c.env.MASTER_DB.prepare(
+        `SELECT cf_account_id, api_token_enc, account_subdomain FROM cf_accounts WHERE id = ?1 OR cf_account_id = ?1 LIMIT 1`
+      )
+        .bind(dep.cf_account_id)
+        .first<{ cf_account_id: string; api_token_enc: string; account_subdomain: string | null }>();
+      if (cfAcct) {
+        cfAccountIdRaw = cfAcct.cf_account_id;
+        accountSubdomain = cfAcct.account_subdomain;
+        try {
+          const encSecret = await resolveEncryptionSecret(c.env);
+          rawWorkerTok = (await decryptToken(cfAcct.api_token_enc, encSecret)).trim() || null;
+        } catch {
+          rawWorkerTok = null;
+        }
+      }
+    }
+
+    const candidateWorkerName =
+      (dep.client_worker_name ?? '').trim() ||
+      `site-${dep.id.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
+    const capturedOutputHost = await resolveVerifiedLiveOutputHostname({
+      callbackUrls: [],
+      fallbackStoredUrls: [dep.workers_dev_url],
+      forbiddenHost: targetFqdn,
+      cfAccountId: cfAccountIdRaw,
+      workerApiToken: rawWorkerTok,
+      workerName: candidateWorkerName,
+      fallbackAccountSubdomain: accountSubdomain,
+      allowSubdomainFallbackOnSuccess: true,
+    });
+
+    if (capturedOutputHost) {
+      const subRes = await provisionAutomatedBrandedSubdomain(c.env, {
+        purpose: 'reseller',
+        exactFqdn: targetFqdn,
+        managedDomainId: dep.managed_domain_id ?? matchedDom?.id ?? null,
+        targetUrlOrHost: capturedOutputHost,
+        requireLiveOutputTarget: true,
+        existingRecordId: dep.cf_dns_record_id,
+        workerAccountId: cfAccountIdRaw,
+        workerApiToken: rawWorkerTok,
+        workerName: candidateWorkerName,
+        comment: `ZxStudio manual sync (${dep.id})`,
+        excludeDeploymentId: dep.id,
+        skipPurposeCheck: true,
+      });
+
+      const ts = nowIso();
+      if (subRes.ok && subRes.record_id) {
+        const syncMsg =
+          subRes.routing_mode === 'router_kv'
+            ? `Synced to ROUTES_KV: ${targetFqdn} -> https://${capturedOutputHost}`
+            : `Synced ${targetFqdn} -> ${capturedOutputHost} (${subRes.routing_mode ?? 'dns'})`;
+        await c.env.MASTER_DB.prepare(
+          `UPDATE deployments
+           SET branded_subdomain = ?1,
+               cf_dns_record_id = ?2,
+               managed_domain_id = ?3,
+               workers_dev_url = COALESCE(NULLIF(?4, ''), workers_dev_url),
+               subdomain_dns_status = ?5,
+               subdomain_dns_error = ?6,
+               ssl_detail = ?7,
+               updated_at = ?8
+           WHERE id = ?9`
+        )
+          .bind(
+            targetFqdn,
+            subRes.record_id,
+            subRes.managed_domain_id,
+            `https://${capturedOutputHost}`,
+            subRes.dns_status,
+            subRes.warning ?? null,
+            syncMsg,
+            ts,
+            dep.id
+          )
+          .run();
+        await writeLog(c, dep.id, subRes.warning ? 'warn' : 'success', 'dns', syncMsg);
+        return c.json({
+          ok: true,
+          branded_subdomain: targetFqdn,
+          cf_dns_record_id: subRes.record_id,
+          managed_domain_id: subRes.managed_domain_id,
+          subdomain_dns_status: subRes.dns_status,
+          ssl_detail: syncMsg,
+          detail: syncMsg,
+        });
+      }
+
+      const errMsg = subRes.error ?? 'Failed to sync route to ROUTES_KV.';
+      await c.env.MASTER_DB.prepare(
+        `UPDATE deployments
+         SET subdomain_dns_status = 'dns_error',
+             subdomain_dns_error = ?1,
+             ssl_detail = ?1,
+             updated_at = ?2
+         WHERE id = ?3`
+      )
+        .bind(errMsg.slice(0, 500), ts, dep.id)
+        .run();
+      await writeLog(c, dep.id, 'error', 'dns', errMsg);
+      return c.json(
+        {
+          ok: false,
+          branded_subdomain: targetFqdn,
+          subdomain_dns_status: 'dns_error',
+          detail: errMsg,
+        },
+        400
+      );
+    }
+  }
+
+  if (!dep.cf_dns_record_id) {
+    return c.json(
+      {
+        ok: false,
+        status: 'dns_error',
+        detail: targetFqdn
+          ? `No ROUTES_KV or DNS record attached for ${targetFqdn} yet, and no live Worker output URL (*.workers.dev) could be resolved. Re-deploy to capture the live Worker URL.`
+          : 'No Managed Domain DNS or Router KV record is attached to this host.',
+      },
+      400
+    );
+  }
+
+  let zoneId = matchedDom?.zone_id || globalCfg.cloudflare_zone_id;
+  let apiToken = matchedDom?.api_token || globalCfg.api_token;
+  let routerToken = matchedDom?.router_api_token || globalCfg.router_api_token;
   const parsedWdom = parseWorkerCustomDomainRef(dep.cf_dns_record_id);
   const workerToken = parsedWdom.isWorkerDomain
     ? await resolveWorkerTokenForAccountId(c.env, parsedWdom.accountId)
@@ -8306,16 +8634,26 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
     `UPDATE deployments
      SET subdomain_dns_status = ?1,
          subdomain_dns_error = ?2,
-         updated_at = ?3
-     WHERE id = ?4`
+         ssl_detail = ?3,
+         updated_at = ?4
+     WHERE id = ?5`
   )
-    .bind(check.status, check.status === 'dns_error' ? check.detail.slice(0, 500) : null, ts, dep.id)
+    .bind(
+      check.status,
+      check.status === 'dns_error' ? check.detail.slice(0, 500) : null,
+      check.detail.slice(0, 500),
+      ts,
+      dep.id
+    )
     .run();
 
   return c.json({
     ok: check.status !== 'dns_error',
-    branded_subdomain: dep.branded_subdomain,
+    branded_subdomain: targetFqdn ?? dep.branded_subdomain,
+    cf_dns_record_id: dep.cf_dns_record_id,
+    managed_domain_id: dep.managed_domain_id ?? matchedDom?.id ?? null,
     subdomain_dns_status: check.status,
+    ssl_detail: check.detail,
     detail: check.detail,
   });
 });
@@ -10263,18 +10601,33 @@ async function allocateBestFitAndCreateZone(
     const ts = nowIso();
 
     // Reserve a clean branded subdomain (e.g. store-abc12.jahid.one) WITHOUT creating Cloudflare DNS yet.
-    // DNS CNAME/Custom Domain provisioning runs strictly AFTER the GitHub Actions build completes and returns a verified live output URL.
+    // DNS/ROUTES_KV sync runs strictly AFTER the GitHub Actions build completes and returns a verified live output URL.
+    const protectedRoots = await getProtectedManagedRootNames(c.env);
+    const orderedHostCheck = validateHostAgainstProtectedRoots(
+      deployment.domain_normalized,
+      protectedRoots
+    );
+    const isOrderedManagedSubdomain = Boolean(
+      !isFreeSubdomain && orderedHostCheck.valid && orderedHostCheck.matchedManagedRoot
+    );
+
     const requestedPrefix =
-      deployment.domain_normalized &&
-      !deployment.domain_normalized.includes('.workers.dev') &&
-      deployment.domain_normalized.endsWith('.preview-app.com')
-        ? deployment.domain_normalized.replace(/\.preview-app\.com$/i, '')
-        : 'store';
-    const subReservation = await reserveBrandedSubdomainPlan(c.env, {
-      purpose: 'reseller',
-      prefix: requestedPrefix,
-      excludeDeploymentId: deployment.id,
-    });
+      orderedHostCheck.subdomainLabel ||
+      (deployment.is_preview_subdomain && deployment.domain_normalized
+        ? deployment.domain_normalized.split('.')[0]
+        : null) ||
+      'store';
+    const subReservation = isOrderedManagedSubdomain
+      ? await reserveBrandedSubdomainPlan(c.env, {
+          purpose: 'reseller',
+          exactFqdn: orderedHostCheck.normalized,
+          excludeDeploymentId: deployment.id,
+        })
+      : await reserveBrandedSubdomainPlan(c.env, {
+          purpose: 'reseller',
+          prefix: requestedPrefix,
+          excludeDeploymentId: deployment.id,
+        });
 
     const brandedSubdomain = subReservation.ok ? subReservation.fqdn : null;
     const managedDomainId = subReservation.ok ? subReservation.managed_domain_id : null;
@@ -10288,9 +10641,10 @@ async function allocateBestFitAndCreateZone(
         ? (subReservation.error ?? 'Subdomain reservation error')
         : null;
 
-    if (isFreeSubdomain) {
-      const publicUrl = brandedSubdomain ? `https://${brandedSubdomain}` : null;
-      const host = brandedSubdomain || getPublicSiteHost(workersDevUrl);
+    if (isFreeSubdomain || isOrderedManagedSubdomain) {
+      const resolvedSubFqdn = brandedSubdomain || (isOrderedManagedSubdomain ? orderedHostCheck.normalized : null);
+      const publicUrl = resolvedSubFqdn ? `https://${resolvedSubFqdn}` : null;
+      const host = resolvedSubFqdn || getPublicSiteHost(workersDevUrl);
       await c.env.MASTER_DB.prepare(
         `UPDATE deployments
          SET cf_account_id = ?1,
@@ -10298,31 +10652,32 @@ async function allocateBestFitAndCreateZone(
              cf_nameservers_json = '[]',
              domain = ?2,
              domain_normalized = ?2,
-             buyer_domain = NULL,
+             buyer_domain = ?3,
              workers_dev = 1,
              workers_dev_url = NULL,
-             branded_subdomain = ?3,
+             branded_subdomain = ?4,
              cf_dns_record_id = NULL,
-             managed_domain_id = ?4,
-             subdomain_dns_status = ?5,
-             subdomain_dns_error = ?6,
-             live_url = ?7,
-             client_worker_name = ?8,
-             client_d1_name = ?9,
-             deployed_version = COALESCE(?10, deployed_version),
-             ns_verified_at = ?11,
+             managed_domain_id = ?5,
+             subdomain_dns_status = ?6,
+             subdomain_dns_error = ?7,
+             live_url = ?8,
+             client_worker_name = ?9,
+             client_d1_name = ?10,
+             deployed_version = COALESCE(?11, deployed_version),
+             ns_verified_at = ?12,
              ns_deadline_at = NULL,
-             expires_at = ?12,
-             payment_verified_at = ?11,
-             payment_verified_by = ?13,
+             expires_at = ?13,
+             payment_verified_at = ?12,
+             payment_verified_by = ?14,
              status = 'live',
-             updated_at = ?11
-         WHERE id = ?14`
+             updated_at = ?12
+         WHERE id = ?15`
       )
         .bind(
           account.id,
           host,
-          brandedSubdomain,
+          isOrderedManagedSubdomain ? host : null,
+          resolvedSubFqdn,
           managedDomainId,
           subdomainDnsStatus,
           subdomainDnsError,
@@ -10349,19 +10704,22 @@ async function allocateBestFitAndCreateZone(
         deployment.id,
         subdomainDnsError ? 'warn' : 'info',
         'dns',
-        brandedSubdomain
-          ? `Reserved branded subdomain ${brandedSubdomain}. Cloudflare DNS will be provisioned once GitHub Actions build completes and returns the live output URL.`
+        resolvedSubFqdn
+          ? `Reserved managed subdomain ${resolvedSubFqdn}. ROUTES_KV / DNS will be synced once GitHub Actions build completes and returns the live output URL.`
           : subdomainDnsError
             ? `Automated Subdomain reservation failed (${subdomainDnsError}).`
             : `Free subdomain mode allocated onto ${account.label}; DNS will bind after build completion.`
       );
 
-      let dispatchedStatus: 'live' | 'awaiting_ns' = 'live';
+      const dispatchedStatus: 'live' | 'awaiting_ns' = 'live';
       try {
-        await dispatchDeploymentJob(c, deployment.id, 'Free subdomain allocated');
+        await dispatchDeploymentJob(
+          c,
+          deployment.id,
+          isOrderedManagedSubdomain ? 'Managed subdomain allocated' : 'Free subdomain allocated'
+        );
       } catch {
         // Non-fatal if GitHub token is not configured yet; admin can trigger Redeploy manually
-        dispatchedStatus = 'live';
       }
 
       return {
@@ -11430,6 +11788,8 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       domain_normalized: string | null;
       domain_mode: DomainMode | null;
       buyer_domain: string | null;
+      branded_subdomain: string | null;
+      managed_domain_id: string | null;
       workers_dev: number | null;
       workers_dev_url: string | null;
       r2_prefix: string | null;
@@ -11446,6 +11806,7 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       cf_account_row_id: string | null;
       cf_account_id: string | null;
       api_token_enc: string | null;
+      account_subdomain: string | null;
     };
 
     const findDemoJob = async (): Promise<DemoJobRow | null> => {
@@ -11480,15 +11841,17 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
 
     const findRegularJob = async (): Promise<RegularJobRow | null> => {
       return c.env.MASTER_DB.prepare(
-        `SELECT d.id, d.domain_normalized, d.domain_mode, d.buyer_domain, d.workers_dev, d.workers_dev_url,
+        `SELECT d.id, d.domain_normalized, d.domain_mode, d.buyer_domain,
+                d.branded_subdomain, d.managed_domain_id,
+                d.workers_dev, d.workers_dev_url,
                 d.r2_prefix, d.cf_zone_id, d.client_d1_id,
                 d.client_d1_name, d.client_worker_name, d.job_token_hash,
                 d.job_token_expires, d.job_token_used_at,
                 p.id AS project_id, p.slug AS project_slug, p.bundle_version,
-                a.id AS cf_account_row_id, a.cf_account_id, a.api_token_enc
+                a.id AS cf_account_row_id, a.cf_account_id, a.api_token_enc, a.account_subdomain
          FROM deployments d
          LEFT JOIN catalog_projects p ON p.id = d.project_id
-         LEFT JOIN cf_accounts a ON a.id = d.cf_account_id
+         LEFT JOIN cf_accounts a ON (a.id = d.cf_account_id OR a.cf_account_id = d.cf_account_id)
          WHERE d.id = ?1 LIMIT 1`
       )
         .bind(deploymentId)
@@ -11577,6 +11940,21 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       return c.json({ error: 'Decrypted Cloudflare API token (cf_api_token) is empty.' }, 500);
     }
 
+    // Opportunistically populate cf_accounts.account_subdomain if missing so future lookups always have it
+    let resolvedAccountSubdomain = (record.account_subdomain ?? '').trim().toLowerCase() || null;
+    if (!resolvedAccountSubdomain) {
+      const fetchedSub = await fetchAccountWorkersSubdomain(cfApiToken, cfAccountId).catch(() => null);
+      if (fetchedSub) {
+        resolvedAccountSubdomain = fetchedSub;
+        await c.env.MASTER_DB.prepare(
+          `UPDATE cf_accounts SET account_subdomain = ?1, updated_at = ?2 WHERE id = ?3`
+        )
+          .bind(fetchedSub, nowIso(), record.cf_account_row_id)
+          .run()
+          .catch(() => {});
+      }
+    }
+
     let workerName = '';
     let customDomain = '';
     let d1DatabaseName = '';
@@ -11587,6 +11965,7 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
     let workersDev = false;
     let workersDevUrl: string | null = null;
     let cloudflareZoneId: string | null = null;
+    let isManagedSubdomain = false;
 
     if (isDemo && demoJob) {
       const safeSlug =
@@ -11606,16 +11985,25 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       d1DatabaseId = demoJob.client_d1_id ? demoJob.client_d1_id.trim() || null : null;
       r2Prefix = (demoJob.r2_prefix ?? '').trim() || makeR2Prefix(demoJob.id);
 
-      const rawDemoUrl =
-        (demoJob.workers_dev_url ?? '').trim() ||
-        (demoJob.legacy_demo_url ?? '').trim() ||
-        buildWorkersDevUrl(workerName, demoJob.account_subdomain || demoJob.account_label || 'edge-pool');
-      workersDevUrl = rawDemoUrl.includes('://') ? rawDemoUrl : `https://${toHostname(rawDemoUrl)}`;
+      const candidateStoredUrl =
+        (demoJob.workers_dev_url ?? '').trim() || (demoJob.legacy_demo_url ?? '').trim();
+      const validStoredWorkersHost =
+        candidateStoredUrl && candidateStoredUrl.includes('.workers.dev')
+          ? extractCleanOutputHostname(candidateStoredUrl)
+          : null;
+      const computedWorkersHost =
+        validStoredWorkersHost ||
+        (resolvedAccountSubdomain
+          ? extractCleanOutputHostname(`${workerName}.${resolvedAccountSubdomain}.workers.dev`)
+          : null);
+      workersDevUrl = computedWorkersHost ? `https://${computedWorkersHost}` : null;
+
       const explicitDemoDomain = toHostname(demoJob.legacy_custom_domain);
-      customDomain = explicitDemoDomain || toHostname(workersDevUrl);
+      customDomain = explicitDemoDomain || computedWorkersHost || `${workerName}.workers.dev`;
       domainMode = explicitDemoDomain ? 'custom_domain' : 'free_subdomain';
       buyerDomain = explicitDemoDomain || null;
       workersDev = true;
+      isManagedSubdomain = true;
       cloudflareZoneId = null;
     } else if (regularJob) {
       const safeDepSlug = regularJob.id.replace(/[^a-z0-9]/gi, '').toLowerCase();
@@ -11626,9 +12014,29 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
 
       domainMode = regularJob.domain_mode ?? 'custom_domain';
       buyerDomain = regularJob.buyer_domain ? regularJob.buyer_domain.trim() || null : null;
-      workersDev = regularJob.workers_dev === 1;
-      workersDevUrl = regularJob.workers_dev_url ? regularJob.workers_dev_url.trim() || null : null;
+      const storedWorkersHost = extractCleanOutputHostname(regularJob.workers_dev_url);
+      const computedWorkersHost =
+        storedWorkersHost ||
+        (resolvedAccountSubdomain
+          ? extractCleanOutputHostname(`${workerName}.${resolvedAccountSubdomain}.workers.dev`)
+          : null);
+      workersDevUrl = computedWorkersHost ? `https://${computedWorkersHost}` : null;
       cloudflareZoneId = regularJob.cf_zone_id ? regularJob.cf_zone_id.trim() || null : null;
+
+      const protectedRoots = await getProtectedManagedRootNames(c.env);
+      const hostToCheck = normalizeKvSubdomainKey(
+        regularJob.branded_subdomain || buyerDomain || regularJob.domain_normalized
+      );
+      const managedCheck = hostToCheck
+        ? validateHostAgainstProtectedRoots(hostToCheck, protectedRoots)
+        : null;
+      isManagedSubdomain = Boolean(
+        regularJob.branded_subdomain ||
+          regularJob.managed_domain_id ||
+          domainMode === 'free_subdomain' ||
+          (managedCheck?.valid && managedCheck.matchedManagedRoot)
+      );
+      workersDev = regularJob.workers_dev === 1 || isManagedSubdomain;
 
       const workersDevHost = toHostname(workersDevUrl);
       const buyerDomainHost = toHostname(buyerDomain);
@@ -11636,7 +12044,7 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
 
       customDomain =
         domainMode === 'free_subdomain'
-          ? workersDevHost || normalizedHost
+          ? normalizeKvSubdomainKey(regularJob.branded_subdomain) || workersDevHost || normalizedHost
           : buyerDomainHost || normalizedHost || workersDevHost;
     }
 
@@ -11723,7 +12131,9 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
       domain_mode: domainMode,
       buyer_domain: buyerDomain,
       workers_dev: workersDev,
+      use_workers_dev: isDemo || isManagedSubdomain,
       workers_dev_url: workersDevUrl,
+      account_subdomain: resolvedAccountSubdomain,
       project_slug: record.project_slug,
       bundle_version: record.bundle_version ?? '1.0.0',
     });
@@ -11744,6 +12154,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       return c.json({ error: 'MASTER_DB binding is missing.' }, 500);
     }
     await ensureSchema(c.env.MASTER_DB);
+    await ensureManagedDomainsRouterColumns(c.env.MASTER_DB);
 
     const body = (await c.req.json().catch(() => ({}))) as {
       deployment_id?: string;
@@ -11758,10 +12169,15 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       deployed_version?: string | null;
       live_url?: string | null;
       workers_dev_url?: string | null;
-      output_url?: string | null;
       worker_url?: string | null;
-      target_url?: string | null;
+      output_url?: string | null;
       deployment_url?: string | null;
+      target_url?: string | null;
+      deployed_url?: string | null;
+      workers_url?: string | null;
+      worker_origin?: string | null;
+      origin_url?: string | null;
+      url?: string | null;
       admin_setup_url?: string | null;
       github_run_url?: string | null;
       error?: string | null;
@@ -11799,6 +12215,20 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       .trim()
       .slice(0, 500);
 
+    const callbackCandidateUrls = [
+      body.workers_dev_url,
+      body.worker_url,
+      body.output_url,
+      body.deployment_url,
+      body.target_url,
+      body.deployed_url,
+      body.workers_url,
+      body.worker_origin,
+      body.origin_url,
+      body.url,
+      body.live_url,
+    ];
+
     if (deploymentId.startsWith('demo_')) {
       const demoJob = await c.env.MASTER_DB.prepare(
         `SELECT id, project_id, cf_account_id, client_worker_name, workers_dev_url, branded_subdomain, cf_dns_record_id, managed_domain_id, custom_domain, subdomain_dns_status, subdomain_dns_error, job_token_hash, job_token_expires
@@ -11834,7 +12264,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       const ts = nowIso();
 
       if (!isSucceeded) {
-        const skipMsg = `Skipped DNS creation because the demo build failed: ${resolvedError}`;
+        const skipMsg = `Skipped ROUTES_KV sync because the demo build failed: ${resolvedError}`;
         await c.env.MASTER_DB.prepare(
           `UPDATE demo_deployments
            SET status = 'failed',
@@ -11853,40 +12283,69 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
 
       let cfAccountIdRaw: string | null = null;
       let rawWorkerTok: string | null = null;
+      let cfAccountSubdomain: string | null = null;
       if (demoJob.cf_account_id) {
         const cfAcct = await c.env.MASTER_DB.prepare(
-          `SELECT cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
+          `SELECT id, cf_account_id, api_token_enc, account_subdomain FROM cf_accounts WHERE id = ?1 OR cf_account_id = ?1 LIMIT 1`
         )
           .bind(demoJob.cf_account_id)
-          .first<{ cf_account_id: string; api_token_enc: string }>();
+          .first<{ id: string; cf_account_id: string; api_token_enc: string; account_subdomain: string | null }>();
         if (cfAcct) {
           cfAccountIdRaw = cfAcct.cf_account_id;
+          cfAccountSubdomain = cfAcct.account_subdomain;
           try {
             const encSecret = await resolveEncryptionSecret(c.env);
             rawWorkerTok = (await decryptToken(cfAcct.api_token_enc, encSecret)).trim() || null;
           } catch {
             rawWorkerTok = null;
           }
+          if (!cfAccountSubdomain && rawWorkerTok && cfAccountIdRaw) {
+            const fetchedSub = await fetchAccountWorkersSubdomain(rawWorkerTok, cfAccountIdRaw).catch(() => null);
+            if (fetchedSub) {
+              cfAccountSubdomain = fetchedSub;
+              await c.env.MASTER_DB.prepare(
+                `UPDATE cf_accounts SET account_subdomain = ?1, updated_at = ?2 WHERE id = ?3`
+              )
+                .bind(fetchedSub, ts, cfAcct.id)
+                .run()
+                .catch(() => {});
+            }
+          }
+        }
+      }
+
+      const protectedRoots = await getProtectedManagedRootNames(c.env);
+      let targetDemoSubdomain = demoJob.branded_subdomain
+        ? normalizeKvSubdomainKey(demoJob.branded_subdomain)
+        : null;
+      let demoMatchesManagedRoot = Boolean(
+        targetDemoSubdomain &&
+          validateHostAgainstProtectedRoots(targetDemoSubdomain, protectedRoots).matchedManagedRoot
+      );
+      if (!targetDemoSubdomain && demoJob.custom_domain) {
+        const customCheck = validateHostAgainstProtectedRoots(
+          normalizeKvSubdomainKey(demoJob.custom_domain),
+          protectedRoots
+        );
+        if (customCheck.valid && customCheck.matchedManagedRoot) {
+          targetDemoSubdomain = customCheck.normalized;
+          demoMatchesManagedRoot = true;
         }
       }
 
       const candidateWorkerName =
         resolvedWorkerName || demoJob.client_worker_name || '';
 
-      // Capture the exact live output hostname ONLY from workflow callback URLs or live Cloudflare Workers API
+      // Capture the exact live output hostname from workflow callback URLs or live Cloudflare Workers API
       const capturedOutputHost = await resolveVerifiedLiveOutputHostname({
-        callbackUrls: [
-          body.workers_dev_url,
-          body.worker_url,
-          body.output_url,
-          body.deployment_url,
-          body.target_url,
-          body.live_url,
-        ],
-        forbiddenHost: demoJob.branded_subdomain,
+        callbackUrls: callbackCandidateUrls,
+        fallbackStoredUrls: [demoJob.workers_dev_url],
+        forbiddenHost: targetDemoSubdomain || demoJob.custom_domain,
         cfAccountId: cfAccountIdRaw,
         workerApiToken: rawWorkerTok,
         workerName: candidateWorkerName,
+        fallbackAccountSubdomain: cfAccountSubdomain,
+        allowSubdomainFallbackOnSuccess: true,
       });
 
       const resolvedWorkerUrl = capturedOutputHost ? `https://${capturedOutputHost}` : '';
@@ -11894,26 +12353,30 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       let nextDemoManagedDomainId = demoJob.managed_domain_id;
       let nextDemoDnsStatus: SubdomainDnsStatus | null = demoJob.subdomain_dns_status;
       let nextDemoDnsError: string | null = null;
+      let demoRoutingMode: string | null = null;
+      let demoRouteStatusMessage: string | null = null;
 
       const isExternalCustomDemo = Boolean(
         !demoJob.managed_domain_id &&
+          !demoMatchesManagedRoot &&
           demoJob.custom_domain &&
-          demoJob.branded_subdomain &&
-          demoJob.custom_domain.toLowerCase() === demoJob.branded_subdomain.toLowerCase()
+          targetDemoSubdomain &&
+          normalizeKvSubdomainKey(demoJob.custom_domain) === targetDemoSubdomain
       );
 
-      if (demoJob.branded_subdomain && !isExternalCustomDemo) {
+      if (targetDemoSubdomain && !isExternalCustomDemo) {
         if (!capturedOutputHost) {
           nextDemoDnsStatus = 'dns_error';
           nextDemoDnsError =
-            'Build succeeded, but no valid live output URL/hostname was returned by the workflow or Cloudflare Workers API; skipped DNS creation.';
+            'Build succeeded, but no valid live output URL/hostname was returned by the workflow or Cloudflare Workers API; skipped ROUTES_KV sync.';
+          demoRouteStatusMessage = nextDemoDnsError;
         } else {
           const derivedWorkerName =
             candidateWorkerName ||
             (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : '');
           const subResult = await provisionAutomatedBrandedSubdomain(c.env, {
             purpose: 'demo',
-            exactFqdn: demoJob.branded_subdomain,
+            exactFqdn: targetDemoSubdomain,
             managedDomainId: demoJob.managed_domain_id,
             targetUrlOrHost: capturedOutputHost,
             requireLiveOutputTarget: true,
@@ -11922,9 +12385,10 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
             workerApiToken: rawWorkerTok,
             workerName: derivedWorkerName || null,
             comment: `ZxStudio demo subdomain (${demoJob.project_id})`,
+            skipPurposeCheck: true,
           });
 
-          let demoRouteStatusMessage: string | null = null;
+          demoRoutingMode = subResult.routing_mode ?? null;
           if (subResult.ok && subResult.record_id) {
             nextDemoRecordId = subResult.record_id;
             nextDemoManagedDomainId = subResult.managed_domain_id;
@@ -11932,70 +12396,22 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
             nextDemoDnsError = subResult.warning ?? null;
             demoRouteStatusMessage =
               subResult.routing_mode === 'router_kv'
-                ? `Route synced to ROUTES_KV (${demoJob.branded_subdomain} -> https://${capturedOutputHost})`
-                : `Subdomain ${demoJob.branded_subdomain} pointed to ${capturedOutputHost} (${subResult.routing_mode ?? 'dns'})`;
+                ? `Synced to ROUTES_KV (${targetDemoSubdomain} -> https://${capturedOutputHost})`
+                : `Subdomain ${targetDemoSubdomain} pointed to ${capturedOutputHost} (${subResult.routing_mode ?? 'dns'})`;
           } else {
             nextDemoDnsStatus = 'dns_error';
-            nextDemoDnsError = subResult.error ?? 'Failed to provision demo subdomain DNS/ROUTES_KV mapping.';
+            nextDemoDnsError = subResult.error ?? 'Failed to sync demo subdomain to Cloudflare ROUTES_KV.';
             demoRouteStatusMessage = nextDemoDnsError;
           }
-
-          const finalDemoUrl = demoJob.branded_subdomain
-            ? `https://${demoJob.branded_subdomain}`
-            : resolvedWorkerUrl;
-
-          await c.env.MASTER_DB.batch([
-            c.env.MASTER_DB.prepare(
-              `UPDATE demo_deployments
-               SET status = 'live',
-                   client_d1_id = COALESCE(?1, client_d1_id),
-                   client_d1_name = COALESCE(?2, client_d1_name),
-                   client_worker_name = COALESCE(?3, client_worker_name),
-                   workers_dev_url = ?4,
-                   cf_dns_record_id = ?5,
-                   managed_domain_id = ?6,
-                   subdomain_dns_status = ?7,
-                   subdomain_dns_error = ?8,
-                   job_token_hash = NULL,
-                   last_error = NULL,
-                   updated_at = ?9
-               WHERE id = ?10`
-            ).bind(
-              resolvedD1Id,
-              resolvedD1Name,
-              resolvedWorkerName,
-              resolvedWorkerUrl,
-              nextDemoRecordId,
-              nextDemoManagedDomainId,
-              nextDemoDnsStatus ?? (nextDemoRecordId ? 'live_ssl_active' : null),
-              nextDemoDnsError,
-              ts,
-              demoJob.id
-            ),
-            c.env.MASTER_DB.prepare(
-              `UPDATE catalog_projects SET demo_url = COALESCE(NULLIF(?1, ''), demo_url), updated_at = ?2 WHERE id = ?3`
-            ).bind(finalDemoUrl, ts, demoJob.project_id),
-          ]);
-
-          return c.json({
-            ok: true,
-            status: 'live',
-            demo_url: finalDemoUrl,
-            target_host: capturedOutputHost,
-            cf_dns_record_id: nextDemoRecordId,
-            routing_mode: subResult.routing_mode ?? null,
-            route_status_message: demoRouteStatusMessage,
-            subdomain_dns_status: nextDemoDnsStatus,
-            subdomain_dns_error: nextDemoDnsError,
-          });
         }
-      } else if (!capturedOutputHost && demoJob.branded_subdomain) {
+      } else if (!capturedOutputHost && targetDemoSubdomain) {
         nextDemoDnsStatus = 'dns_error';
         nextDemoDnsError = 'Build succeeded, but workflow returned no live output URL/hostname.';
+        demoRouteStatusMessage = nextDemoDnsError;
       }
 
-      const finalDemoUrl = demoJob.branded_subdomain
-        ? `https://${demoJob.branded_subdomain}`
+      const finalDemoUrl = targetDemoSubdomain
+        ? `https://${targetDemoSubdomain}`
         : resolvedWorkerUrl;
 
       await c.env.MASTER_DB.batch([
@@ -12005,20 +12421,22 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
                client_d1_id = COALESCE(?1, client_d1_id),
                client_d1_name = COALESCE(?2, client_d1_name),
                client_worker_name = COALESCE(?3, client_worker_name),
-               workers_dev_url = ?4,
-               cf_dns_record_id = ?5,
-               managed_domain_id = ?6,
-               subdomain_dns_status = ?7,
-               subdomain_dns_error = ?8,
+               workers_dev_url = COALESCE(NULLIF(?4, ''), workers_dev_url),
+               branded_subdomain = COALESCE(?5, branded_subdomain),
+               cf_dns_record_id = ?6,
+               managed_domain_id = ?7,
+               subdomain_dns_status = ?8,
+               subdomain_dns_error = ?9,
                job_token_hash = NULL,
                last_error = NULL,
-               updated_at = ?9
-           WHERE id = ?10`
+               updated_at = ?10
+           WHERE id = ?11`
         ).bind(
           resolvedD1Id,
           resolvedD1Name,
-          resolvedWorkerName,
+          resolvedWorkerName || candidateWorkerName || null,
           resolvedWorkerUrl,
+          targetDemoSubdomain,
           nextDemoRecordId,
           nextDemoManagedDomainId,
           nextDemoDnsStatus ?? (nextDemoRecordId ? 'live_ssl_active' : null),
@@ -12037,13 +12455,15 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
         demo_url: finalDemoUrl,
         target_host: capturedOutputHost,
         cf_dns_record_id: nextDemoRecordId,
+        routing_mode: demoRoutingMode,
+        route_status_message: demoRouteStatusMessage,
         subdomain_dns_status: nextDemoDnsStatus,
         subdomain_dns_error: nextDemoDnsError,
       });
     }
 
     const dep = await c.env.MASTER_DB.prepare(
-      `SELECT id, cf_account_id, client_worker_name, workers_dev_url, job_token_hash, job_token_expires, domain_normalized, buyer_domain, branded_subdomain, cf_dns_record_id, managed_domain_id, subdomain_dns_status, subdomain_dns_error
+      `SELECT id, cf_account_id, client_worker_name, workers_dev_url, job_token_hash, job_token_expires, domain_normalized, buyer_domain, branded_subdomain, cf_dns_record_id, managed_domain_id, subdomain_dns_status, subdomain_dns_error, ssl_detail
        FROM deployments WHERE id = ?1 LIMIT 1`
     )
       .bind(deploymentId)
@@ -12061,6 +12481,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
         managed_domain_id: string | null;
         subdomain_dns_status: SubdomainDnsStatus | null;
         subdomain_dns_error: string | null;
+        ssl_detail: string | null;
       }>();
 
     if (!dep) {
@@ -12074,24 +12495,42 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
     }
 
     const ts = nowIso();
+    const protectedRoots = await getProtectedManagedRootNames(c.env);
+    let targetSubdomainFqdn = dep.branded_subdomain
+      ? normalizeKvSubdomainKey(dep.branded_subdomain)
+      : null;
+
+    if (!targetSubdomainFqdn) {
+      for (const candidateHost of [dep.buyer_domain, dep.domain_normalized]) {
+        if (!candidateHost) continue;
+        const cleanCandidate = normalizeKvSubdomainKey(candidateHost);
+        const hostCheck = validateHostAgainstProtectedRoots(cleanCandidate, protectedRoots);
+        if (hostCheck.valid && hostCheck.matchedManagedRoot) {
+          targetSubdomainFqdn = hostCheck.normalized;
+          break;
+        }
+      }
+    }
+
     if (!isSucceeded) {
-      const skipMsg = `Skipped DNS creation because provisioning failed: ${resolvedError}`;
+      const skipMsg = `Skipped ROUTES_KV sync because provisioning failed: ${resolvedError}`;
       await c.env.MASTER_DB.prepare(
         `UPDATE deployments
          SET status = 'failed',
              last_error = ?1,
-             subdomain_dns_status = CASE WHEN branded_subdomain IS NOT NULL THEN 'dns_error' ELSE subdomain_dns_status END,
-             subdomain_dns_error = CASE WHEN branded_subdomain IS NOT NULL THEN ?2 ELSE subdomain_dns_error END,
+             subdomain_dns_status = CASE WHEN branded_subdomain IS NOT NULL OR ?6 IS NOT NULL THEN 'dns_error' ELSE subdomain_dns_status END,
+             subdomain_dns_error = CASE WHEN branded_subdomain IS NOT NULL OR ?6 IS NOT NULL THEN ?2 ELSE subdomain_dns_error END,
+             ssl_detail = CASE WHEN branded_subdomain IS NOT NULL OR ?6 IS NOT NULL THEN ?2 ELSE ssl_detail END,
              github_run_url = COALESCE(?3, github_run_url),
              job_token_hash = NULL,
              updated_at = ?4
          WHERE id = ?5`
       )
-        .bind(resolvedError, skipMsg.slice(0, 500), resolvedRunUrl, ts, dep.id)
+        .bind(resolvedError, skipMsg.slice(0, 500), resolvedRunUrl, ts, dep.id, targetSubdomainFqdn)
         .run();
 
       await writeLog(c, dep.id, 'error', 'deploy', `Provisioning failed: ${resolvedError}`);
-      if (dep.branded_subdomain) {
+      if (targetSubdomainFqdn) {
         await writeLog(c, dep.id, 'error', 'dns', skipMsg);
       }
 
@@ -12100,39 +12539,51 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
 
     let cfAccountIdRaw: string | null = null;
     let rawWorkerTok: string | null = null;
+    let cfAccountSubdomain: string | null = null;
     if (dep.cf_account_id) {
       const cfAcct = await c.env.MASTER_DB.prepare(
-        `SELECT cf_account_id, api_token_enc FROM cf_accounts WHERE id = ?1 LIMIT 1`
+        `SELECT id, cf_account_id, api_token_enc, account_subdomain FROM cf_accounts WHERE id = ?1 OR cf_account_id = ?1 LIMIT 1`
       )
         .bind(dep.cf_account_id)
-        .first<{ cf_account_id: string; api_token_enc: string }>();
+        .first<{ id: string; cf_account_id: string; api_token_enc: string; account_subdomain: string | null }>();
       if (cfAcct) {
         cfAccountIdRaw = cfAcct.cf_account_id;
+        cfAccountSubdomain = cfAcct.account_subdomain;
         try {
           const encSecret = await resolveEncryptionSecret(c.env);
           rawWorkerTok = (await decryptToken(cfAcct.api_token_enc, encSecret)).trim() || null;
         } catch {
           rawWorkerTok = null;
         }
+        if (!cfAccountSubdomain && rawWorkerTok && cfAccountIdRaw) {
+          const fetchedSub = await fetchAccountWorkersSubdomain(rawWorkerTok, cfAccountIdRaw).catch(() => null);
+          if (fetchedSub) {
+            cfAccountSubdomain = fetchedSub;
+            await c.env.MASTER_DB.prepare(
+              `UPDATE cf_accounts SET account_subdomain = ?1, updated_at = ?2 WHERE id = ?3`
+            )
+              .bind(fetchedSub, ts, cfAcct.id)
+              .run()
+              .catch(() => {});
+          }
+        }
       }
     }
 
     const candidateWorkerName =
-      resolvedWorkerName || dep.client_worker_name || '';
+      resolvedWorkerName ||
+      dep.client_worker_name ||
+      `site-${dep.id.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
 
     const capturedOutputHost = await resolveVerifiedLiveOutputHostname({
-      callbackUrls: [
-        body.workers_dev_url,
-        body.worker_url,
-        body.output_url,
-        body.deployment_url,
-        body.target_url,
-        body.live_url,
-      ],
-      forbiddenHost: dep.branded_subdomain || dep.buyer_domain,
+      callbackUrls: callbackCandidateUrls,
+      fallbackStoredUrls: [dep.workers_dev_url],
+      forbiddenHost: targetSubdomainFqdn || dep.buyer_domain || dep.domain_normalized,
       cfAccountId: cfAccountIdRaw,
       workerApiToken: rawWorkerTok,
       workerName: candidateWorkerName,
+      fallbackAccountSubdomain: cfAccountSubdomain,
+      allowSubdomainFallbackOnSuccess: true,
     });
 
     const nextWorkersDevUrl = capturedOutputHost
@@ -12140,12 +12591,12 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       : dep.workers_dev_url;
 
     const safeLiveUrl =
-      dep.branded_subdomain && !dep.buyer_domain
-        ? `https://${dep.branded_subdomain}`
+      targetSubdomainFqdn && !dep.buyer_domain
+        ? `https://${targetSubdomainFqdn}`
         : body.live_url && safeHttpsUrl(body.live_url)
           ? safeHttpsUrl(body.live_url)!
-          : dep.branded_subdomain
-            ? `https://${dep.branded_subdomain}`
+          : targetSubdomainFqdn
+            ? `https://${targetSubdomainFqdn}`
             : nextWorkersDevUrl || `https://${dep.domain_normalized}`;
     const safeAdminSetupUrl =
       body.admin_setup_url && body.admin_setup_url.startsWith('https://')
@@ -12156,15 +12607,17 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
     let nextDepManagedDomainId = dep.managed_domain_id;
     let nextDepDnsStatus: SubdomainDnsStatus | null = dep.subdomain_dns_status;
     let nextDepDnsError: string | null = null;
+    let nextDepSslDetail: string | null = dep.ssl_detail;
 
     let depRoutingMode: string | null = null;
     let depRouteStatusMessage: string | null = null;
 
-    if (dep.branded_subdomain) {
+    if (targetSubdomainFqdn) {
       if (!capturedOutputHost) {
         nextDepDnsStatus = 'dns_error';
         nextDepDnsError =
-          'Build succeeded, but no valid live output URL/hostname was returned by GitHub Actions or Cloudflare Workers API; skipped ROUTES_KV / DNS sync.';
+          'Build succeeded, but no valid live output URL/hostname was returned by GitHub Actions or Cloudflare Workers API; skipped ROUTES_KV sync.';
+        nextDepSslDetail = nextDepDnsError;
         depRouteStatusMessage = nextDepDnsError;
         await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError);
       } else {
@@ -12173,7 +12626,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
           (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : '');
         const subRes = await provisionAutomatedBrandedSubdomain(c.env, {
           purpose: 'reseller',
-          exactFqdn: dep.branded_subdomain,
+          exactFqdn: targetSubdomainFqdn,
           managedDomainId: dep.managed_domain_id,
           targetUrlOrHost: capturedOutputHost,
           requireLiveOutputTarget: true,
@@ -12183,6 +12636,7 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
           workerName: derivedWorkerName || null,
           comment: `ZxStudio reseller subdomain (${dep.id})`,
           excludeDeploymentId: dep.id,
+          skipPurposeCheck: true,
         });
 
         depRoutingMode = subRes.routing_mode ?? null;
@@ -12193,20 +12647,25 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
           nextDepDnsError = subRes.warning ?? null;
           depRouteStatusMessage =
             subRes.routing_mode === 'router_kv'
-              ? `Route synced to ROUTES_KV: ${dep.branded_subdomain} -> https://${capturedOutputHost} (${subRes.record_id}).`
+              ? `Synced to ROUTES_KV (${targetSubdomainFqdn} -> https://${capturedOutputHost})`
               : subRes.warning
-                ? `Subdomain ${dep.branded_subdomain} pointed to live build output ${capturedOutputHost} (record ${subRes.record_id}). Warning: ${subRes.warning}`
-                : `Subdomain ${dep.branded_subdomain} synced to live build output ${capturedOutputHost} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}).`;
+                ? `Subdomain ${targetSubdomainFqdn} pointed to live build output ${capturedOutputHost} (record ${subRes.record_id}). Warning: ${subRes.warning}`
+                : `Subdomain ${targetSubdomainFqdn} synced to live build output ${capturedOutputHost} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}).`;
+          nextDepSslDetail = depRouteStatusMessage;
           await writeLog(
             c,
             dep.id,
             subRes.warning ? 'warn' : 'success',
             'dns',
-            depRouteStatusMessage
+            subRes.routing_mode === 'router_kv'
+              ? `Synced to ROUTES_KV: ${targetSubdomainFqdn} -> https://${capturedOutputHost} (${subRes.record_id}).`
+              : depRouteStatusMessage
           );
         } else {
           nextDepDnsStatus = 'dns_error';
-          nextDepDnsError = subRes.error ?? 'Failed to sync reseller subdomain route to ROUTES_KV / Cloudflare DNS.';
+          nextDepDnsError =
+            subRes.error ?? 'Failed to sync reseller subdomain route to Cloudflare ROUTES_KV.';
+          nextDepSslDetail = nextDepDnsError;
           depRouteStatusMessage = nextDepDnsError;
           await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError);
         }
@@ -12222,29 +12681,33 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
            deployed_version = COALESCE(?4, deployed_version),
            workers_dev_url = COALESCE(?5, workers_dev_url),
            live_url = ?6,
-           cf_dns_record_id = ?7,
-           managed_domain_id = ?8,
-           subdomain_dns_status = ?9,
-           subdomain_dns_error = ?10,
-           admin_setup_url = COALESCE(?11, admin_setup_url),
-           github_run_url = COALESCE(?12, github_run_url),
+           branded_subdomain = COALESCE(?7, branded_subdomain),
+           cf_dns_record_id = ?8,
+           managed_domain_id = ?9,
+           subdomain_dns_status = ?10,
+           subdomain_dns_error = ?11,
+           ssl_detail = ?12,
+           admin_setup_url = COALESCE(?13, admin_setup_url),
+           github_run_url = COALESCE(?14, github_run_url),
            job_token_hash = NULL,
            update_available = 0,
            last_error = NULL,
-           updated_at = ?13
-       WHERE id = ?14`
+           updated_at = ?15
+       WHERE id = ?16`
     )
       .bind(
         resolvedD1Id,
         resolvedD1Name,
-        resolvedWorkerName,
+        resolvedWorkerName || candidateWorkerName || null,
         body.deployed_version ?? null,
         nextWorkersDevUrl,
         safeLiveUrl,
+        targetSubdomainFqdn,
         nextDepRecordId,
         nextDepManagedDomainId,
         nextDepDnsStatus ?? (nextDepRecordId ? 'live_ssl_active' : null),
         nextDepDnsError,
+        nextDepSslDetail,
         safeAdminSetupUrl,
         resolvedRunUrl,
         ts,
@@ -12260,14 +12723,315 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
       live_url: safeLiveUrl,
       target_host: capturedOutputHost,
       cf_dns_record_id: nextDepRecordId,
+      managed_domain_id: nextDepManagedDomainId,
       routing_mode: depRoutingMode,
       route_status_message: depRouteStatusMessage,
       subdomain_dns_status: nextDepDnsStatus,
       subdomain_dns_error: nextDepDnsError,
+      ssl_detail: nextDepSslDetail,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected server error.';
     return c.json({ error: `Failed to process deploy completion: ${message}` }, 500);
+  }
+});
+
+// ===========================================================================
+// SECURE APK BUILD BRIDGE (TakaPulse -> ZxStudio -> GitHub Actions build-apk.yml)
+// ===========================================================================
+
+async function verifyApkBridgeAuth(
+  c: AppContext,
+  allowAdminFallback = false
+): Promise<{ ok: true } | { ok: false; status: 401 | 503; error: string }> {
+  const configuredSecret = (c.env.ZXSTUDIO_BRIDGE_SECRET ?? '').trim();
+  const providedSecret = (c.req.header('X-Bridge-Secret') ?? '').trim();
+
+  if (providedSecret) {
+    if (!configuredSecret) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'ZXSTUDIO_BRIDGE_SECRET is not configured on this ZxStudio Worker.',
+      };
+    }
+    if (!timingSafeEqual(providedSecret, configuredSecret)) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Unauthorized: invalid X-Bridge-Secret header.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (allowAdminFallback) {
+    const adminSession = await hasValidAdminSession(c);
+    if (adminSession.ok) {
+      return { ok: true };
+    }
+  }
+
+  if (!configuredSecret) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'ZXSTUDIO_BRIDGE_SECRET is not configured on this ZxStudio Worker.',
+    };
+  }
+
+  return {
+    ok: false,
+    status: 401,
+    error: 'Unauthorized: missing X-Bridge-Secret header.',
+  };
+}
+
+// POST /api/apk/dispatch — Trigger white-label APK build (.github/workflows/build-apk.yml on main)
+app.post('/api/apk/dispatch', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const auth = await verifyApkBridgeAuth(c, false);
+  if (!auth.ok) {
+    return c.json({ ok: false, error: auth.error }, auth.status);
+  }
+
+  try {
+    const body = (await c.req.json().catch(() => null)) as {
+      repo?: unknown;
+      app_name?: unknown;
+      base_url?: unknown;
+      brand_key?: unknown;
+      logo_url?: unknown;
+      package_suffix?: unknown;
+    } | null;
+
+    if (!body || typeof body !== 'object') {
+      return c.json({ ok: false, error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const repo = typeof body.repo === 'string' ? body.repo.trim() : '';
+    if (!repo || !isValidGithubRepoSlug(repo)) {
+      return c.json(
+        { ok: false, error: 'Invalid or missing repo. Expected format: owner/repo.' },
+        400
+      );
+    }
+
+    const appName = typeof body.app_name === 'string' ? body.app_name.trim() : '';
+    const rawBaseUrl = typeof body.base_url === 'string' ? body.base_url.trim() : '';
+    const brandKey = typeof body.brand_key === 'string' ? body.brand_key.trim() : '';
+    const logoUrl = typeof body.logo_url === 'string' ? body.logo_url.trim() : '';
+    const packageSuffix = typeof body.package_suffix === 'string' ? body.package_suffix.trim() : '';
+
+    if (!appName || appName.length > 120) {
+      return c.json({ ok: false, error: 'app_name is required (max 120 chars).' }, 400);
+    }
+    if (!rawBaseUrl) {
+      return c.json({ ok: false, error: 'base_url is required.' }, 400);
+    }
+
+    let normalizedBaseUrl: string;
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(rawBaseUrl) ? rawBaseUrl : `https://${rawBaseUrl}`);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return c.json({ ok: false, error: 'base_url must use http:// or https://.' }, 400);
+      }
+      normalizedBaseUrl = parsed.toString().replace(/\/+$/, '');
+    } catch {
+      return c.json({ ok: false, error: 'Invalid base_url.' }, 400);
+    }
+
+    if (!brandKey || brandKey.length > 256) {
+      return c.json({ ok: false, error: 'brand_key is required.' }, 400);
+    }
+
+    if (!packageSuffix || !/^[a-zA-Z0-9_.-]{1,64}$/.test(packageSuffix)) {
+      return c.json(
+        {
+          ok: false,
+          error: 'package_suffix is required and may only contain letters, digits, dots, underscores, or hyphens.',
+        },
+        400
+      );
+    }
+
+    if (logoUrl && !/^https?:\/\/\S+$/i.test(logoUrl)) {
+      return c.json({ ok: false, error: 'logo_url must be a valid http(s) URL when provided.' }, 400);
+    }
+
+    const githubToken = await resolveGithubDispatchToken(c.env);
+    if (!githubToken) {
+      return c.json(
+        { ok: false, error: 'GitHub dispatch PAT is not configured in ZxStudio settings or environment.' },
+        503
+      );
+    }
+
+    const inputs = {
+      app_name: appName,
+      base_url: normalizedBaseUrl,
+      brand_key: brandKey,
+      logo_url: logoUrl,
+      package_suffix: packageSuffix,
+    };
+
+    const result = await triggerApkBuildWorkflow({
+      githubToken,
+      repo,
+      workflowFile: 'build-apk.yml',
+      ref: 'main',
+      inputs,
+    });
+
+    const origin = await resolveRequestOrigin(c).catch(() => '');
+    const statusPath = `/api/apk/status?repo=${encodeURIComponent(result.repo)}`;
+
+    return c.json({
+      ok: true,
+      dispatched: true,
+      repo: result.repo,
+      workflow: result.workflow,
+      ref: result.ref,
+      inputs,
+      status_url: origin ? `${origin}${statusPath}` : statusPath,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to dispatch APK build workflow.';
+    return c.json({ ok: false, error: message }, 502);
+  }
+});
+
+// GET /api/apk/status?repo=... — Return latest GitHub Actions build-apk.yml run status & artifact/download links
+app.get('/api/apk/status', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const auth = await verifyApkBridgeAuth(c, true);
+  if (!auth.ok) {
+    return c.json({ ok: false, error: auth.error }, auth.status);
+  }
+
+  try {
+    const repo = (c.req.query('repo') ?? '').trim();
+    if (!repo || !isValidGithubRepoSlug(repo)) {
+      return c.json(
+        { ok: false, error: 'Query parameter "repo" (owner/repo) is required.' },
+        400
+      );
+    }
+
+    const rawRunId = c.req.query('run_id');
+    const runId = rawRunId ? Number(rawRunId) : null;
+    if (rawRunId && (!Number.isFinite(runId) || (runId ?? 0) <= 0)) {
+      return c.json({ ok: false, error: 'Invalid run_id query parameter.' }, 400);
+    }
+
+    const workflowFile = (c.req.query('workflow') ?? 'build-apk.yml').trim() || 'build-apk.yml';
+
+    const githubToken = await resolveGithubDispatchToken(c.env);
+    if (!githubToken) {
+      return c.json(
+        { ok: false, error: 'GitHub dispatch PAT is not configured in ZxStudio settings or environment.' },
+        503
+      );
+    }
+
+    const statusPayload = await fetchApkBuildStatus({
+      githubToken,
+      repo,
+      workflowFile,
+      runId,
+    });
+
+    const origin = await resolveRequestOrigin(c).catch(() => '');
+    const primaryArtifact =
+      statusPayload.artifacts.find((a) => !a.expired && /apk/i.test(a.name)) ??
+      statusPayload.artifacts.find((a) => !a.expired) ??
+      statusPayload.artifacts[0] ??
+      null;
+
+    const proxyPath = primaryArtifact
+      ? `/api/apk/download?repo=${encodeURIComponent(statusPayload.repo)}&artifact_id=${primaryArtifact.id}`
+      : null;
+
+    return c.json({
+      ...statusPayload,
+      proxy_download_url: proxyPath ? (origin ? `${origin}${proxyPath}` : proxyPath) : null,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to fetch APK workflow status.';
+    return c.json({ ok: false, error: message }, 502);
+  }
+});
+
+// GET /api/apk/download?repo=...&artifact_id=... — Stream GitHub Actions APK artifact ZIP using ZxStudio's PAT
+app.get('/api/apk/download', async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const auth = await verifyApkBridgeAuth(c, true);
+  if (!auth.ok) {
+    return c.json({ ok: false, error: auth.error }, auth.status);
+  }
+
+  try {
+    const repo = (c.req.query('repo') ?? '').trim();
+    const rawArtifactId = (c.req.query('artifact_id') ?? '').trim();
+    const artifactId = Number(rawArtifactId);
+
+    if (!repo || !isValidGithubRepoSlug(repo)) {
+      return c.json({ ok: false, error: 'Query parameter "repo" (owner/repo) is required.' }, 400);
+    }
+    if (!rawArtifactId || !Number.isInteger(artifactId) || artifactId <= 0) {
+      return c.json({ ok: false, error: 'Valid numeric "artifact_id" query parameter is required.' }, 400);
+    }
+
+    const githubToken = await resolveGithubDispatchToken(c.env);
+    if (!githubToken) {
+      return c.json(
+        { ok: false, error: 'GitHub dispatch PAT is not configured in ZxStudio settings or environment.' },
+        503
+      );
+    }
+
+    const ghRes = await fetch(
+      `https://api.github.com/repos/${repo}/actions/artifacts/${artifactId}/zip`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${githubToken}`,
+          'User-Agent': 'ZxStudio-ControlPanel/1.0',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(25000),
+      }
+    );
+
+    if (!ghRes.ok) {
+      const errText = await ghRes.text().catch(() => 'Artifact download failed');
+      return c.json(
+        { ok: false, error: `GitHub artifact download failed (${ghRes.status}): ${errText.slice(0, 200)}` },
+        ghRes.status === 404 ? 404 : 502
+      );
+    }
+
+    const headers = new Headers();
+    headers.set('Content-Type', ghRes.headers.get('content-type') || 'application/zip');
+    headers.set(
+      'Content-Disposition',
+      ghRes.headers.get('content-disposition') || `attachment; filename="apk-artifact-${artifactId}.zip"`
+    );
+    const contentLength = ghRes.headers.get('content-length');
+    if (contentLength) {
+      headers.set('Content-Length', contentLength);
+    }
+    headers.set('Cache-Control', 'no-store');
+
+    return new Response(ghRes.body, {
+      status: 200,
+      headers,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to download APK artifact.';
+    return c.json({ ok: false, error: message }, 502);
   }
 });
 

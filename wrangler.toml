@@ -45,3 +45,5 @@ crons = ["0 */6 * * *"]
 # - PAYMENT_GATEWAY_WEBHOOK_SECRET (HMAC-SHA256 secret for verifying payment webhooks)
 # - GOOGLE_CLIENT_ID               (optional env fallback; can also be configured in Admin Settings)
 # - GOOGLE_CLIENT_SECRET           (optional env fallback; can also be encrypted in Admin Settings)
+# - ZXSTUDIO_BRIDGE_SECRET         (shared X-Bridge-Secret for TakaPulse -> ZxStudio APK Build Bridge)
+

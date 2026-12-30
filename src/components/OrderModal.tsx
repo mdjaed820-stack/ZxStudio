@@ -9,8 +9,8 @@ import {
   isSafeBrandAssetUrl,
   normalizeDomain,
   normalizePreviewSlug,
-  PREVIEW_SUBDOMAIN_ROOT,
   PROTECTED_ROOT_DOMAINS,
+  resolveActiveManagedRootDomain,
   ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
   validateHostAgainstProtectedRoots,
@@ -18,6 +18,7 @@ import {
   type CatalogProject,
   type PaymentMethod,
   type PaymentProvider,
+  type PublicManagedDomainOption,
   type SystemSettings,
 } from '../../lib/types';
 import type { ActionResult } from '../lib/controlStore';
@@ -30,6 +31,7 @@ interface OrderModalProps {
   projects: CatalogProject[];
   settings: SystemSettings;
   protectedRootDomains?: string[];
+  publicManagedDomains?: PublicManagedDomainOption[];
   onClose: () => void;
   onRequireSignIn?: () => void;
   onSubmitOrder: (input: {
@@ -58,6 +60,7 @@ export function OrderModal({
   projects,
   settings,
   protectedRootDomains = [...PROTECTED_ROOT_DOMAINS],
+  publicManagedDomains = [],
   onClose,
   onRequireSignIn,
   onSubmitOrder,
@@ -130,8 +133,11 @@ export function OrderModal({
           return base;
         })()
       : null;
+  const activeManagedRoot = resolveActiveManagedRootDomain(publicManagedDomains, 'reseller');
   const slugPreview =
-    !isFreeInstantAddress && domainMode === 'preview' && previewSlug.trim() ? normalizePreviewSlug(previewSlug) : null;
+    !isFreeInstantAddress && domainMode === 'preview' && previewSlug.trim()
+      ? normalizePreviewSlug(previewSlug, activeManagedRoot)
+      : null;
   const demoHref = safeHttpsUrl(currentProject?.demo_url);
 
   const handleSubmit = (e: FormEvent) => {
@@ -178,7 +184,7 @@ export function OrderModal({
       const resolvedDomain = isFreeInstantAddress
         ? 'Assigned automatically on launch'
         : usePreview
-          ? (slugPreview?.valid ? slugPreview.fullDomain : `${previewSlug.trim().toLowerCase()}.${PREVIEW_SUBDOMAIN_ROOT}`)
+          ? (slugPreview?.valid ? slugPreview.fullDomain : `${previewSlug.trim().toLowerCase()}.${activeManagedRoot}`)
           : (domainPreview?.valid ? domainPreview.normalized : domain.trim().toLowerCase());
       setPendingCheckout({
         deploymentId: result.deploymentId,
@@ -601,7 +607,7 @@ export function OrderModal({
                         className="flex-1 min-w-0 h-11 px-3 bg-transparent text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none"
                       />
                       <span className="px-3 flex items-center bg-white/[0.04] border-l border-white/[0.08] font-mono text-xs text-indigo-300 shrink-0">
-                        .{PREVIEW_SUBDOMAIN_ROOT}
+                        .{activeManagedRoot}
                       </span>
                     </div>
                     {slugPreview ? (
@@ -611,12 +617,12 @@ export function OrderModal({
                         }`}
                       >
                         {slugPreview.valid
-                          ? `Instant preview address: https://${slugPreview.fullDomain}`
+                          ? `Instant subdomain address: https://${slugPreview.fullDomain}`
                           : slugPreview.error}
                       </p>
                     ) : (
                       <p className="text-xs text-slate-400">
-                        Don&apos;t have a domain yet? Launch immediately on a free managed preview subdomain and attach your custom domain later from <span className="font-mono text-slate-200">/orders</span>.
+                        Don&apos;t have a domain yet? Launch immediately on a free <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span> subdomain and attach your custom domain later from <span className="font-mono text-slate-200">/orders</span>.
                       </p>
                     )}
                   </div>

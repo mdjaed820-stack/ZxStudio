@@ -205,6 +205,7 @@ export default function App() {
         <CatalogView
           projects={store.projects}
           deployments={store.deployments}
+          publicManagedDomains={store.publicManagedDomains}
           isLoading={store.catalogLoading}
           onOrderProject={(proj, relId) => openOrderModal(proj, relId ?? null)}
           onGoDashboard={() => navigate('/orders')}
@@ -226,6 +227,7 @@ export default function App() {
             tickets={store.tickets}
             settings={store.settings}
             protectedRootDomains={store.protectedRootDomains}
+            publicManagedDomains={store.publicManagedDomains}
             usageByDeployment={store.resellerUsage}
             usageLoading={store.usageLoading}
             onRefreshUsage={store.refreshResellerUsage}
@@ -405,6 +407,7 @@ export default function App() {
             onFetchBotIntro={store.fetchBotIntro}
             onSaveBotIntro={store.saveBotIntro}
             managedDomains={store.managedDomains}
+            publicManagedDomains={store.publicManagedDomains}
             protectedRootDomains={store.protectedRootDomains}
             onFetchManagedDomains={store.fetchManagedDomains}
             onCreateManagedDomain={store.createManagedDomain}
@@ -443,6 +446,7 @@ export default function App() {
           projects={store.projects}
           settings={store.settings}
           protectedRootDomains={store.protectedRootDomains}
+          publicManagedDomains={store.publicManagedDomains}
           onClose={() => setOrderModalOpen(false)}
           onRequireSignIn={() => {
             setOrderModalOpen(false);

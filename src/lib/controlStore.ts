@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { encryptToken, generateJobToken, getTokenHint, sha256Hex } from '../../lib/crypto';
 import {
+  buildAutoProductDetails,
   buildWorkersDevUrl,
   getDefaultProductRelease,
   getPublicSiteHost,
@@ -8,12 +9,14 @@ import {
   isSafeIntroBannerUrl,
   isSafeTelegramButtonUrl,
   isUpgradeAvailable,
+  LEGACY_GENERIC_PRODUCT_DESCRIPTION,
   makeR2Prefix,
   normalizeBotIdSlug,
   normalizeCnameTargetHost,
   normalizeDomain,
   normalizePreviewSlug,
   PROTECTED_ROOT_DOMAINS,
+  resolveActiveManagedRootDomain,
   resolveSafeSupportChannels,
   ROOT_DOMAIN_BLOCKED_ERROR,
   safeHttpsUrl,
@@ -655,14 +658,18 @@ export function useControlStore() {
       const isFreeSubdomain = projectDomainMode === 'free_subdomain';
       const usePreview = !isFreeSubdomain && Boolean(input.usePreviewSubdomain);
       const deploymentId = makeId('dep');
+      const activeManagedRoot = resolveActiveManagedRootDomain(publicManagedDomains, 'reseller');
       let normalizedDomain = '';
 
       if (isFreeSubdomain) {
         normalizedDomain = `pending-${deploymentId.slice(4)}`;
       } else if (usePreview) {
-        const slugCheck = normalizePreviewSlug(input.previewSlug ?? input.domain);
+        const slugCheck = normalizePreviewSlug(
+          input.previewSlug ?? input.domain,
+          activeManagedRoot
+        );
         if (!slugCheck.valid) {
-          return { ok: false, message: slugCheck.error ?? 'Invalid preview subdomain name.' };
+          return { ok: false, message: slugCheck.error ?? 'Invalid subdomain name.' };
         }
         normalizedDomain = slugCheck.fullDomain;
       } else {
@@ -740,7 +747,9 @@ export function useControlStore() {
         project_name: project.name,
         cf_account_id: null,
         cf_account_label: null,
-        domain: isFreeSubdomain ? `${project.slug}-${deploymentId.slice(4)}` : normalizedDomain,
+        domain: isFreeSubdomain
+          ? `${project.slug}-${deploymentId.slice(4)}.${activeManagedRoot}`
+          : normalizedDomain,
         domain_normalized: normalizedDomain,
         domain_mode: projectDomainMode,
         buyer_domain: !isFreeSubdomain && !usePreview ? normalizedDomain : null,
@@ -861,6 +870,7 @@ export function useControlStore() {
     [
       currentUser,
       protectedRootDomains,
+      publicManagedDomains,
       state.deployments,
       state.projects,
       state.settings.takapulse_gateway_url,
@@ -1369,7 +1379,7 @@ export function useControlStore() {
           badge: 'Active & SSL Ready',
           label: 'Active & SSL Ready',
           detail: target.is_preview_subdomain
-            ? `Your managed preview address (${target.domain}) is active with automatic HTTPS & SSL.`
+            ? `Your managed subdomain (${target.domain}) is active with automatic HTTPS & SSL.`
             : `${target.domain} DNS is active on Cloudflare with Universal SSL/TLS protection.`,
           checkedAt,
         };
@@ -2453,6 +2463,8 @@ export function useControlStore() {
       id?: string;
       name: string;
       tagline: string;
+      description?: string;
+      features?: string[];
       capacity_weight: CapacityWeight;
       domain_mode: DomainMode;
       price_bdt: number;
@@ -2535,10 +2547,43 @@ export function useControlStore() {
             ? 'shared_medium'
             : 'shared_light';
       const now = new Date().toISOString();
+      const activeManagedRoot = resolveActiveManagedRootDomain(publicManagedDomains, 'reseller');
+      const generatedSlug =
+        input.name
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || makeId('tpl');
+      const existingProj = input.id ? state.projects.find((p) => p.id === input.id) : undefined;
+      const autoDetails = buildAutoProductDetails({
+        name: input.name.trim(),
+        slug: existingProj?.slug ?? generatedSlug,
+        github_repo: input.github_repo.trim(),
+        domain_mode: input.domain_mode,
+        root_domain: activeManagedRoot,
+      });
+
+      const rawTagline = input.tagline.trim();
+      const resolvedTagline =
+        rawTagline && rawTagline !== 'Managed edge web deployment' ? rawTagline : autoDetails.tagline;
+      const rawDesc = (input.description ?? '').trim();
+      const resolvedDescription =
+        rawDesc && rawDesc !== LEGACY_GENERIC_PRODUCT_DESCRIPTION
+          ? rawDesc
+          : autoDetails.description;
+      const resolvedFeatures =
+        Array.isArray(input.features) && input.features.length > 0
+          ? input.features
+          : existingProj?.features && existingProj.features.length > 0
+            ? existingProj.features
+            : autoDetails.features;
 
       if (input.id) {
         let persistedThumb: string | null | undefined = input.thumbnail_url;
         let persistedReleases: ProductRelease[] | undefined;
+        let persistedTagline = resolvedTagline;
+        let persistedDescription = resolvedDescription;
+        let persistedFeatures = resolvedFeatures;
         try {
           const res = await fetch(`/api/admin/projects/${encodeURIComponent(input.id)}`, {
             method: 'PATCH',
@@ -2549,7 +2594,9 @@ export function useControlStore() {
             },
             body: JSON.stringify({
               name: input.name.trim(),
-              tagline: input.tagline.trim(),
+              tagline: resolvedTagline,
+              description: resolvedDescription,
+              features: resolvedFeatures,
               capacity_weight: input.capacity_weight,
               domain_mode: input.domain_mode,
               price_bdt: Math.max(0, Math.round(input.price_bdt)),
@@ -2569,6 +2616,9 @@ export function useControlStore() {
             const data = (await res.json().catch(() => ({}))) as {
               error?: string;
               thumbnail_url?: string | null;
+              tagline?: string;
+              description?: string;
+              features?: string[];
               product_releases?: ProductRelease[];
             };
             if (!res.ok && res.status !== 404) {
@@ -2576,6 +2626,15 @@ export function useControlStore() {
             }
             if (data.thumbnail_url !== undefined) {
               persistedThumb = data.thumbnail_url;
+            }
+            if (typeof data.tagline === 'string' && data.tagline.trim()) {
+              persistedTagline = data.tagline;
+            }
+            if (typeof data.description === 'string' && data.description.trim()) {
+              persistedDescription = data.description;
+            }
+            if (Array.isArray(data.features) && data.features.length > 0) {
+              persistedFeatures = data.features;
             }
             if (Array.isArray(data.product_releases)) {
               persistedReleases = data.product_releases;
@@ -2609,7 +2668,9 @@ export function useControlStore() {
               ? {
                   ...p,
                   name: input.name.trim(),
-                  tagline: input.tagline.trim() || p.tagline,
+                  tagline: persistedTagline || p.tagline,
+                  description: persistedDescription || p.description,
+                  features: persistedFeatures,
                   tier_name: tierName,
                   capacity_weight: input.capacity_weight,
                   domain_mode: input.domain_mode,
@@ -2632,24 +2693,14 @@ export function useControlStore() {
         return { ok: true, message: 'Project updated.' };
       }
 
-      const slug =
-        input.name
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '') || makeId('tpl');
+      const slug = generatedSlug;
       const version = input.bundle_version.trim() || '1.0.0';
-      const defaultFeatures = [
-        input.domain_mode === 'free_subdomain'
-          ? 'Free instant web address included'
-          : 'Custom domain with automatic SSL',
-        'Dedicated private workspace',
-        'Secure cloud media storage',
-        'Automatic managed updates',
-      ];
 
       let createdId = makeId('proj');
       let createdReleases: ProductRelease[] | undefined;
+      let createdTagline = resolvedTagline;
+      let createdDescription = resolvedDescription;
+      let createdFeatures = resolvedFeatures;
       try {
         const res = await fetch('/api/admin/projects', {
           method: 'POST',
@@ -2661,8 +2712,8 @@ export function useControlStore() {
           body: JSON.stringify({
             slug,
             name: input.name.trim(),
-            tagline: input.tagline.trim() || 'Managed edge web deployment',
-            description: 'Pre-built bundle deployed with isolated site data and automatic HTTPS protection.',
+            tagline: resolvedTagline,
+            description: resolvedDescription,
             capacity_weight: input.capacity_weight,
             domain_mode: input.domain_mode,
             price_bdt: Math.max(0, Math.round(input.price_bdt)),
@@ -2674,7 +2725,7 @@ export function useControlStore() {
             github_repo: input.github_repo.trim(),
             github_workflow: input.github_workflow.trim() || 'provision.yml',
             bundle_version: version,
-            features: defaultFeatures,
+            features: resolvedFeatures,
             is_active: input.is_active,
             ...(normalizedReleases !== undefined ? { product_releases: normalizedReleases } : {}),
           }),
@@ -2684,12 +2735,24 @@ export function useControlStore() {
           const data = (await res.json().catch(() => ({}))) as {
             id?: string;
             error?: string;
+            tagline?: string;
+            description?: string;
+            features?: string[];
             product_releases?: ProductRelease[];
           };
           if (!res.ok) {
             return { ok: false, message: data.error ?? 'Failed to add package.' };
           }
           if (data.id) createdId = data.id;
+          if (typeof data.tagline === 'string' && data.tagline.trim()) {
+            createdTagline = data.tagline;
+          }
+          if (typeof data.description === 'string' && data.description.trim()) {
+            createdDescription = data.description;
+          }
+          if (Array.isArray(data.features) && data.features.length > 0) {
+            createdFeatures = data.features;
+          }
           if (Array.isArray(data.product_releases)) {
             createdReleases = data.product_releases;
           }
@@ -2717,8 +2780,8 @@ export function useControlStore() {
         id: createdId,
         slug,
         name: input.name.trim(),
-        tagline: input.tagline.trim() || 'Managed edge web deployment',
-        description: 'Pre-built bundle deployed with isolated site data and automatic HTTPS protection.',
+        tagline: createdTagline,
+        description: createdDescription,
         tier_name: tierName,
         capacity_weight: input.capacity_weight,
         domain_mode: input.domain_mode,
@@ -2732,7 +2795,7 @@ export function useControlStore() {
         github_workflow: input.github_workflow.trim() || 'provision.yml',
         github_ref: 'main',
         bundle_version: version,
-        features: defaultFeatures,
+        features: createdFeatures,
         releases: [],
         product_releases: finalCreatedReleases,
         is_active: input.is_active,
@@ -2747,7 +2810,7 @@ export function useControlStore() {
       showNotice('success', `Added ${project.name} (${project.capacity_weight} weight, ${project.domain_mode}).`);
       return { ok: true, message: 'Project added.' };
     },
-    [showNotice]
+    [publicManagedDomains, showNotice, state.projects]
   );
 
   const uploadProjectThumbnail = useCallback(
@@ -5027,8 +5090,11 @@ export function useControlStore() {
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           branded_subdomain?: string | null;
+          cf_dns_record_id?: string | null;
+          managed_domain_id?: string | null;
           subdomain_dns_status?: SubdomainDnsStatus;
           status?: SubdomainDnsStatus;
+          ssl_detail?: string | null;
           detail?: string;
           error?: string;
         };
@@ -5042,6 +5108,13 @@ export function useControlStore() {
             d.id === deploymentId
               ? {
                   ...d,
+                  branded_subdomain:
+                    data.branded_subdomain !== undefined ? data.branded_subdomain : d.branded_subdomain,
+                  cf_dns_record_id:
+                    data.cf_dns_record_id !== undefined ? data.cf_dns_record_id : d.cf_dns_record_id,
+                  managed_domain_id:
+                    data.managed_domain_id !== undefined ? data.managed_domain_id : d.managed_domain_id,
+                  ssl_detail: data.ssl_detail ?? detail,
                   subdomain_dns_status: status,
                   subdomain_dns_error: status === 'dns_error' ? detail : null,
                 }
@@ -5050,7 +5123,7 @@ export function useControlStore() {
         }));
 
         if (status === 'live_ssl_active') {
-          showNotice('success', `${data.branded_subdomain ?? 'Subdomain'}: Live & SSL Active.`);
+          showNotice('success', detail);
         } else if (status === 'dns_error') {
           showNotice('error', detail);
         } else {
