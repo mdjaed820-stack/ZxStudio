@@ -711,7 +711,7 @@ export async function verifyRouterKvNamespace(
 
   try {
     const res = await fetch(
-      `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/storage/kv/namespaces/${encodeURIComponent(cleanNamespaceId)}/keys?limit=1`,
+      `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/storage/kv/namespaces/${encodeURIComponent(cleanNamespaceId)}/keys?limit=10`,
       {
         method: 'GET',
         headers: {
