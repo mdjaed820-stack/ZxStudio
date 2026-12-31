@@ -22,6 +22,8 @@ export interface DispatchProvisionParams {
   cloudflareAccountId: string;  // Passed as inputs.CLOUDFLARE_ACCOUNT_ID
   d1DatabaseId?: string | null; // Existing D1 UUID preserved on updates (never recreates DB)
   releaseTag?: string | null;   // Exact Git tag/branch selected by buyer (passed as inputs.release_tag)
+  customDomain?: string | null; // Optional target custom domain or *.jahid.host subdomain
+  zoneName?: string | null;     // Optional apex Cloudflare zone name (e.g. jahid.host)
 }
 
 const REPO_FORMAT_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -174,6 +176,24 @@ export async function triggerProvisionWorkflow(
       throw new Error('Invalid release_tag format.');
     }
     inputs.release_tag = cleanTag;
+  }
+
+  if (params.customDomain && params.customDomain.trim()) {
+    inputs.custom_domain = params.customDomain
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '')
+      .replace(/\.+$/, '');
+  }
+
+  if (params.zoneName && params.zoneName.trim()) {
+    inputs.zone_name = params.zoneName
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '')
+      .replace(/\.+$/, '');
   }
 
   const sendDispatch = (payloadInputs: Record<string, string>) =>

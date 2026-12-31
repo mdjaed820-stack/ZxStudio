@@ -262,7 +262,7 @@ export function ManagedDomainsPoolCard({
     if (!domCheck.valid) {
       setFormFeedback({
         kind: 'error',
-        text: domCheck.error ?? 'Enter a valid base domain (e.g. jahid.one).',
+        text: domCheck.error ?? 'Enter a valid base domain (e.g. jahid.host).',
       });
       return;
     }
@@ -483,7 +483,7 @@ export function ManagedDomainsPoolCard({
             )}
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            Add one or more base domains (e.g., <code className="font-mono text-indigo-300">jahid.one</code>,{' '}
+            Add one or more base domains (e.g., <code className="font-mono text-indigo-300">jahid.host</code>,{' '}
             <code className="font-mono text-indigo-300">domain2.com</code>) from the same or separate Cloudflare accounts.
             Bare root domains are strictly protected — only subdomains are provisioned.
           </p>
@@ -575,12 +575,12 @@ export function ManagedDomainsPoolCard({
                   setDomainName(e.target.value);
                   setFormFeedback(null);
                 }}
-                placeholder="jahid.one"
+                placeholder="jahid.host"
                 autoComplete="off"
                 className="w-full h-10 px-3 rounded-lg bg-[#0b0c12] border border-white/[0.12] text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
               <p className="text-[11px] text-slate-500 mt-1">
-                Subdomains like <code className="font-mono text-slate-400">demo-abc.{domainName.trim() || 'jahid.one'}</code> will be minted. Root is strictly protected.
+                Subdomains like <code className="font-mono text-slate-400">demo-abc.{domainName.trim() || 'jahid.host'}</code> will be minted. Root is strictly protected.
               </p>
             </div>
 
@@ -737,7 +737,7 @@ export function ManagedDomainsPoolCard({
                 </span>
               </div>
               <span className="text-[11px] text-slate-400">
-                Auto-syncs subdomains to <code className="font-mono">ROUTES_KV</code> &amp; eliminates Error 1014
+                Optional for legacy domains (bypassed automatically for native <code className="font-mono">*.jahid.host</code> Custom Domains)
               </span>
             </div>
 
@@ -960,7 +960,7 @@ export function ManagedDomainsPoolCard({
           <Globe className="h-6 w-6 text-indigo-400/70 mx-auto" aria-hidden="true" />
           <div className="text-sm font-semibold text-white">No Managed Domains Configured Yet</div>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Add your first base domain (such as <code className="font-mono text-indigo-300">jahid.one</code>) to enable automatic proxied Cloudflare CNAME subdomains with Edge SSL for Demo and Reseller builds.
+            Add your first base domain (such as <code className="font-mono text-indigo-300">jahid.host</code>) to enable automatic Cloudflare Custom Domains with Edge SSL for Demo and Reseller builds.
           </p>
         </div>
       ) : (
@@ -1163,7 +1163,7 @@ export function ManagedDomainsPoolCard({
         <ShieldCheck className="h-4 w-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
         <div>
           <span className="font-semibold text-amber-200">Strict Root Domain Protection Active:</span>{' '}
-          <code className="font-mono text-white">jahid.one</code> and every domain in this Managed Domains Pool can never be assigned directly to a demo build or client/reseller host — only subdomains (e.g., <code className="font-mono text-indigo-300">&lt;slug&gt;.jahid.one</code>) are allowed.
+          <code className="font-mono text-white">jahid.host</code>, <code className="font-mono text-white">jahid.one</code>, and every domain in this Managed Domains Pool can never be assigned directly to a demo build or client/reseller host — only subdomains (e.g., <code className="font-mono text-indigo-300">&lt;slug&gt;.jahid.host</code>) are allowed.
         </div>
       </div>
     </section>

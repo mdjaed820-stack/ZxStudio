@@ -40,6 +40,16 @@ on:
         required: false
         type: string
         default: ''
+      custom_domain:
+        description: 'Optional target custom domain or *.jahid.host subdomain'
+        required: false
+        type: string
+        default: ''
+      zone_name:
+        description: 'Optional root Cloudflare zone name (e.g. jahid.host)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -73,6 +83,8 @@ jobs:
           INPUT_CF_API_TOKEN: ${{ inputs.CLOUDFLARE_API_TOKEN }}
           INPUT_CF_ACCOUNT_ID: ${{ inputs.CLOUDFLARE_ACCOUNT_ID }}
           INPUT_D1_ID: ${{ inputs.d1_database_id }}
+          INPUT_CUSTOM_DOMAIN: ${{ inputs.custom_domain }}
+          INPUT_ZONE_NAME: ${{ inputs.zone_name }}
         run: |
           set -euo pipefail
           echo "::add-mask::${JOB_TOKEN}"
@@ -103,7 +115,10 @@ jobs:
           CF_API_TOKEN="${CTX_CF_API_TOKEN:-${INPUT_CF_API_TOKEN:-}}"
           CF_ACCOUNT_ID="${CTX_CF_ACCOUNT_ID:-${INPUT_CF_ACCOUNT_ID:-}}"
           WORKER_NAME=$(jq -r '.worker_name // .client_worker_name // empty' "$HTTP_BODY")
-          CUSTOM_DOMAIN=$(jq -r '.custom_domain // .domain // empty' "$HTTP_BODY")
+          CTX_CUSTOM_DOMAIN=$(jq -r '.custom_domain // .domain // empty' "$HTTP_BODY")
+          CUSTOM_DOMAIN="${CTX_CUSTOM_DOMAIN:-${INPUT_CUSTOM_DOMAIN:-}}"
+          CTX_ZONE_NAME=$(jq -r '.zone_name // empty' "$HTTP_BODY")
+          ZONE_NAME="${CTX_ZONE_NAME:-${INPUT_ZONE_NAME:-}}"
           D1_NAME=$(jq -r '.d1_database_name // .client_d1_name // empty' "$HTTP_BODY")
           CTX_D1_ID=$(jq -r '.d1_database_id // .client_d1_id // empty' "$HTTP_BODY")
           D1_ID="${CTX_D1_ID:-${INPUT_D1_ID:-}}"
@@ -114,10 +129,33 @@ jobs:
           USE_WORKERS_DEV=$(jq -r '.use_workers_dev // .workers_dev // false' "$HTTP_BODY")
           WORKERS_DEV_URL=$(jq -r '.workers_dev_url // empty' "$HTTP_BODY")
           SUBDOMAIN_HOST=$(jq -r '.subdomain_host // .branded_subdomain // empty' "$HTTP_BODY" | tr '[:upper:]' '[:lower:]')
+          NATIVE_CUSTOM_DOMAIN=$(jq -r '.native_custom_domain // false' "$HTTP_BODY")
+          BYPASS_ROUTER_KV=$(jq -r '.bypass_router_kv // false' "$HTTP_BODY")
           CTX_ROUTER_ACCOUNT_ID=$(jq -r '.router_account_id // empty' "$HTTP_BODY")
           CTX_ROUTER_KV_NAMESPACE_ID=$(jq -r '.router_kv_namespace_id // empty' "$HTTP_BODY")
           CTX_ROUTER_API_TOKEN=$(jq -r '.router_api_token // empty' "$HTTP_BODY")
           rm -f "$HTTP_BODY"
+
+          CLEAN_CHECK_HOST=$(printf '%s' "${SUBDOMAIN_HOST:-${CUSTOM_DOMAIN:-}}" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s#\.$##')
+          if [[ "$CLEAN_CHECK_HOST" == *.jahid.host ]]; then
+            NATIVE_CUSTOM_DOMAIN="true"
+            BYPASS_ROUTER_KV="true"
+            if [ -z "$ZONE_NAME" ]; then
+              ZONE_NAME="jahid.host"
+            fi
+            if [ -z "$SUBDOMAIN_HOST" ]; then
+              SUBDOMAIN_HOST="$CLEAN_CHECK_HOST"
+            fi
+            if [ -z "$CUSTOM_DOMAIN" ] || [[ "$CUSTOM_DOMAIN" == *.workers.dev ]]; then
+              CUSTOM_DOMAIN="$CLEAN_CHECK_HOST"
+            fi
+          fi
+
+          if [ "$BYPASS_ROUTER_KV" = "true" ]; then
+            CTX_ROUTER_ACCOUNT_ID=""
+            CTX_ROUTER_KV_NAMESPACE_ID=""
+            CTX_ROUTER_API_TOKEN=""
+          fi
 
           if [ -z "$ADMIN_SETUP_TOKEN" ]; then
             ADMIN_SETUP_TOKEN=$(openssl rand -hex 24)
@@ -149,7 +187,10 @@ jobs:
             echo "CLOUDFLARE_ACCOUNT_ID=${CF_ACCOUNT_ID}"
             echo "WORKER_NAME=${WORKER_NAME}"
             echo "CUSTOM_DOMAIN=${CUSTOM_DOMAIN}"
+            echo "ZONE_NAME=${ZONE_NAME}"
             echo "SUBDOMAIN_HOST=${SUBDOMAIN_HOST}"
+            echo "NATIVE_CUSTOM_DOMAIN=${NATIVE_CUSTOM_DOMAIN}"
+            echo "BYPASS_ROUTER_KV=${BYPASS_ROUTER_KV}"
             echo "ROUTER_ACCOUNT_ID=${CTX_ROUTER_ACCOUNT_ID}"
             echo "ROUTER_KV_NAMESPACE_ID=${CTX_ROUTER_KV_NAMESPACE_ID}"
             echo "ROUTER_API_TOKEN=${CTX_ROUTER_API_TOKEN}"
@@ -206,9 +247,24 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const tpl = fs.readFileSync("wrangler.template.toml", "utf8");
+            const cleanHost = (raw) =>
+              String(raw || "")
+                .trim()
+                .toLowerCase()
+                .replace(/^https?:\/\//, "")
+                .replace(/\/.*$/, "")
+                .replace(/\.$/, "");
+            const rawSub = cleanHost(process.env.SUBDOMAIN_HOST);
+            const rawCustom = cleanHost(process.env.CUSTOM_DOMAIN);
+            const targetHost = rawSub || (rawCustom && !rawCustom.endsWith(".workers.dev") ? rawCustom : "");
+            const isJahidHost = targetHost === "jahid.host" || targetHost.endsWith(".jahid.host");
+            const isNativeCustom = process.env.NATIVE_CUSTOM_DOMAIN === "true" || isJahidHost;
+            const zoneName = cleanHost(process.env.ZONE_NAME) || (isJahidHost ? "jahid.host" : targetHost);
+
             const map = {
               __WORKER_NAME__: process.env.WORKER_NAME || "",
-              __CUSTOM_DOMAIN__: process.env.CUSTOM_DOMAIN || "",
+              __CUSTOM_DOMAIN__: targetHost || rawCustom || "",
+              __ZONE_NAME__: zoneName || "",
               __D1_NAME__: process.env.D1_NAME || "",
               __D1_ID__: process.env.D1_ID || "",
               __DEPLOYMENT_ID__: process.env.GITHUB_DEPLOYMENT_ID || "",
@@ -219,8 +275,25 @@ jobs:
             for (const [k, v] of Object.entries(map)) {
               out = out.split(k).join(v);
             }
-            if (process.env.IS_DEMO === "true" || process.env.USE_WORKERS_DEV === "true" || (process.env.CUSTOM_DOMAIN || "").endsWith(".workers.dev")) {
-              out = out.replace(/^routes\s*=.*$/m, "# Managed/demo subdomain routes via workers.dev + ROUTES_KV\nworkers_dev = true");
+
+            if (isNativeCustom && targetHost && targetHost !== "jahid.host") {
+              out = out.replace(
+                /^routes\s*=.*$/m,
+                `# Native Cloudflare Workers Custom Domain (${targetHost})\nworkers_dev = true\nroutes = [{ pattern = "${targetHost}", custom_domain = true }]`
+              );
+            } else if (
+              process.env.IS_DEMO === "true" ||
+              process.env.USE_WORKERS_DEV === "true" ||
+              !targetHost ||
+              targetHost.endsWith(".workers.dev")
+            ) {
+              out = out.replace(/^routes\s*=.*$/m, "# Managed/demo subdomain routed via workers.dev\nworkers_dev = true");
+            } else if (targetHost) {
+              // Avoid 10084 Could not find zone when custom domain is a subdomain
+              out = out.replace(
+                /^routes\s*=.*$/m,
+                `routes = [{ pattern = "${targetHost}", custom_domain = true }]`
+              );
             }
             fs.writeFileSync("wrangler.toml", out, "utf8");
           ' \
@@ -228,7 +301,7 @@ jobs:
 
           npx --yes wrangler@latest d1 migrations apply "${D1_NAME}" --remote
 
-      - name: Step 4 — Deploy Hono Edge API Worker & sync ROUTES_KV
+      - name: Step 4 — Deploy Hono Edge API Worker & configure custom domain
         shell: bash
         run: |
           set -euo pipefail
@@ -244,13 +317,14 @@ jobs:
             echo "::warning::Could not parse a https://*.workers.dev URL from wrangler deploy output."
           fi
 
-          # Direct Cloudflare ROUTES_KV sync right after deploy when subdomain + router KV credentials are available
           TARGET_WORKER_URL="${CAPTURED_WORKERS_URL:-${WORKERS_DEV_URL:-}}"
           TARGET_WORKER_URL="${TARGET_WORKER_URL%/}"
-          CLEAN_SUBDOMAIN=$(printf '%s' "${SUBDOMAIN_HOST:-}" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s#\.$##')
+          CLEAN_SUBDOMAIN=$(printf '%s' "${SUBDOMAIN_HOST:-${CUSTOM_DOMAIN:-}}" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s#\.$##')
 
-          if [ -n "$CLEAN_SUBDOMAIN" ] && [ -n "$TARGET_WORKER_URL" ] && [ -n "${ROUTER_ACCOUNT_ID:-}" ] && [ -n "${ROUTER_KV_NAMESPACE_ID:-}" ] && [ -n "${ROUTER_API_TOKEN:-}" ]; then
-            # Block bare root domains (require at least 3 dot-separated labels like sub.jahid.one)
+          if [ "${BYPASS_ROUTER_KV:-false}" = "true" ] || [[ "$CLEAN_SUBDOMAIN" == *.jahid.host ]]; then
+            echo "Native Cloudflare Custom Domain routing active for ${CLEAN_SUBDOMAIN}; bypassed ROUTES_KV."
+          elif [ -n "$CLEAN_SUBDOMAIN" ] && [ -n "$TARGET_WORKER_URL" ] && [ -n "${ROUTER_ACCOUNT_ID:-}" ] && [ -n "${ROUTER_KV_NAMESPACE_ID:-}" ] && [ -n "${ROUTER_API_TOKEN:-}" ]; then
+            # Block bare root domains (require at least 3 dot-separated labels)
             DOT_COUNT=$(printf '%s' "$CLEAN_SUBDOMAIN" | awk -F'.' '{print NF-1}')
             if [ "$DOT_COUNT" -ge 2 ]; then
               KV_RESP=$(mktemp)
@@ -292,8 +366,11 @@ jobs:
 
           OUTPUT_WORKERS_URL="${CAPTURED_WORKERS_URL:-${WORKERS_DEV_URL:-}}"
           OUTPUT_WORKERS_URL="${OUTPUT_WORKERS_URL%/}"
+          CLEAN_SUBDOMAIN=$(printf '%s' "${SUBDOMAIN_HOST:-}" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s#\.$##')
 
-          if [ -n "${OUTPUT_WORKERS_URL}" ] && { [ "${IS_DEMO:-false}" = "true" ] || [ "${USE_WORKERS_DEV:-false}" = "true" ]; }; then
+          if [ -n "$CLEAN_SUBDOMAIN" ] && { [ "${NATIVE_CUSTOM_DOMAIN:-false}" = "true" ] || [[ "$CLEAN_SUBDOMAIN" == *.jahid.host ]]; }; then
+            LIVE_URL="https://${CLEAN_SUBDOMAIN}"
+          elif [ -n "${OUTPUT_WORKERS_URL}" ] && { [ "${IS_DEMO:-false}" = "true" ] || [ "${USE_WORKERS_DEV:-false}" = "true" ]; }; then
             LIVE_URL="${OUTPUT_WORKERS_URL}"
           elif [ -n "${CUSTOM_DOMAIN:-}" ]; then
             LIVE_URL="https://${CUSTOM_DOMAIN}"

@@ -81,7 +81,7 @@ Requirements:
 2. Detect the real SQL migrations directory (expected: "${cleanMigrations}/") and configure [[d1_databases]] with binding = "DB", migrations_dir = "${cleanMigrations}", database_name = "__D1_NAME__", and database_id = "__D1_ID__".
 3. Use ONLY these exact placeholders (replaced at deploy time by GitHub Actions):
    - name = "__WORKER_NAME__"
-   - routes = [{ pattern = "__CUSTOM_DOMAIN__/*", zone_name = "__CUSTOM_DOMAIN__" }]
+   - routes = [{ pattern = "__CUSTOM_DOMAIN__", custom_domain = true }]
    - database_name = "__D1_NAME__"
    - database_id = "__D1_ID__"
    - [vars] DEPLOYMENT_ID = "__DEPLOYMENT_ID__", R2_MEDIA_PREFIX = "__R2_PREFIX__", MASTER_R2_BUCKET = "${masterR2}"
@@ -91,12 +91,12 @@ Requirements:
     const prompt2 = `Create .github/workflows/provision.yml in this repository ("${cleanSlug}") for zero-leak automated deployment triggered by the Auto Web Delivery Master Control Panel.
 
 Workflow contract:
-1. Trigger on workflow_dispatch with 3 required string inputs: deployment_id, job_token, and callback_url (default: "${panelUrl}").
+1. Trigger on workflow_dispatch with 3 required string inputs: deployment_id, job_token, and callback_url (default: "${panelUrl}") — plus optional custom_domain and zone_name inputs.
 2. Never read CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID from GitHub Secrets.
 3. Step 1 (Fetch & Mask): POST to "\${{ inputs.callback_url }}/api/internal/deploy-context" with JSON {"deployment_id","job_token"}. Immediately mask cf_api_token, cf_account_id, and admin_setup_token using "::add-mask::" before exporting to GITHUB_ENV.
 4. Step 2 (Build): Install dependencies and run "${cleanBuild}".
-5. Step 3 (Client D1 + Migrations): If d1_database_id is empty, run \`npx wrangler d1 create "\${D1_NAME}"\` and parse the returned UUID. Render wrangler.template.toml by substituting __WORKER_NAME__, __CUSTOM_DOMAIN__, __D1_NAME__, __D1_ID__, __DEPLOYMENT_ID__, and __R2_PREFIX__ into wrangler.toml, then apply SQL migrations from "${cleanMigrations}/" using \`npx wrangler d1 migrations apply "\${D1_NAME}" --remote\`.
-6. Step 4 (Deploy): Run \`npx wrangler deploy\`, capture the deployed \`https://*.workers.dev\` URL from the Wrangler output into \`CAPTURED_WORKERS_URL\`.
+5. Step 3 (Client D1 + Migrations): If d1_database_id is empty, run \`npx wrangler d1 create "\${D1_NAME}"\` and parse the returned UUID. Render wrangler.template.toml by substituting __WORKER_NAME__, __CUSTOM_DOMAIN__, __D1_NAME__, __D1_ID__, __DEPLOYMENT_ID__, and __R2_PREFIX__ into wrangler.toml (using \`custom_domain = true\` for \`*.jahid.host\`, never \`zone_name = "<subdomain>"\`), then apply SQL migrations from "${cleanMigrations}/" using \`npx wrangler d1 migrations apply "\${D1_NAME}" --remote\`.
+6. Step 4 (Deploy): Run \`npx wrangler deploy\`, capture the deployed \`https://*.workers.dev\` URL from the Wrangler output into \`CAPTURED_WORKERS_URL\`. Bypass \`ROUTES_KV\` completely when \`bypass_router_kv\` is true or host ends with \`.jahid.host\`.
 7. Step 5 (Callback — always run): POST completion status ("live" or "failed"), d1_database_id, worker_name, workers_dev_url (using CAPTURED_WORKERS_URL), live_url, and error message (if any) back to "\${{ inputs.callback_url }}/api/internal/deploy-complete" authenticated with the same job_token.`;
 
     const prompt3 = `Audit this entire repository ("${cleanSlug}") for any runtime database schema creation or migration logic inside API routes, middleware, or worker startup handlers (e.g. CREATE TABLE, ALTER TABLE, CREATE INDEX, or bootstrap schema helpers).

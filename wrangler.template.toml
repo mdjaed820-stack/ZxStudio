@@ -12,7 +12,7 @@ directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
 
-routes = [{ pattern = "__CUSTOM_DOMAIN__/*", zone_name = "__CUSTOM_DOMAIN__" }]
+routes = [{ pattern = "__CUSTOM_DOMAIN__", custom_domain = true }]
 
 [[d1_databases]]
 binding = "DB"

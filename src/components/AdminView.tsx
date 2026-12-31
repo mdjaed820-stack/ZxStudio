@@ -1609,7 +1609,7 @@ export function AdminView({
                                         );
                                       }}
                                       aria-label={`Verify subdomain DNS for ${dep.branded_subdomain ?? dep.domain}`}
-                                      title="Verify or sync ROUTES_KV / Cloudflare DNS & SSL status"
+                                      title="Verify or sync Cloudflare Custom Domain / DNS & SSL status"
                                       className="h-5 w-5 rounded border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.1] text-slate-300 hover:text-white inline-flex items-center justify-center disabled:opacity-50"
                                     >
                                       <RefreshCw
@@ -1851,15 +1851,15 @@ export function AdminView({
                                               setForceSyncingKvId((cur) => (cur === dep.id ? null : cur))
                                             );
                                         }}
-                                        title="Extract deployed *.workers.dev URL from GitHub Actions logs / CF API and sync ROUTES_KV immediately"
-                                        aria-label={`Force Sync KV for ${dep.branded_subdomain ?? dep.domain}`}
+                                        title="Sync Cloudflare Custom Domain or legacy route using the deployed Worker URL"
+                                        aria-label={`Sync Route for ${dep.branded_subdomain ?? dep.domain}`}
                                         className="h-7 px-2 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-60"
                                       >
                                         <RefreshCw
                                           className={`h-3 w-3 ${forceSyncingKvId === dep.id ? 'animate-spin' : ''}`}
                                           aria-hidden="true"
                                         />
-                                        {forceSyncingKvId === dep.id ? 'Syncing…' : 'Force Sync KV'}
+                                        {forceSyncingKvId === dep.id ? 'Syncing…' : 'Sync Route'}
                                       </button>
                                     )}
                                   <button
@@ -2160,7 +2160,7 @@ export function AdminView({
                                             )
                                           );
                                       }}
-                                      title="Extract deployed *.workers.dev URL from GitHub Actions logs / CF API and sync demo subdomain to ROUTES_KV"
+                                      title="Sync demo Cloudflare Custom Domain or legacy route using the deployed Worker URL"
                                       className="h-8 px-2.5 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-60"
                                     >
                                       <RefreshCw
@@ -2171,7 +2171,7 @@ export function AdminView({
                                       />
                                       {forceSyncingDemoProjectId === p.id
                                         ? 'Syncing…'
-                                        : 'Force Sync KV'}
+                                        : 'Sync Route'}
                                     </button>
                                   )}
                                   <button

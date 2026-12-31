@@ -4800,7 +4800,7 @@ export function useControlStore() {
       if (!domCheck.valid) {
         return {
           ok: false,
-          message: domCheck.error ?? 'Enter a valid base domain (e.g., jahid.one).',
+          message: domCheck.error ?? 'Enter a valid base domain (e.g., jahid.host).',
         };
       }
       const cleanZoneId = (input.zone_id ?? '').trim();
@@ -5199,7 +5199,7 @@ export function useControlStore() {
           error?: string;
         };
 
-        const detail = data.detail ?? data.error ?? 'Completed ROUTES_KV sync check.';
+        const detail = data.detail ?? data.error ?? 'Completed domain route sync check.';
         if (!res.ok || !data.ok) {
           if (data.workers_dev_url || data.subdomain_dns_status) {
             setState((prev) => ({
@@ -5269,7 +5269,7 @@ export function useControlStore() {
           detail,
         };
       } catch {
-        const msg = 'Network error while syncing subdomain route to ROUTES_KV.';
+        const msg = 'Network error while syncing subdomain route.';
         showNotice('error', msg);
         return { ok: false, detail: msg };
       }
@@ -5309,7 +5309,7 @@ export function useControlStore() {
           detail?: string;
           error?: string;
         };
-        const detail = data.detail ?? data.error ?? 'Completed demo ROUTES_KV sync.';
+        const detail = data.detail ?? data.error ?? 'Completed demo domain route sync.';
         if (!res.ok || !data.ok) {
           showNotice(res.status === 409 ? 'info' : 'error', detail);
           return { ok: false, detail };
@@ -5342,7 +5342,7 @@ export function useControlStore() {
           detail,
         };
       } catch {
-        const msg = 'Network error while syncing demo subdomain route to ROUTES_KV.';
+        const msg = 'Network error while syncing demo subdomain route.';
         showNotice('error', msg);
         return { ok: false, detail: msg };
       }

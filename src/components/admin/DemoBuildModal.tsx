@@ -419,7 +419,7 @@ export function DemoBuildModal({
 
                   <div className="rounded-lg bg-indigo-950/30 border border-indigo-400/20 px-3 py-2.5 space-y-1">
                     <div className="text-[11px] text-slate-400">
-                      Auto-generated branded demo URL (Proxied CNAME + Auto SSL):
+                      Auto-generated branded demo URL (Native Cloudflare Custom Domain + Auto SSL):
                     </div>
                     <div className="font-mono text-xs text-indigo-200 break-all">
                       https://demo-{safeSlug}-xxxxx.{activePoolDomain?.domain_name}
@@ -484,7 +484,7 @@ export function DemoBuildModal({
                   placeholder={
                     activePoolDomain
                       ? `e.g. myshop, shop1.${activePoolDomain.domain_name}, or demo.mybrand.com`
-                      : 'e.g. shop1.jahid.one or demo.mybrand.com'
+                      : 'e.g. shop1.jahid.host or demo.mybrand.com'
                   }
                   autoComplete="off"
                   className={`w-full h-10 px-3 rounded-lg bg-[#0b0c12] border text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 ${
@@ -494,7 +494,7 @@ export function DemoBuildModal({
                   }`}
                 />
                 <p className="text-[11px] text-slate-400 mt-1.5">
-                  Subdomains under a managed pool domain automatically create a proxied Cloudflare CNAME record. Bare root domains ({allProtectedRoots.slice(0, 3).join(', ')}) are strictly blocked.
+                  Subdomains under a managed pool domain automatically attach as Cloudflare Custom Domains or DNS records. Bare root domains ({allProtectedRoots.slice(0, 3).join(', ')}) are strictly blocked.
                 </p>
               </div>
 
@@ -505,7 +505,7 @@ export function DemoBuildModal({
                     <div className="flex items-center gap-1.5 text-emerald-300 font-medium">
                       <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       {customEvaluation.kind === 'managed_subdomain'
-                        ? `Auto-DNS CNAME via Managed Pool (${customEvaluation.matchedRoot})`
+                        ? `Native Custom Domain via Managed Pool (${customEvaluation.matchedRoot})`
                         : 'External Custom Domain ready'}
                     </div>
                     <div className="font-mono text-emerald-200 break-all">

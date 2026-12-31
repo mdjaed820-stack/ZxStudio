@@ -27,6 +27,7 @@ import {
   fetchAccountWorkersSubdomain,
   fetchZoneDetails,
   isStrictSubdomainHost,
+  lookupCloudflareZoneByName,
   normalizeKvSubdomainKey,
   parseRouterKvRouteRef,
   parseWorkerCustomDomainRef,
@@ -66,6 +67,7 @@ import {
   formatBotIntroMessage,
   generateSubdomainLabel,
   getPublicSiteHost,
+  isNativeCustomDomainHost,
   isSafeBrandAssetUrl,
   isSafeIntroBannerUrl,
   isSafeTelegramButtonUrl,
@@ -1323,11 +1325,13 @@ async function hydrateManagedDomainRuntime(
     }
   }
 
-  let routerAccountId = (row.router_account_id ?? '').trim();
-  let routerKvNamespaceId = (row.router_kv_namespace_id ?? '').trim();
-  let routerApiToken = (env.ROUTER_API_TOKEN ?? '').trim();
+  const isNativeCustom = isNativeCustomDomainHost(row.domain_name);
 
-  if (row.router_api_token_enc && row.router_api_token_enc.trim()) {
+  let routerAccountId = isNativeCustom ? '' : (row.router_account_id ?? '').trim();
+  let routerKvNamespaceId = isNativeCustom ? '' : (row.router_kv_namespace_id ?? '').trim();
+  let routerApiToken = isNativeCustom ? '' : (env.ROUTER_API_TOKEN ?? '').trim();
+
+  if (!isNativeCustom && row.router_api_token_enc && row.router_api_token_enc.trim()) {
     try {
       const aesSecret = await resolveEncryptionSecret(env);
       const decryptedRouter = (await decryptToken(row.router_api_token_enc, aesSecret)).trim();
@@ -1337,7 +1341,7 @@ async function hydrateManagedDomainRuntime(
     }
   }
 
-  if (!routerAccountId || !routerKvNamespaceId || !routerApiToken) {
+  if (!isNativeCustom && (!routerAccountId || !routerKvNamespaceId || !routerApiToken)) {
     const globalCfg = await resolveMasterDomainRuntimeConfig(env);
     if (!routerAccountId) routerAccountId = globalCfg.router_account_id;
     if (!routerKvNamespaceId) routerKvNamespaceId = globalCfg.router_kv_namespace_id;
@@ -1351,8 +1355,101 @@ async function hydrateManagedDomainRuntime(
     api_token: apiToken,
     dns_api_token_enc: row.dns_api_token_enc || '',
     router_api_token: routerApiToken,
-    router_api_token_enc: row.router_api_token_enc || '',
+    router_api_token_enc: isNativeCustom ? '' : (row.router_api_token_enc || ''),
   };
+}
+
+interface NativeJahidHostZoneInfo {
+  managedDomainId: string | null;
+  rootDomain: string;
+  zoneId: string;
+  apiToken: string;
+  zoneAccountId: string | null;
+  defaultCnameTarget: string;
+}
+
+/**
+ * Resolves the active `jahid.host` Cloudflare zone for native Workers Custom Domain binding:
+ * 1. Checks `managed_domains` for `jahid.host` first.
+ * 2. Falls back to `GET /zones?name=jahid.host` using the provided token or active `cf_accounts` tokens.
+ */
+async function resolveNativeJahidHostZone(
+  env: HonoAppEnv['Bindings'],
+  preferredToken?: string | null,
+  preferredAccountId?: string | null
+): Promise<NativeJahidHostZoneInfo | null> {
+  const rootDomain = 'jahid.host';
+  const existing = await resolveManagedDomainByRootName(env, rootDomain).catch(() => null);
+  if (existing && existing.zone_id && existing.api_token) {
+    const details = await fetchZoneDetails(existing.api_token, existing.zone_id).catch(() => null);
+    return {
+      managedDomainId: existing.id,
+      rootDomain,
+      zoneId: existing.zone_id,
+      apiToken: existing.api_token,
+      zoneAccountId: details?.account_id ?? null,
+      defaultCnameTarget: existing.default_cname_target || '',
+    };
+  }
+
+  const candidateTokens: string[] = [];
+  if (preferredToken && preferredToken.trim()) {
+    candidateTokens.push(preferredToken.trim());
+  }
+  if (existing?.api_token) {
+    candidateTokens.push(existing.api_token);
+  }
+
+  if (env.MASTER_DB) {
+    try {
+      const accts = await env.MASTER_DB.prepare(
+        `SELECT cf_account_id, api_token_enc, purpose
+         FROM cf_accounts
+         WHERE status != 'disabled' AND api_token_enc != ''
+         ORDER BY CASE WHEN ?1 != '' AND cf_account_id = ?1 THEN 0 WHEN COALESCE(purpose, 'production') = 'demo' THEN 1 ELSE 2 END, created_at ASC`
+      )
+        .bind((preferredAccountId ?? '').trim())
+        .all<{ cf_account_id: string; api_token_enc: string; purpose: string | null }>();
+      const encSecret = await resolveEncryptionSecret(env);
+      for (const acct of accts.results) {
+        if (!acct.api_token_enc) continue;
+        try {
+          const dec = (await decryptToken(acct.api_token_enc, encSecret)).trim();
+          if (dec && !candidateTokens.includes(dec)) {
+            candidateTokens.push(dec);
+          }
+        } catch {
+          // Ignore malformed token
+        }
+      }
+    } catch {
+      // Ignore DB lookup errors
+    }
+  }
+
+  const globalCfg = await resolveMasterDomainRuntimeConfig(env).catch(() => null);
+  if (globalCfg?.api_token && !candidateTokens.includes(globalCfg.api_token)) {
+    candidateTokens.push(globalCfg.api_token);
+  }
+  if (env.CLOUDFLARE_DNS_API_TOKEN?.trim() && !candidateTokens.includes(env.CLOUDFLARE_DNS_API_TOKEN.trim())) {
+    candidateTokens.push(env.CLOUDFLARE_DNS_API_TOKEN.trim());
+  }
+
+  for (const token of candidateTokens) {
+    const found = await lookupCloudflareZoneByName(token, rootDomain).catch(() => null);
+    if (found?.id) {
+      return {
+        managedDomainId: existing?.id ?? null,
+        rootDomain,
+        zoneId: found.id,
+        apiToken: token,
+        zoneAccountId: found.account_id ?? null,
+        defaultCnameTarget: existing?.default_cname_target ?? '',
+      };
+    }
+  }
+
+  return null;
 }
 
 let managedDomainsRouterColsReady = false;
@@ -1412,7 +1509,7 @@ async function getProtectedManagedRootNames(env: HonoAppEnv['Bindings']): Promis
       roots.add(legacySetting.value.trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, ''));
     }
   } catch {
-    // Keep built-in protected roots (jahid.one) even on DB error
+    // Keep built-in protected roots (jahid.host, jahid.one) even on DB error
   }
   return Array.from(roots);
 }
@@ -1482,17 +1579,55 @@ async function pickActiveManagedDomainForPurpose(
 
   const sql =
     purpose === 'demo'
-      ? `SELECT * FROM managed_domains WHERE is_active = 1 AND allow_for_demo = 1 ORDER BY created_at ASC`
-      : `SELECT * FROM managed_domains WHERE is_active = 1 AND allow_for_reseller = 1 ORDER BY created_at ASC`;
+      ? `SELECT * FROM managed_domains
+         WHERE is_active = 1 AND allow_for_demo = 1
+         ORDER BY CASE WHEN LOWER(domain_name) = 'jahid.host' THEN 0 WHEN LOWER(domain_name) = 'jahid.one' THEN 2 ELSE 1 END, created_at ASC`
+      : `SELECT * FROM managed_domains
+         WHERE is_active = 1 AND allow_for_reseller = 1
+         ORDER BY CASE WHEN LOWER(domain_name) = 'jahid.host' THEN 0 WHEN LOWER(domain_name) = 'jahid.one' THEN 2 ELSE 1 END, created_at ASC`;
 
   const rows = await env.MASTER_DB.prepare(sql).all<ManagedDomainDbRow>();
+  let legacyFallback: ManagedDomainRuntimeRecord | null = null;
+
   for (const row of rows.results) {
     const hydrated = await hydrateManagedDomainRuntime(env, row);
     if (hasRoutingCredentials(hydrated)) {
+      if (hydrated.domain_name.toLowerCase() === 'jahid.one') {
+        if (!legacyFallback) legacyFallback = hydrated;
+        continue;
+      }
       return hydrated;
     }
   }
-  return null;
+
+  // Auto-resolve jahid.host directly from Cloudflare if not yet added to managed_domains
+  const nativeJahidHost = await resolveNativeJahidHostZone(env).catch(() => null);
+  if (nativeJahidHost) {
+    const ts = nowIso();
+    return {
+      id: nativeJahidHost.managedDomainId ?? 'native-jahid-host',
+      domain_name: nativeJahidHost.rootDomain,
+      zone_id: nativeJahidHost.zoneId,
+      default_cname_target: nativeJahidHost.defaultCnameTarget,
+      has_dns_api_token: Boolean(nativeJahidHost.apiToken),
+      dns_api_token_hint: nativeJahidHost.apiToken ? getTokenHint(nativeJahidHost.apiToken) : null,
+      router_account_id: '',
+      router_kv_namespace_id: '',
+      has_router_api_token: false,
+      router_api_token_hint: null,
+      allow_for_demo: true,
+      allow_for_reseller: true,
+      is_active: true,
+      created_at: ts,
+      updated_at: ts,
+      api_token: nativeJahidHost.apiToken,
+      dns_api_token_enc: '',
+      router_api_token: '',
+      router_api_token_enc: '',
+    };
+  }
+
+  return legacyFallback;
 }
 
 interface ProvisionSubdomainOutcome {
@@ -1576,12 +1711,40 @@ async function reserveBrandedSubdomainPlan(
       selectedDomain =
         (await resolveManagedDomainByRootName(env, hostCheck.matchedManagedRoot)) ||
         (options.managedDomainId ? await resolveManagedDomainById(env, options.managedDomainId) : null);
+      if (!selectedDomain && isNativeCustomDomainHost(hostCheck.matchedManagedRoot)) {
+        const nativeJahidHost = await resolveNativeJahidHostZone(env).catch(() => null);
+        if (nativeJahidHost) {
+          const ts = nowIso();
+          selectedDomain = {
+            id: nativeJahidHost.managedDomainId ?? 'native-jahid-host',
+            domain_name: nativeJahidHost.rootDomain,
+            zone_id: nativeJahidHost.zoneId,
+            default_cname_target: nativeJahidHost.defaultCnameTarget,
+            has_dns_api_token: Boolean(nativeJahidHost.apiToken),
+            dns_api_token_hint: nativeJahidHost.apiToken ? getTokenHint(nativeJahidHost.apiToken) : null,
+            router_account_id: '',
+            router_kv_namespace_id: '',
+            has_router_api_token: false,
+            router_api_token_hint: null,
+            allow_for_demo: true,
+            allow_for_reseller: true,
+            is_active: true,
+            created_at: ts,
+            updated_at: ts,
+            api_token: nativeJahidHost.apiToken,
+            dns_api_token_enc: '',
+            router_api_token: '',
+            router_api_token_enc: '',
+          };
+        }
+      }
       if (selectedDomain && !selectedDomain.is_active && !options.skipPurposeCheck) {
         return {
           configured: true,
           ok: false,
           fqdn: hostCheck.normalized,
-          managed_domain_id: selectedDomain.id,
+          managed_domain_id:
+            selectedDomain.id !== 'native-jahid-host' ? selectedDomain.id : null,
           root_domain: hostCheck.matchedManagedRoot,
           zone_id: '',
           api_token: '',
@@ -1618,7 +1781,8 @@ async function reserveBrandedSubdomainPlan(
           configured: true,
           ok: false,
           fqdn: hostCheck.normalized,
-          managed_domain_id: selectedDomain.id,
+          managed_domain_id:
+            selectedDomain.id !== 'native-jahid-host' ? selectedDomain.id : null,
           root_domain: selectedDomain.domain_name,
           zone_id: '',
           api_token: '',
@@ -1646,40 +1810,69 @@ async function reserveBrandedSubdomainPlan(
   let routerAccountId = selectedDomain?.router_account_id ?? '';
   let routerKvNamespaceId = selectedDomain?.router_kv_namespace_id ?? '';
   let routerApiToken = selectedDomain?.router_api_token ?? '';
-  const managedDomainId: string | null = selectedDomain?.id ?? null;
+  const managedDomainId: string | null =
+    selectedDomain?.id && selectedDomain.id !== 'native-jahid-host'
+      ? selectedDomain.id
+      : null;
 
   if (!selectedDomain && !options.managedDomainId) {
-    const legacy = await resolveMasterDomainRuntimeConfig(env);
-    if (legacy.enabled) {
-      zoneId = legacy.cloudflare_zone_id;
-      apiToken = legacy.api_token;
-      rootDomain = legacy.master_domain;
-      defaultCnameTarget = legacy.default_cname_target;
-      routerAccountId = legacy.router_account_id;
-      routerKvNamespaceId = legacy.router_kv_namespace_id;
-      routerApiToken = legacy.router_api_token;
-    }
-  } else if (selectedDomain && (!routerAccountId || !routerKvNamespaceId || !routerApiToken)) {
-    const legacy = await resolveMasterDomainRuntimeConfig(env).catch(() => null);
-    if (legacy) {
-      if (!routerAccountId && legacy.router_account_id) routerAccountId = legacy.router_account_id;
-      if (!routerKvNamespaceId && legacy.router_kv_namespace_id) {
+    const nativeJahidHost = await resolveNativeJahidHostZone(env).catch(() => null);
+    if (nativeJahidHost) {
+      zoneId = nativeJahidHost.zoneId;
+      apiToken = nativeJahidHost.apiToken;
+      rootDomain = nativeJahidHost.rootDomain;
+      defaultCnameTarget = nativeJahidHost.defaultCnameTarget;
+      routerAccountId = '';
+      routerKvNamespaceId = '';
+      routerApiToken = '';
+    } else {
+      const legacy = await resolveMasterDomainRuntimeConfig(env);
+      if (legacy.enabled) {
+        zoneId = legacy.cloudflare_zone_id;
+        apiToken = legacy.api_token;
+        rootDomain = legacy.master_domain;
+        defaultCnameTarget = legacy.default_cname_target;
+        routerAccountId = legacy.router_account_id;
         routerKvNamespaceId = legacy.router_kv_namespace_id;
+        routerApiToken = legacy.router_api_token;
       }
-      if (!routerApiToken && legacy.router_api_token) routerApiToken = legacy.router_api_token;
     }
-    if (!routerAccountId && env.ROUTER_ACCOUNT_ID?.trim()) {
-      routerAccountId = env.ROUTER_ACCOUNT_ID.trim();
-    }
-    if (!routerKvNamespaceId && env.ROUTER_KV_NAMESPACE_ID?.trim()) {
-      routerKvNamespaceId = env.ROUTER_KV_NAMESPACE_ID.trim();
-    }
-    if (!routerApiToken && env.ROUTER_API_TOKEN?.trim()) {
-      routerApiToken = env.ROUTER_API_TOKEN.trim();
+  } else if (selectedDomain) {
+    if (isNativeCustomDomainHost(rootDomain)) {
+      // Bypass ROUTES_KV completely for native *.jahid.host Custom Domains
+      routerAccountId = '';
+      routerKvNamespaceId = '';
+      routerApiToken = '';
+      if (!zoneId || !apiToken) {
+        const nativeJahidHost = await resolveNativeJahidHostZone(env).catch(() => null);
+        if (nativeJahidHost) {
+          zoneId = zoneId || nativeJahidHost.zoneId;
+          apiToken = apiToken || nativeJahidHost.apiToken;
+        }
+      }
+    } else if (!routerAccountId || !routerKvNamespaceId || !routerApiToken) {
+      const legacy = await resolveMasterDomainRuntimeConfig(env).catch(() => null);
+      if (legacy) {
+        if (!routerAccountId && legacy.router_account_id) routerAccountId = legacy.router_account_id;
+        if (!routerKvNamespaceId && legacy.router_kv_namespace_id) {
+          routerKvNamespaceId = legacy.router_kv_namespace_id;
+        }
+        if (!routerApiToken && legacy.router_api_token) routerApiToken = legacy.router_api_token;
+      }
+      if (!routerAccountId && env.ROUTER_ACCOUNT_ID?.trim()) {
+        routerAccountId = env.ROUTER_ACCOUNT_ID.trim();
+      }
+      if (!routerKvNamespaceId && env.ROUTER_KV_NAMESPACE_ID?.trim()) {
+        routerKvNamespaceId = env.ROUTER_KV_NAMESPACE_ID.trim();
+      }
+      if (!routerApiToken && env.ROUTER_API_TOKEN?.trim()) {
+        routerApiToken = env.ROUTER_API_TOKEN.trim();
+      }
     }
   }
 
-  const hasRouterKv = Boolean(routerAccountId && routerKvNamespaceId && routerApiToken);
+  const isNativeCustom = isNativeCustomDomainHost(rootDomain);
+  const hasRouterKv = !isNativeCustom && Boolean(routerAccountId && routerKvNamespaceId && routerApiToken);
   const hasZoneDns = Boolean(zoneId && apiToken);
 
   if (!rootDomain || (!hasZoneDns && !hasRouterKv)) {
@@ -1934,15 +2127,16 @@ async function provisionAutomatedBrandedSubdomain(
     (options.workerName ?? '').trim() ||
     (isWorkersDevTarget ? cnameTarget.split('.')[0] : '');
 
-  const hasRouterAccount = Boolean(plan.router_account_id && plan.router_account_id.trim());
-  const hasRouterNamespace = Boolean(
-    plan.router_kv_namespace_id && plan.router_kv_namespace_id.trim()
-  );
-  const hasRouterToken = Boolean(plan.router_api_token && plan.router_api_token.trim());
-  const hasAnyRouterKv = hasRouterAccount || hasRouterNamespace || hasRouterToken;
-  const hasRouterKv = hasRouterAccount && hasRouterNamespace && hasRouterToken;
+  const isNativeCustom = isNativeCustomDomainHost(fqdn) || isNativeCustomDomainHost(rootDomain);
+  const hasRouterAccount = !isNativeCustom && Boolean(plan.router_account_id && plan.router_account_id.trim());
+  const hasRouterNamespace =
+    !isNativeCustom &&
+    Boolean(plan.router_kv_namespace_id && plan.router_kv_namespace_id.trim());
+  const hasRouterToken = !isNativeCustom && Boolean(plan.router_api_token && plan.router_api_token.trim());
+  const hasAnyRouterKv = !isNativeCustom && (hasRouterAccount || hasRouterNamespace || hasRouterToken);
+  const hasRouterKv = !isNativeCustom && hasRouterAccount && hasRouterNamespace && hasRouterToken;
 
-  // If admin started configuring ROUTES_KV on this domain/globally, report the exact missing credential
+  // If admin started configuring ROUTES_KV on a legacy domain/globally, report the exact missing credential
   if (hasAnyRouterKv && !hasRouterKv) {
     const missingFields: string[] = [];
     if (!hasRouterAccount) missingFields.push('router_account_id');
@@ -1960,9 +2154,7 @@ async function provisionAutomatedBrandedSubdomain(
     };
   }
 
-  // 1. Reverse Proxy Router (`ROUTES_KV`) enabled: ALWAYS auto-write/overwrite subdomain -> live output URL
-  //    (no trailing slash) directly in ROUTES_KV after every successful build/rebuild.
-  //    Eliminates manual KV entry, Error 1014 (CNAME Cross-User Banned), and [81053] stale DNS conflicts.
+  // 1. Reverse Proxy Router (`ROUTES_KV`) enabled on non-native domains: auto-write subdomain -> live output URL
   if (hasRouterKv) {
     const kvRouted = await upsertRouterKvRoute({
       apiToken: plan.router_api_token,
@@ -2006,22 +2198,48 @@ async function provisionAutomatedBrandedSubdomain(
     };
   }
 
+  // Resolve jahid.host zone metadata if missing so native Workers Custom Domain binding succeeds cleanly
+  let effectiveZoneId = zoneId;
+  let effectiveApiToken = apiToken;
+  let resolvedNativeAccountId: string | null = null;
+  if (isNativeCustom && (!effectiveZoneId || !effectiveApiToken)) {
+    const nativeZone = await resolveNativeJahidHostZone(
+      env,
+      options.workerApiToken,
+      cleanWorkerAccountId
+    ).catch(() => null);
+    if (nativeZone) {
+      effectiveZoneId = effectiveZoneId || nativeZone.zoneId;
+      effectiveApiToken = effectiveApiToken || nativeZone.apiToken;
+      resolvedNativeAccountId = nativeZone.zoneAccountId;
+    }
+  }
+
   // Inspect zone ownership so we know whether Worker and Zone live in the same Cloudflare account
-  const zoneDetails = zoneId && apiToken ? await fetchZoneDetails(apiToken, zoneId) : null;
-  const zoneAccountId = zoneDetails?.account_id ?? null;
+  const zoneLookupToken = effectiveApiToken || options.workerApiToken || '';
+  const zoneDetails =
+    effectiveZoneId && zoneLookupToken ? await fetchZoneDetails(zoneLookupToken, effectiveZoneId) : null;
+  const zoneAccountId = zoneDetails?.account_id ?? resolvedNativeAccountId ?? null;
   const isSameCloudflareAccount = Boolean(
     zoneAccountId &&
       cleanWorkerAccountId &&
       zoneAccountId.toLowerCase() === cleanWorkerAccountId.toLowerCase()
   );
 
-  // 2. Same Cloudflare account + Worker target (when Router KV is not configured) -> Workers Custom Domain API
-  if (isSameCloudflareAccount && resolvedWorkerName && cleanWorkerAccountId && zoneId && apiToken) {
+  // 2. Native Cloudflare Workers Custom Domain API (`*.jahid.host` or same-account Workers)
+  const customDomainAccountId = cleanWorkerAccountId || (isNativeCustom ? zoneAccountId : null);
+  if (
+    resolvedWorkerName &&
+    customDomainAccountId &&
+    effectiveZoneId &&
+    (effectiveApiToken || options.workerApiToken) &&
+    (isSameCloudflareAccount || (isNativeCustom && (!cleanWorkerAccountId || !zoneAccountId)))
+  ) {
     const attached = await attachWorkerCustomDomain({
       workerApiToken: options.workerApiToken,
-      zoneApiToken: apiToken,
-      accountId: cleanWorkerAccountId,
-      zoneId,
+      zoneApiToken: effectiveApiToken || options.workerApiToken,
+      accountId: customDomainAccountId,
+      zoneId: effectiveZoneId,
       hostname: fqdn,
       service: resolvedWorkerName,
       environment: 'production',
@@ -2032,8 +2250,8 @@ async function provisionAutomatedBrandedSubdomain(
     if (attached.ok && attached.record_id) {
       if (options.existingRecordId && parseRouterKvRouteRef(options.existingRecordId).isRouterKv) {
         await deleteCloudflareDnsRecord(
-          apiToken,
-          zoneId,
+          effectiveApiToken || options.workerApiToken || '',
+          effectiveZoneId,
           options.existingRecordId,
           options.workerApiToken,
           plan.router_api_token
@@ -2052,10 +2270,23 @@ async function provisionAutomatedBrandedSubdomain(
       };
     }
 
+    if (!effectiveApiToken) {
+      return {
+        configured: true,
+        ok: false,
+        fqdn,
+        live_url: null,
+        record_id: null,
+        managed_domain_id: managedDomainId,
+        dns_status: 'dns_error',
+        error: attached.error ?? 'Failed to attach Cloudflare Workers Custom Domain.',
+      };
+    }
+
     // Never create a proxied:true CNAME to *.workers.dev (Error 1014). Fall back to clean remove-then-readd proxied:false + warning.
     const fallbackDnsOnly = await createProxiedCnameRecord(
-      apiToken,
-      zoneId,
+      effectiveApiToken,
+      effectiveZoneId,
       fqdn,
       cnameTarget,
       options.comment ?? 'ZxStudio automated subdomain (DNS-only fallback)',
@@ -2097,8 +2328,8 @@ async function provisionAutomatedBrandedSubdomain(
   // 3. Cross-account without Router KV configured: clean remove-then-readd DNS-only CNAME (never proxied:true -> Error 1014)
   if (isWorkersDevTarget) {
     const dnsOnly = await createProxiedCnameRecord(
-      apiToken,
-      zoneId,
+      effectiveApiToken,
+      effectiveZoneId,
       fqdn,
       cnameTarget,
       options.comment ?? 'ZxStudio automated subdomain (cross-account DNS-only)',
@@ -2125,8 +2356,8 @@ async function provisionAutomatedBrandedSubdomain(
 
     const crossAccountWarning =
       cleanWorkerAccountId && zoneAccountId
-        ? `Cross-account Worker detected (Worker account ${cleanWorkerAccountId} != Zone account ${zoneAccountId}) and Router KV (ROUTES_KV) is not configured yet. Created DNS-only CNAME (proxied: false) -> ${cnameTarget} to avoid Error 1014.`
-        : `Target ${cnameTarget} points to *.workers.dev without Router KV (ROUTES_KV) configured. Created DNS-only CNAME (proxied: false) to prevent Cloudflare Error 1014.`;
+        ? `Cross-account Worker detected (Worker account ${cleanWorkerAccountId} != Zone account ${zoneAccountId}). Created DNS-only CNAME (proxied: false) -> ${cnameTarget} to avoid Error 1014; move this Worker to the ${rootDomain} Cloudflare account for native Custom Domain speed.`
+        : `Target ${cnameTarget} points to *.workers.dev without matching account Workers Custom Domain permissions. Created DNS-only CNAME (proxied: false) to prevent Cloudflare Error 1014.`;
 
     return {
       configured: true,
@@ -2144,8 +2375,8 @@ async function provisionAutomatedBrandedSubdomain(
 
   // 4. Explicit non-*.workers.dev output hostname without Router KV: clean remove-then-readd proxied CNAME
   const created = await createProxiedCnameRecord(
-    apiToken,
-    zoneId,
+    effectiveApiToken,
+    effectiveZoneId,
     fqdn,
     cnameTarget,
     options.comment ?? 'ZxStudio automated subdomain',
@@ -2516,7 +2747,7 @@ async function syncDemoDeploymentFromGithubOrFallback(
     ghLookup.conclusion &&
     ghLookup.conclusion !== 'success'
   ) {
-    const failMsg = `GitHub Actions workflow ${workflowFile} finished with conclusion "${ghLookup.conclusion}". Skipped ROUTES_KV sync.`;
+    const failMsg = `GitHub Actions workflow ${workflowFile} finished with conclusion "${ghLookup.conclusion}". Skipped subdomain route sync.`;
     await env.MASTER_DB.prepare(
       `UPDATE demo_deployments
        SET status = 'failed',
@@ -2582,7 +2813,7 @@ async function syncDemoDeploymentFromGithubOrFallback(
       project_id: demoJob.project_id,
       workers_dev_url: capturedOutputHost ? `https://${capturedOutputHost}` : null,
       github_run_url: ghLookup?.html_url ?? null,
-      error: 'No managed demo subdomain (e.g. *.jahid.one) is attached to this demo deployment.',
+      error: 'No managed demo subdomain (e.g. *.jahid.host) is attached to this demo deployment.',
     };
   }
 
@@ -2625,7 +2856,7 @@ async function syncDemoDeploymentFromGithubOrFallback(
 
   const kvHttpStatus = subRes.kv_http_status ?? null;
   if (!subRes.ok || !subRes.record_id) {
-    const errMsg = subRes.error ?? 'Failed to sync demo subdomain to Cloudflare ROUTES_KV.';
+    const errMsg = subRes.error ?? 'Failed to bind demo subdomain route in Cloudflare.';
     await env.MASTER_DB.prepare(
       `UPDATE demo_deployments
        SET workers_dev_url = COALESCE(NULLIF(?1, ''), workers_dev_url),
@@ -2810,7 +3041,7 @@ async function syncDeploymentFromGithubOrFallback(
     ghLookup.conclusion &&
     ghLookup.conclusion !== 'success'
   ) {
-    const failMsg = `GitHub Actions workflow ${workflowFile} finished with conclusion "${ghLookup.conclusion}". Skipped ROUTES_KV sync.`;
+    const failMsg = `GitHub Actions workflow ${workflowFile} finished with conclusion "${ghLookup.conclusion}". Skipped subdomain route sync.`;
     await env.MASTER_DB.prepare(
       `UPDATE deployments
        SET status = 'failed',
@@ -2901,7 +3132,7 @@ async function syncDeploymentFromGithubOrFallback(
       workers_dev_url: capturedOutputHost ? `https://${capturedOutputHost}` : dep.workers_dev_url,
       github_run_url: ghLookup?.html_url ?? dep.github_run_url,
       source,
-      error: 'No managed subdomain (e.g. *.jahid.one) is attached to this deployment for ROUTES_KV routing.',
+      error: 'No managed subdomain (e.g. *.jahid.host) is attached to this deployment for custom domain routing.',
     };
   }
 
@@ -2944,7 +3175,7 @@ async function syncDeploymentFromGithubOrFallback(
 
   const kvHttpStatus = subRes.kv_http_status ?? null;
   if (!subRes.ok || !subRes.record_id) {
-    const errMsg = subRes.error ?? 'Failed to sync route to Cloudflare ROUTES_KV.';
+    const errMsg = subRes.error ?? 'Failed to sync subdomain route in Cloudflare.';
     await env.MASTER_DB.prepare(
       `UPDATE deployments
        SET workers_dev_url = ?1,
@@ -5861,7 +6092,7 @@ async function attachCustomDomainToDeployment(
     .first<{ id: string }>();
   if (dup) return c.json({ error: 'This domain is already connected to another order.' }, 409);
 
-  // If the user attached a subdomain of a Managed Domains Pool root (e.g. myshop.jahid.one),
+  // If the user attached a subdomain of a Managed Domains Pool root (e.g. myshop.jahid.host),
   // ONLY provision DNS immediately if this deployment ALREADY has a verified live build output URL.
   // Otherwise, reserve the target subdomain in D1 and let /api/internal/deploy-complete run remove-then-readd after build succeeds.
   if (domainCheck.matchedManagedRoot) {
@@ -8120,6 +8351,10 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         cloudflareApiToken: rawCfToken,
         cloudflareAccountId: cleanDemoCfAccountId,
         d1DatabaseId: existingD1Id,
+        customDomain: brandedSubdomain || customDomainValue || null,
+        zoneName: isNativeCustomDomainHost(brandedSubdomain || customDomainValue)
+          ? 'jahid.host'
+          : null,
       });
       strippedInputs = dispatchRes.strippedInputs;
       if (strippedInputs.length > 0) {
@@ -8853,7 +9088,7 @@ app.post('/api/admin/managed-domains', verifyAdminAuth, async (c: AppContext) =>
 
   const domCheck = normalizeDomain(body.domain_name ?? '');
   if (!domCheck.valid) {
-    return c.json({ error: domCheck.error ?? 'Enter a valid base domain (e.g., jahid.one).' }, 400);
+    return c.json({ error: domCheck.error ?? 'Enter a valid base domain (e.g., jahid.host).' }, 400);
   }
   const cleanZoneId = (body.zone_id ?? '').trim();
   if (!cleanZoneId || !/^[a-fA-F0-9]{16,64}$/.test(cleanZoneId)) {
@@ -9364,15 +9599,19 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
     }
   }
 
+  const isNativeCustom = Boolean(targetFqdn && isNativeCustomDomainHost(targetFqdn));
   const globalCfg = await resolveMasterDomainRuntimeConfig(c.env);
-  const routerConfigured = Boolean(
-    (matchedDom?.router_account_id && matchedDom?.router_kv_namespace_id && matchedDom?.router_api_token) ||
-      (globalCfg.router_account_id && globalCfg.router_kv_namespace_id && globalCfg.router_api_token)
-  );
+  const routerConfigured =
+    !isNativeCustom &&
+    Boolean(
+      (matchedDom?.router_account_id && matchedDom?.router_kv_namespace_id && matchedDom?.router_api_token) ||
+        (globalCfg.router_account_id && globalCfg.router_kv_namespace_id && globalCfg.router_api_token)
+    );
   const needsSync =
     Boolean(targetFqdn) &&
     (!dep.cf_dns_record_id ||
       dep.subdomain_dns_status === 'dns_error' ||
+      (isNativeCustom && !dep.cf_dns_record_id.startsWith('wdom:')) ||
       (routerConfigured && !dep.cf_dns_record_id.startsWith('kvroute:')));
 
   if (needsSync && targetFqdn && dep.status === 'live') {
@@ -9469,7 +9708,7 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
         });
       }
 
-      const errMsg = subRes.error ?? 'Failed to sync route to ROUTES_KV.';
+      const errMsg = subRes.error ?? 'Failed to sync subdomain route in Cloudflare.';
       await c.env.MASTER_DB.prepare(
         `UPDATE deployments
          SET subdomain_dns_status = 'dns_error',
@@ -9499,8 +9738,8 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
         ok: false,
         status: 'dns_error',
         detail: targetFqdn
-          ? `No ROUTES_KV or DNS record attached for ${targetFqdn} yet, and no live Worker output URL (*.workers.dev) could be resolved. Re-deploy to capture the live Worker URL.`
-          : 'No Managed Domain DNS or Router KV record is attached to this host.',
+          ? `No Custom Domain or DNS record attached for ${targetFqdn} yet, and no live Worker output URL (*.workers.dev) could be resolved. Re-deploy to capture the live Worker URL.`
+          : 'No Managed Domain Custom Domain or DNS record is attached to this host.',
       },
       400
     );
@@ -10403,6 +10642,14 @@ app.post('/api/admin/test-all-apis', verifyAdminAuth, async (c: AppContext) => {
       ).all<ManagedDomainDbRow>();
 
       if (rows.results.length === 0) {
+        const nativeJahidHost = await resolveNativeJahidHostZone(c.env).catch(() => null);
+        if (nativeJahidHost) {
+          return {
+            status: 'ok',
+            summary: `Native Cloudflare Custom Domain zone ${nativeJahidHost.rootDomain} verified.`,
+            detail: `Zone ${nativeJahidHost.zoneId.slice(0, 8)}… ready for *.jahid.host direct Workers Custom Domains.`,
+          };
+        }
         if (masterCfg?.cloudflare_zone_id && masterCfg?.api_token) {
           const check = await verifyCloudflareMasterZone(
             masterCfg.api_token,
@@ -10422,7 +10669,7 @@ app.post('/api/admin/test-all-apis', verifyAdminAuth, async (c: AppContext) => {
         return {
           status: 'unconfigured',
           summary: 'No active managed domains in pool.',
-          detail: 'Add a domain (e.g. jahid.one) under Managed Domains Pool.',
+          detail: 'Add a domain (e.g. jahid.host) under Managed Domains Pool.',
         };
       }
 
@@ -10434,7 +10681,8 @@ app.post('/api/admin/test-all-apis', verifyAdminAuth, async (c: AppContext) => {
               domain: hydrated.domain_name,
               ok: false,
               skipped: Boolean(
-                hydrated.router_account_id &&
+                !isNativeCustomDomainHost(hydrated.domain_name) &&
+                  hydrated.router_account_id &&
                   hydrated.router_kv_namespace_id &&
                   hydrated.router_api_token
               ),
@@ -10482,7 +10730,7 @@ app.post('/api/admin/test-all-apis', verifyAdminAuth, async (c: AppContext) => {
       };
     }),
 
-    // 5. Reverse Proxy Router (Cloudflare ROUTES_KV)
+    // 5. Reverse Proxy Router (Cloudflare ROUTES_KV) — bypassed for native *.jahid.host Custom Domains
     timedCheck('router_kv', 'Reverse Proxy Router (ROUTES_KV)', async () => {
       if (!c.env.MASTER_DB) {
         return { status: 'error', summary: 'Database unavailable.' };
@@ -10501,9 +10749,14 @@ app.post('/api/admin/test-all-apis', verifyAdminAuth, async (c: AppContext) => {
       }> = [];
       const partialWarnings: string[] = [];
       const seenKey = new Set<string>();
+      let hasNativeCustomDomain = false;
 
       for (const row of rows.results) {
         const hydrated = await hydrateManagedDomainRuntime(c.env, row);
+        if (isNativeCustomDomainHost(hydrated.domain_name)) {
+          hasNativeCustomDomain = true;
+          continue;
+        }
         const hasAny = Boolean(
           hydrated.router_account_id || hydrated.router_kv_namespace_id || hydrated.router_api_token
         );
@@ -10536,7 +10789,8 @@ app.post('/api/admin/test-all-apis', verifyAdminAuth, async (c: AppContext) => {
         targets.length === 0 &&
         masterCfg?.router_account_id &&
         masterCfg?.router_kv_namespace_id &&
-        masterCfg?.router_api_token
+        masterCfg?.router_api_token &&
+        !isNativeCustomDomainHost(masterCfg.master_domain)
       ) {
         targets.push({
           label: masterCfg.master_domain || 'Global Router KV',
@@ -10554,10 +10808,20 @@ app.post('/api/admin/test-all-apis', verifyAdminAuth, async (c: AppContext) => {
         };
       }
       if (targets.length === 0) {
+        const nativeJahidHost = hasNativeCustomDomain
+          ? true
+          : Boolean(await resolveNativeJahidHostZone(c.env).catch(() => null));
+        if (nativeJahidHost) {
+          return {
+            status: 'ok',
+            summary: 'Native *.jahid.host Custom Domains active (ROUTES_KV bypassed).',
+            detail: 'Deployed Workers bind directly to *.jahid.host on Cloudflare without reverse-proxy KV lookups.',
+          };
+        }
         return {
           status: 'unconfigured',
           summary: 'No ROUTES_KV namespace configured.',
-          detail: 'Add router_account_id, router_kv_namespace_id & router_api_token in Managed Domains Pool to eliminate Error 1014.',
+          detail: 'Native Cloudflare Custom Domains (*.jahid.host) do not require ROUTES_KV.',
         };
       }
 
@@ -11487,17 +11751,38 @@ async function allocateBestFitAndCreateZone(
 
   await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
 
+  // Prefer the Cloudflare account owning jahid.host when deploying native *.jahid.host subdomains
+  let account: CfAccountRecord | null = null;
+  if (isFreeSubdomain || isNativeCustomDomainHost(deployment.domain_normalized)) {
+    const nativeJahidHost = await resolveNativeJahidHostZone(c.env).catch(() => null);
+    if (nativeJahidHost?.zoneAccountId) {
+      account = await c.env.MASTER_DB.prepare(
+        `SELECT * FROM cf_accounts
+         WHERE status = 'active'
+           AND COALESCE(purpose, 'production') != 'demo'
+           AND cf_account_id = ?1
+           AND (max_capacity - used_capacity) >= ?2
+         ORDER BY (max_capacity - used_capacity) ASC
+         LIMIT 1`
+      )
+        .bind(nativeJahidHost.zoneAccountId, deployment.capacity_weight)
+        .first<CfAccountRecord>();
+    }
+  }
+
   // Best-Fit Packing query — strictly excludes Dedicated Demo Accounts (purpose = 'demo')
-  const account = await c.env.MASTER_DB.prepare(
-    `SELECT * FROM cf_accounts
-     WHERE status = 'active'
-       AND COALESCE(purpose, 'production') != 'demo'
-       AND (max_capacity - used_capacity) >= ?1
-     ORDER BY (max_capacity - used_capacity) ASC
-     LIMIT 1`
-  )
-    .bind(deployment.capacity_weight)
-    .first<CfAccountRecord>();
+  if (!account) {
+    account = await c.env.MASTER_DB.prepare(
+      `SELECT * FROM cf_accounts
+       WHERE status = 'active'
+         AND COALESCE(purpose, 'production') != 'demo'
+         AND (max_capacity - used_capacity) >= ?1
+       ORDER BY (max_capacity - used_capacity) ASC
+       LIMIT 1`
+    )
+      .bind(deployment.capacity_weight)
+      .first<CfAccountRecord>();
+  }
 
   if (!account) {
     await writeLog(
@@ -11544,8 +11829,8 @@ async function allocateBestFitAndCreateZone(
     const expiresAt = addDaysIso(deployment.billing_days || 30);
     const ts = nowIso();
 
-    // Reserve a clean branded subdomain (e.g. store-abc12.jahid.one) WITHOUT creating Cloudflare DNS yet.
-    // DNS/ROUTES_KV sync runs strictly AFTER the GitHub Actions build completes and returns a verified live output URL.
+    // Reserve a clean branded subdomain (e.g. store-abc12.jahid.host) WITHOUT creating Cloudflare DNS yet.
+    // Native Custom Domain / DNS sync runs strictly AFTER the GitHub Actions build completes and returns a verified live output URL.
     const protectedRoots = await getProtectedManagedRootNames(c.env);
     const orderedHostCheck = validateHostAgainstProtectedRoots(
       deployment.domain_normalized,
@@ -11649,7 +11934,9 @@ async function allocateBestFitAndCreateZone(
         subdomainDnsError ? 'warn' : 'info',
         'dns',
         resolvedSubFqdn
-          ? `Reserved managed subdomain ${resolvedSubFqdn}. ROUTES_KV / DNS will be synced once GitHub Actions build completes and returns the live output URL.`
+          ? isNativeCustomDomainHost(resolvedSubFqdn)
+            ? `Reserved native subdomain ${resolvedSubFqdn}. Cloudflare Custom Domain will bind directly once GitHub Actions build completes.`
+            : `Reserved managed subdomain ${resolvedSubFqdn}. Cloudflare Custom Domain / ROUTES_KV will sync once GitHub Actions build completes.`
           : subdomainDnsError
             ? `Automated Subdomain reservation failed (${subdomainDnsError}).`
             : `Free subdomain mode allocated onto ${account.label}; DNS will bind after build completion.`
@@ -12416,7 +12703,7 @@ async function dispatchDeploymentJob(
   }
 ) {
   const row = await c.env.MASTER_DB.prepare(
-    `SELECT d.id, d.domain_normalized, d.status, d.client_d1_id,
+    `SELECT d.id, d.domain_normalized, d.buyer_domain, d.branded_subdomain, d.managed_domain_id, d.domain_mode, d.status, d.client_d1_id,
             d.cf_account_id AS assigned_cf_account_row_id,
             d.product_release_id, d.release_tag, d.version_label,
             p.github_repo, p.github_workflow, p.github_ref,
@@ -12433,6 +12720,10 @@ async function dispatchDeploymentJob(
     .first<{
       id: string;
       domain_normalized: string;
+      buyer_domain: string | null;
+      branded_subdomain: string | null;
+      managed_domain_id: string | null;
+      domain_mode: DomainMode | null;
       status: string;
       client_d1_id: string | null;
       assigned_cf_account_row_id: string | null;
@@ -12547,6 +12838,19 @@ async function dispatchDeploymentJob(
   const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
   const dispatchStartedMs = Date.now();
 
+  const dispatchCustomDomain = normalizeKvSubdomainKey(
+    row.domain_mode === 'free_subdomain'
+      ? row.branded_subdomain || row.domain_normalized
+      : row.buyer_domain || row.branded_subdomain || row.domain_normalized
+  );
+  let dispatchZoneName: string | null = null;
+  if (isNativeCustomDomainHost(dispatchCustomDomain)) {
+    dispatchZoneName = 'jahid.host';
+  } else if (row.managed_domain_id) {
+    const md = await resolveManagedDomainById(c.env, row.managed_domain_id).catch(() => null);
+    dispatchZoneName = md?.domain_name ?? null;
+  }
+
   let strippedInputs: string[] = [];
   try {
     const dispatchRes = await triggerProvisionWorkflow({
@@ -12561,6 +12865,8 @@ async function dispatchDeploymentJob(
       cloudflareAccountId: cleanCfAccountId,
       d1DatabaseId: existingD1Id,
       releaseTag: selectedReleaseTag,
+      customDomain: dispatchCustomDomain || null,
+      zoneName: dispatchZoneName,
     });
     strippedInputs = dispatchRes.strippedInputs;
   } catch (err) {
@@ -12986,7 +13292,7 @@ async function handleDeployContext(c: AppContext) {
           : null);
       workersDevUrl = computedWorkersHost ? `https://${computedWorkersHost}` : null;
 
-      const explicitDemoDomain = toHostname(demoJob.legacy_custom_domain);
+      const explicitDemoDomain = toHostname(demoJob.branded_subdomain || demoJob.legacy_custom_domain);
       customDomain = explicitDemoDomain || computedWorkersHost || `${workerName}.workers.dev`;
       domainMode = explicitDemoDomain ? 'custom_domain' : 'free_subdomain';
       buyerDomain = explicitDemoDomain || null;
@@ -13128,7 +13434,27 @@ async function handleDeployContext(c: AppContext) {
     let ctxRouterAccountId: string | null = null;
     let ctxRouterKvNamespaceId: string | null = null;
     let ctxRouterApiToken: string | null = null;
-    if (resolvedSubdomainHost) {
+    const targetSubdomainHost = normalizeKvSubdomainKey(resolvedSubdomainHost || customDomain);
+    const isNativeCustom = isNativeCustomDomainHost(targetSubdomainHost);
+    let ctxZoneName: string | null = null;
+    let ctxNativeCustomDomain = false;
+    const ctxBypassRouterKv = isNativeCustom;
+
+    if (isNativeCustom) {
+      const nativeZone = await resolveNativeJahidHostZone(
+        c.env,
+        cfApiToken,
+        cfAccountId
+      ).catch(() => null);
+      if (!cloudflareZoneId && nativeZone?.zoneId) {
+        cloudflareZoneId = nativeZone.zoneId;
+      }
+      ctxZoneName = nativeZone?.rootDomain ?? 'jahid.host';
+      ctxNativeCustomDomain = Boolean(
+        !nativeZone?.zoneAccountId ||
+          nativeZone.zoneAccountId.toLowerCase() === cfAccountId.toLowerCase()
+      );
+    } else if (resolvedSubdomainHost) {
       const hostCheck = validateHostAgainstProtectedRoots(resolvedSubdomainHost, ctxProtectedRoots);
       const md =
         (hostCheck.matchedManagedRoot
@@ -13137,6 +13463,7 @@ async function handleDeployContext(c: AppContext) {
         (resolvedManagedDomainId
           ? await resolveManagedDomainById(c.env, resolvedManagedDomainId).catch(() => null)
           : null);
+      ctxZoneName = hostCheck.matchedManagedRoot ?? md?.domain_name ?? null;
       ctxRouterAccountId = (md?.router_account_id ?? '').trim() || null;
       ctxRouterKvNamespaceId = (md?.router_kv_namespace_id ?? '').trim() || null;
       ctxRouterApiToken = (md?.router_api_token ?? '').trim() || null;
@@ -13149,6 +13476,9 @@ async function handleDeployContext(c: AppContext) {
         ctxRouterApiToken =
           ctxRouterApiToken || (legacy?.router_api_token ?? '').trim() || (c.env.ROUTER_API_TOKEN ?? '').trim() || null;
       }
+    } else if (cloudflareZoneId) {
+      const zoneDetails = await fetchZoneDetails(cfApiToken, cloudflareZoneId).catch(() => null);
+      ctxZoneName = zoneDetails?.name ?? (toHostname(buyerDomain || customDomain) || null);
     }
 
     return c.json({
@@ -13160,11 +13490,14 @@ async function handleDeployContext(c: AppContext) {
       cf_account_id: cfAccountId,
       worker_name: workerName,
       custom_domain: customDomain,
+      zone_name: ctxZoneName,
+      native_custom_domain: ctxNativeCustomDomain,
+      bypass_router_kv: ctxBypassRouterKv,
       d1_database_name: d1DatabaseName,
       d1_database_id: d1DatabaseId,
       r2_prefix: r2Prefix,
       master_r2_bucket: masterR2Bucket,
-      // Subdomain & Reverse Proxy Router (ROUTES_KV) metadata for automatic post-deploy sync
+      // Subdomain & Reverse Proxy Router (ROUTES_KV) metadata for legacy domains (null when *.jahid.host bypasses KV)
       subdomain_host: resolvedSubdomainHost,
       branded_subdomain: resolvedSubdomainHost,
       router_account_id: ctxRouterAccountId,
@@ -13337,7 +13670,7 @@ async function handleDeployComplete(c: AppContext) {
       const ts = nowIso();
 
       if (!isSucceeded) {
-        const skipMsg = `Skipped ROUTES_KV sync because the demo build failed: ${resolvedError}`;
+        const skipMsg = `Skipped subdomain route sync because the demo build failed: ${resolvedError}`;
         await c.env.MASTER_DB.prepare(
           `UPDATE demo_deployments
            SET status = 'failed',
@@ -13454,7 +13787,7 @@ async function handleDeployComplete(c: AppContext) {
         if (!capturedOutputHost) {
           nextDemoDnsStatus = 'dns_error';
           nextDemoDnsError =
-            'Build succeeded, but no valid live output URL/hostname was returned by the workflow or Cloudflare Workers API; skipped ROUTES_KV sync.';
+            'Build succeeded, but no valid live output URL/hostname was returned by the workflow or Cloudflare Workers API; skipped subdomain route sync.';
           demoRouteStatusMessage = nextDemoDnsError;
           console.warn(`[deploy-complete] ${demoJob.id}: ${nextDemoDnsError}`);
         } else {
@@ -13491,10 +13824,10 @@ async function handleDeployComplete(c: AppContext) {
             console.log(`[deploy-complete] ${demoJob.id}: ${demoRouteStatusMessage}`);
           } else {
             nextDemoDnsStatus = 'dns_error';
-            nextDemoDnsError = subResult.error ?? 'Failed to sync demo subdomain to Cloudflare ROUTES_KV.';
+            nextDemoDnsError = subResult.error ?? 'Failed to sync demo subdomain route in Cloudflare.';
             demoRouteStatusMessage = nextDemoDnsError;
             console.error(
-              `[deploy-complete] ${demoJob.id}: ROUTES_KV sync failed (HTTP ${demoKvHttpStatus ?? 'N/A'}): ${nextDemoDnsError}`
+              `[deploy-complete] ${demoJob.id}: subdomain route sync failed (HTTP ${demoKvHttpStatus ?? 'N/A'}): ${nextDemoDnsError}`
             );
           }
         }
@@ -13619,7 +13952,7 @@ async function handleDeployComplete(c: AppContext) {
     }
 
     if (!isSucceeded) {
-      const skipMsg = `Skipped ROUTES_KV sync because provisioning failed: ${resolvedError}`;
+      const skipMsg = `Skipped subdomain route sync because provisioning failed: ${resolvedError}`;
       await c.env.MASTER_DB.prepare(
         `UPDATE deployments
          SET status = 'failed',
@@ -13724,7 +14057,7 @@ async function handleDeployComplete(c: AppContext) {
       if (!capturedOutputHost) {
         nextDepDnsStatus = 'dns_error';
         nextDepDnsError =
-          'Build succeeded, but no valid live output URL/hostname was returned by GitHub Actions or Cloudflare Workers API; skipped ROUTES_KV sync.';
+          'Build succeeded, but no valid live output URL/hostname was returned by GitHub Actions or Cloudflare Workers API; skipped subdomain route sync.';
         nextDepSslDetail = nextDepDnsError;
         depRouteStatusMessage = nextDepDnsError;
         await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError);
@@ -13782,11 +14115,11 @@ async function handleDeployComplete(c: AppContext) {
         } else {
           nextDepDnsStatus = 'dns_error';
           nextDepDnsError =
-            subRes.error ?? 'Failed to sync reseller subdomain route to Cloudflare ROUTES_KV.';
+            subRes.error ?? 'Failed to sync reseller subdomain route in Cloudflare.';
           nextDepSslDetail = nextDepDnsError;
           depRouteStatusMessage = nextDepDnsError;
           console.error(
-            `[deploy-complete] ${dep.id}: ROUTES_KV sync failed (HTTP ${depKvHttpStatus ?? 'N/A'}): ${nextDepDnsError}`
+            `[deploy-complete] ${dep.id}: subdomain route sync failed (HTTP ${depKvHttpStatus ?? 'N/A'}): ${nextDepDnsError}`
           );
           await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError, {
             kv_http_status: depKvHttpStatus,

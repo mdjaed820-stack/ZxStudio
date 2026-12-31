@@ -609,8 +609,28 @@ export function normalizeDomain(rawInput: string): NormalizedDomainResult {
   return { valid: true, normalized: cleaned };
 }
 
-export const DEFAULT_MANAGED_ROOT_DOMAIN = 'jahid.one';
+export const DEFAULT_MANAGED_ROOT_DOMAIN = 'jahid.host';
 export const PREVIEW_SUBDOMAIN_ROOT = DEFAULT_MANAGED_ROOT_DOMAIN;
+
+export const NATIVE_CUSTOM_DOMAIN_ROOTS = ['jahid.host'] as const;
+
+export function isNativeCustomDomainHost(hostOrRoot: string | null | undefined): boolean {
+  if (!hostOrRoot || typeof hostOrRoot !== 'string') return false;
+  const cleaned = hostOrRoot
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split('/')[0]
+    ?.split('?')[0]
+    ?.split('#')[0]
+    ?.split(':')[0]
+    ?.replace(/^www\./, '')
+    .replace(/\.+$/, '');
+  if (!cleaned) return false;
+  return NATIVE_CUSTOM_DOMAIN_ROOTS.some(
+    (root) => cleaned === root || cleaned.endsWith(`.${root}`)
+  );
+}
 
 export function resolveActiveManagedRootDomain(
   managedDomains?: Array<{
@@ -623,14 +643,27 @@ export function resolveActiveManagedRootDomain(
 ): string {
   const list = Array.isArray(managedDomains) ? managedDomains : [];
   const active = list.filter((d) => d && d.is_active !== false && Boolean(d.domain_name?.trim()));
-  const matched =
-    active.find((d) =>
-      purpose === 'demo' ? d.allow_for_demo !== false : d.allow_for_reseller !== false
-    ) ?? active[0];
-  if (matched?.domain_name) {
-    const check = normalizeDomain(matched.domain_name);
+  const eligible = active.filter((d) =>
+    purpose === 'demo' ? d.allow_for_demo !== false : d.allow_for_reseller !== false
+  );
+  const pool = eligible.length > 0 ? eligible : active;
+
+  // Prefer native jahid.host custom domain root over legacy jahid.one proxy domain
+  const nativeMatch = pool.find((d) => isNativeCustomDomainHost(d.domain_name));
+  if (nativeMatch?.domain_name) {
+    const check = normalizeDomain(nativeMatch.domain_name);
     if (check.valid) return check.normalized;
   }
+
+  const nonLegacyMatch = pool.find((d) => {
+    const check = normalizeDomain(d.domain_name ?? '');
+    return check.valid && check.normalized !== 'jahid.one';
+  });
+  if (nonLegacyMatch?.domain_name) {
+    const check = normalizeDomain(nonLegacyMatch.domain_name);
+    if (check.valid) return check.normalized;
+  }
+
   return DEFAULT_MANAGED_ROOT_DOMAIN;
 }
 
@@ -1221,7 +1254,7 @@ export function generateSubdomainLabel(rawPrefix?: string | null, randomSuffix?:
 // Strict Root Domain Protection (Subdomain-Only Enforcement)
 // ---------------------------------------------------------------------------
 
-export const PROTECTED_ROOT_DOMAINS = ['jahid.one'] as const;
+export const PROTECTED_ROOT_DOMAINS = ['jahid.host', 'jahid.one'] as const;
 
 export const ROOT_DOMAIN_BLOCKED_ERROR =
   'Root domain cannot be used directly. Only subdomains are allowed.';

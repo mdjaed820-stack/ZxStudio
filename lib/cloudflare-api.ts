@@ -643,6 +643,54 @@ export async function fetchZoneDetails(
   }
 }
 
+/**
+ * Looks up a Cloudflare zone by exact root domain name (`GET /zones?name={domain}`).
+ */
+export async function lookupCloudflareZoneByName(
+  apiToken: string,
+  domainName: string
+): Promise<CloudflareZoneAccountDetails | null> {
+  const cleanToken = apiToken.trim();
+  const cleanDomain = domainName
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split('/')[0]
+    ?.replace(/\.+$/, '');
+  if (!cleanToken || !cleanDomain) return null;
+
+  try {
+    const res = await fetch(
+      `${CF_API_BASE}/zones?name=${encodeURIComponent(cleanDomain)}&per_page=10`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${cleanToken}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      }
+    );
+    const payload = (await res.json().catch(() => null)) as CfEnvelope<CfZonePayload[]> | null;
+    if (!res.ok || !payload?.success || !Array.isArray(payload.result)) {
+      return null;
+    }
+    const matched =
+      payload.result.find((z) => (z.name || '').trim().toLowerCase() === cleanDomain) ??
+      payload.result[0];
+    if (!matched?.id) return null;
+    return {
+      id: matched.id,
+      name: (matched.name || '').trim().toLowerCase(),
+      status: matched.status || '',
+      account_id: matched.account?.id?.trim() || null,
+      account_name: matched.account?.name?.trim() || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 interface CfWorkerDomainPayload {
   id: string;
   zone_id: string;
@@ -1133,15 +1181,54 @@ export async function attachWorkerCustomDomain(options: {
     };
   }
 
-  // Clean Remove-Then-Re-Add: delete any existing DNS records for this exact subdomain first
-  if (dnsVerifyToken) {
-    if (options.existingRecordId && !options.existingRecordId.startsWith('wdom:')) {
-      await deleteCloudflareDnsRecord(dnsVerifyToken, cleanZoneId, options.existingRecordId).catch(() => {});
+  // Check if Cloudflare Workers Custom Domain is already bound (e.g. via wrangler deploy custom_domain = true)
+  for (const token of tokenCandidates) {
+    try {
+      const listRes = await fetch(
+        `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/workers/domains?hostname=${encodeURIComponent(cleanHostname)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      const listPayload = (await listRes.json().catch(() => null)) as CfEnvelope<CfWorkerDomainPayload[]> | null;
+      if (listRes.ok && listPayload?.success && Array.isArray(listPayload.result)) {
+        const existingBinding = listPayload.result.find(
+          (d) =>
+            d?.id &&
+            (d.hostname || '').trim().toLowerCase() === cleanHostname &&
+            (d.service || '').trim() === cleanService &&
+            ((d.environment || 'production').trim() || 'production') === cleanEnv
+        );
+        if (existingBinding) {
+          return {
+            ok: true,
+            record_id: `wdom:${cleanAccountId}:${existingBinding.id}`,
+            name: existingBinding.hostname || cleanHostname,
+            content: existingBinding.service || cleanService,
+            proxied: true,
+            updated: true,
+            routing_mode: 'worker_custom_domain',
+          };
+        }
+      }
+    } catch {
+      // Fall through to PUT /workers/domains
     }
-    const existingDns = await queryCloudflareDnsRecordsByName(dnsVerifyToken, cleanZoneId, cleanHostname);
-    for (const rec of existingDns) {
-      await deleteCloudflareDnsRecord(dnsVerifyToken, cleanZoneId, rec.id).catch(() => {});
-    }
+  }
+
+  // Delete any stale raw CNAME record ID (ignore wdom: and kvroute: which are cleaned separately)
+  if (
+    dnsVerifyToken &&
+    options.existingRecordId &&
+    !options.existingRecordId.startsWith('wdom:') &&
+    !options.existingRecordId.startsWith('kvroute:')
+  ) {
+    await deleteCloudflareDnsRecord(dnsVerifyToken, cleanZoneId, options.existingRecordId).catch(() => {});
   }
 
   const endpoint = `${CF_API_BASE}/accounts/${encodeURIComponent(cleanAccountId)}/workers/domains`;
