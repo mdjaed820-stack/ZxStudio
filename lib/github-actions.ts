@@ -42,7 +42,85 @@ function normalizeCallbackUrl(rawUrl: string): string {
   return parsed.toString().replace(/\/+$/, '');
 }
 
-export async function triggerProvisionWorkflow(params: DispatchProvisionParams): Promise<{ ok: boolean; status: number }> {
+export interface DispatchProvisionResult {
+  ok: boolean;
+  status: number;
+  strippedInputs: string[];
+}
+
+export function parseUnexpectedWorkflowInputs(errText: string): string[] {
+  const candidates: string[] = [];
+
+  try {
+    const parsed = JSON.parse(errText) as {
+      message?: unknown;
+      errors?: Array<string | { message?: unknown }>;
+    };
+    if (typeof parsed?.message === 'string') {
+      candidates.push(parsed.message);
+    }
+    if (Array.isArray(parsed?.errors)) {
+      for (const item of parsed.errors) {
+        if (typeof item === 'string') {
+          candidates.push(item);
+        } else if (item && typeof item === 'object' && typeof item.message === 'string') {
+          candidates.push(item.message);
+        }
+      }
+    }
+  } catch {
+    // Non-JSON error body; fall through to raw text parsing
+  }
+
+  candidates.push(errText);
+
+  const found = new Set<string>();
+  const pattern = /Unexpected inputs provided:\s*(\[[\s\S]*?\])/gi;
+
+  for (const text of candidates) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const rawBracketList = (match[1] ?? '').trim();
+      if (!rawBracketList) continue;
+
+      let parsedList: string[] | null = null;
+      for (const attempt of [rawBracketList, rawBracketList.replace(/\\"/g, '"')]) {
+        try {
+          const arr = JSON.parse(attempt);
+          if (Array.isArray(arr)) {
+            parsedList = arr
+              .filter((v): v is string => typeof v === 'string')
+              .map((v) => v.trim())
+              .filter(Boolean);
+            break;
+          }
+        } catch {
+          // Try next normalization or manual split
+        }
+      }
+
+      if (!parsedList) {
+        parsedList = rawBracketList
+          .slice(1, -1)
+          .split(',')
+          .map((part) => part.trim().replace(/^\\?["']|\\?["']$/g, '').trim())
+          .filter(Boolean);
+      }
+
+      for (const key of parsedList) {
+        found.add(key);
+      }
+    }
+    if (found.size > 0) break;
+  }
+
+  return Array.from(found);
+}
+
+export async function triggerProvisionWorkflow(
+  params: DispatchProvisionParams
+): Promise<DispatchProvisionResult> {
   if (!REPO_FORMAT_REGEX.test(params.repo)) {
     throw new Error('Invalid GitHub repository format. Expected owner/repo.');
   }
@@ -98,28 +176,59 @@ export async function triggerProvisionWorkflow(params: DispatchProvisionParams):
     inputs.release_tag = cleanTag;
   }
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${cleanGithubToken}`,
-      'Content-Type': 'application/json',
-      'User-Agent': 'AutoWebDelivery-ControlPanel/1.0',
-      'X-GitHub-Api-Version': '2022-11-28',
-    },
-    body: JSON.stringify({
-      ref: params.ref || 'main',
-      inputs,
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
+  const sendDispatch = (payloadInputs: Record<string, string>) =>
+    fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${cleanGithubToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': 'AutoWebDelivery-ControlPanel/1.0',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      body: JSON.stringify({
+        ref: params.ref || 'main',
+        inputs: payloadInputs,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+  const response = await sendDispatch(inputs);
 
   if (!response.ok) {
     const errText = await response.text().catch(() => 'GitHub dispatch rejected');
+
+    if (response.status === 422) {
+      const unexpectedKeys = parseUnexpectedWorkflowInputs(errText).filter((key) =>
+        Object.prototype.hasOwnProperty.call(inputs, key)
+      );
+
+      if (unexpectedKeys.length > 0) {
+        const retryInputs: Record<string, string> = { ...inputs };
+        for (const key of unexpectedKeys) {
+          delete retryInputs[key];
+        }
+
+        const retryResponse = await sendDispatch(retryInputs);
+        if (retryResponse.ok) {
+          return {
+            ok: true,
+            status: retryResponse.status,
+            strippedInputs: unexpectedKeys,
+          };
+        }
+
+        const retryErrText = await retryResponse.text().catch(() => 'GitHub dispatch retry rejected');
+        throw new Error(
+          `GitHub Actions dispatch retry failed (${retryResponse.status}) after stripping unexpected inputs [${unexpectedKeys.join(', ')}]: ${retryErrText.slice(0, 200)}`
+        );
+      }
+    }
+
     throw new Error(`GitHub Actions dispatch failed (${response.status}): ${errText.slice(0, 200)}`);
   }
 
-  return { ok: true, status: response.status };
+  return { ok: true, status: response.status, strippedInputs: [] };
 }
 
 export interface ApkBuildDispatchInputs {

@@ -7234,9 +7234,10 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       settingsMap.github_default_workflow ||
       'provision.yml';
 
+    let strippedInputs: string[] = [];
     try {
       const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
-      await triggerProvisionWorkflow({
+      const dispatchRes = await triggerProvisionWorkflow({
         githubToken,
         repo: project.github_repo.trim(),
         workflowFile,
@@ -7248,6 +7249,12 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         cloudflareAccountId: cleanDemoCfAccountId,
         d1DatabaseId: existingD1Id,
       });
+      strippedInputs = dispatchRes.strippedInputs;
+      if (strippedInputs.length > 0) {
+        console.warn(
+          `[demo-dispatch] ${demoJobId} (${project.github_repo}/${workflowFile}): GitHub Actions returned 422; stripped unexpected workflow_dispatch inputs [${strippedInputs.join(', ')}] and retried successfully.`
+        );
+      }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'GitHub workflow dispatch rejected.';
       try {
@@ -7281,6 +7288,11 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       );
     }
 
+    const strippedNote =
+      strippedInputs.length > 0
+        ? ` (Stripped unsupported workflow inputs: ${strippedInputs.join(', ')}.)`
+        : '';
+
     return c.json({
       ok: true,
       project_id: project.id,
@@ -7295,9 +7307,10 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       demo_account_label: demoAccount.label,
       demo_account_name: verify.account_name ?? demoAccount.label,
       github_dispatched: true,
+      stripped_inputs: strippedInputs,
       message: brandedSubdomain
-        ? `Dispatched ${workflowFile} on ${project.github_repo}. Branded subdomain ${brandedSubdomain} will be pointed to the live build output URL automatically once provisioning succeeds.`
-        : `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" with unlimited demo builds.`,
+        ? `Dispatched ${workflowFile} on ${project.github_repo}. Branded subdomain ${brandedSubdomain} will be pointed to the live build output URL automatically once provisioning succeeds.${strippedNote}`
+        : `Dispatched ${workflowFile} on ${project.github_repo} targeting Demo Account "${demoAccount.label}" with unlimited demo builds.${strippedNote}`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected error during live demo deployment.';
@@ -11602,8 +11615,9 @@ async function dispatchDeploymentJob(
     'provision.yml';
   const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
 
+  let strippedInputs: string[] = [];
   try {
-    await triggerProvisionWorkflow({
+    const dispatchRes = await triggerProvisionWorkflow({
       githubToken,
       repo: row.github_repo,
       workflowFile,
@@ -11616,9 +11630,25 @@ async function dispatchDeploymentJob(
       d1DatabaseId: existingD1Id,
       releaseTag: selectedReleaseTag,
     });
+    strippedInputs = dispatchRes.strippedInputs;
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'GitHub workflow dispatch rejected.';
     await failDispatch(`GitHub dispatch failed for ${workflowFile} on ${row.github_repo}: ${errMsg}`);
+  }
+
+  if (strippedInputs.length > 0) {
+    await writeLog(
+      c,
+      deploymentId,
+      'warn',
+      'dispatch',
+      `GitHub Actions returned 422 (Unexpected inputs provided) for ${row.github_repo}/${workflowFile}. Stripped unsupported input(s) [${strippedInputs.join(', ')}] and retried workflow_dispatch successfully.`,
+      {
+        stripped_inputs: strippedInputs.join(', '),
+        repo: row.github_repo,
+        workflow: workflowFile,
+      }
+    );
   }
 
   await writeLog(
@@ -11626,9 +11656,9 @@ async function dispatchDeploymentJob(
     deploymentId,
     'info',
     'dispatch',
-    `${reason}: dispatched ${workflowFile}${selectedReleaseTag ? ` (release_tag=${selectedReleaseTag})` : ''} with assigned Cloudflare account "${accountLabel}" credentials (CLOUDFLARE_ACCOUNT_ID + redacted CLOUDFLARE_API_TOKEN) and 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''}.`
+    `${reason}: dispatched ${workflowFile}${selectedReleaseTag ? ` (release_tag=${selectedReleaseTag})` : ''} with assigned Cloudflare account "${accountLabel}" credentials${strippedInputs.length > 0 ? ` (retried without unsupported inputs: ${strippedInputs.join(', ')})` : ' (CLOUDFLARE_ACCOUNT_ID + redacted CLOUDFLARE_API_TOKEN)'} and 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''}.`
   );
-  return { ok: true, status: targetStatus, release_tag: selectedReleaseTag };
+  return { ok: true, status: targetStatus, release_tag: selectedReleaseTag, stripped_inputs: strippedInputs };
 }
 
 // POST /api/admin/deployments/:id/verify-ns — Check NS active & dispatch GitHub Action
