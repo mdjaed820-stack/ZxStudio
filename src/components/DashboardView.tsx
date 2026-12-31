@@ -44,7 +44,7 @@ import {
   type SupportTicketRecord,
   type SystemSettings,
 } from '../../lib/types';
-import type { ActionResult } from '../lib/controlStore';
+import type { ActionResult, ForceSyncKvActionResult } from '../lib/controlStore';
 import {
   AnimatedCounter,
   EmptyStateIllustration,
@@ -78,6 +78,7 @@ interface DashboardViewProps {
   onRemoveCustomDomain: (deploymentId: string) => ActionResult;
   onCompleteRenewal: (deploymentId: string, method?: PaymentMethod) => ActionResult;
   onCheckDomainHealth: (deploymentId: string) => Promise<DomainHealthResult> | DomainHealthResult;
+  onForceSyncKv?: (deploymentId: string) => Promise<ForceSyncKvActionResult>;
   onRequestSiteUpdate?: (deploymentId: string) => Promise<ActionResult>;
   onCreateSupportTicket: (input: {
     deploymentId: string;
@@ -192,6 +193,7 @@ export function DashboardView({
   onRemoveCustomDomain,
   onCompleteRenewal,
   onCheckDomainHealth,
+  onForceSyncKv,
   onRequestSiteUpdate,
   onCreateSupportTicket,
   onNotifyCopy,
@@ -222,6 +224,7 @@ export function DashboardView({
   // Automated Custom Domain & SSL Checker state per host
   const [healthResults, setHealthResults] = useState<Record<string, DomainHealthResult>>({});
   const [checkingDnsIds, setCheckingDnsIds] = useState<Record<string, boolean>>({});
+  const [syncingKvId, setSyncingKvId] = useState<string | null>(null);
   const checkFnRef = useRef(onCheckDomainHealth);
   checkFnRef.current = onCheckDomainHealth;
 
@@ -1118,7 +1121,10 @@ export function DashboardView({
                   )}
 
                   {/* Live Site, Version Check & Owner Setup Link */}
-                  {(dep.status === 'live' || dep.status === 'provisioning' || dep.status === 'updating') && (() => {
+                  {(dep.status === 'live' ||
+                    dep.status === 'provisioning' ||
+                    dep.status === 'updating' ||
+                    (dep.status === 'failed' && Boolean(dep.branded_subdomain))) && (() => {
                     const latestVer = proj?.bundle_version ?? dep.deployed_version ?? '1.0.0';
                     const hasUpdate =
                       dep.status === 'live' &&
@@ -1126,6 +1132,13 @@ export function DashboardView({
                         isUpgradeAvailable(dep.deployed_version, latestVer));
                     const isExpired =
                       dep.expires_at ? Date.now() > Date.parse(dep.expires_at) : false;
+                    const canForceSyncKv = Boolean(
+                      onForceSyncKv &&
+                        (dep.branded_subdomain ||
+                          dep.domain_mode === 'free_subdomain' ||
+                          dep.cf_dns_record_id)
+                    );
+                    const isSyncingKv = syncingKvId === dep.id;
 
                     return (
                     <div className="pt-4 border-t border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1194,6 +1207,26 @@ export function DashboardView({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                        {canForceSyncKv && onForceSyncKv && (
+                          <button
+                            type="button"
+                            disabled={isSyncingKv}
+                            onClick={() => {
+                              setSyncingKvId(dep.id);
+                              void onForceSyncKv(dep.id).finally(() =>
+                                setSyncingKvId((cur) => (cur === dep.id ? null : cur))
+                              );
+                            }}
+                            title="Extract deployed Worker URL from GitHub Actions / Cloudflare and sync ROUTES_KV immediately"
+                            className="awd-press h-10 px-3.5 rounded-xl border border-emerald-400/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-200 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${isSyncingKv ? 'animate-spin' : ''}`}
+                              aria-hidden="true"
+                            />
+                            {isSyncingKv ? 'Syncing KV…' : 'Force Sync KV'}
+                          </button>
+                        )}
                         {hasUpdate && !isExpired && onRequestSiteUpdate && (
                           <button
                             type="button"

@@ -76,6 +76,7 @@ import type {
   CreateManagedDomainInput,
   DeployDemoOptions,
   DeployDemoResult,
+  ForceSyncKvActionResult,
   GithubRepoOption,
   GithubReposResult,
   GithubTestResult,
@@ -280,6 +281,8 @@ interface AdminViewProps {
     cloudflare_dns_api_token?: string;
   }) => Promise<MasterDomainTestResult>;
   onCheckSubdomainDns?: (deploymentId: string) => Promise<SubdomainDnsCheckResult>;
+  onForceSyncKv?: (deploymentId: string) => Promise<ForceSyncKvActionResult>;
+  onForceSyncProjectDemoKv?: (projectId: string) => Promise<ForceSyncKvActionResult>;
   onTestAllApis?: () => Promise<AllApisTestResult>;
   onSaveSettings: (next: SaveSettingsInput) => Promise<ActionResult>;
   onRunCron: () => void;
@@ -406,6 +409,8 @@ export function AdminView({
   onDeleteManagedDomain,
   onTestManagedDomain,
   onCheckSubdomainDns,
+  onForceSyncKv,
+  onForceSyncProjectDemoKv,
   onTestAllApis,
   onSaveSettings,
   onRunCron,
@@ -419,6 +424,8 @@ export function AdminView({
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [orderSearch, setOrderSearch] = useState('');
   const [checkingSubdomainId, setCheckingSubdomainId] = useState<string | null>(null);
+  const [forceSyncingKvId, setForceSyncingKvId] = useState<string | null>(null);
+  const [forceSyncingDemoProjectId, setForceSyncingDemoProjectId] = useState<string | null>(null);
 
   // One-Click Central Update Push state
   const [centralProjectFilter, setCentralProjectFilter] = useState<string>('all');
@@ -1827,6 +1834,34 @@ export function AdminView({
                                     <Activity className="h-3 w-3" aria-hidden="true" />
                                     Check Health
                                   </button>
+                                  {(dep.branded_subdomain ||
+                                    dep.domain_mode === 'free_subdomain' ||
+                                    dep.cf_dns_record_id) &&
+                                    onForceSyncKv && (
+                                      <button
+                                        type="button"
+                                        disabled={forceSyncingKvId === dep.id}
+                                        onClick={() => {
+                                          setForceSyncingKvId(dep.id);
+                                          void onForceSyncKv(dep.id)
+                                            .then((res) => {
+                                              showInlineToast(res.ok ? 'success' : 'error', res.detail);
+                                            })
+                                            .finally(() =>
+                                              setForceSyncingKvId((cur) => (cur === dep.id ? null : cur))
+                                            );
+                                        }}
+                                        title="Extract deployed *.workers.dev URL from GitHub Actions logs / CF API and sync ROUTES_KV immediately"
+                                        aria-label={`Force Sync KV for ${dep.branded_subdomain ?? dep.domain}`}
+                                        className="h-7 px-2 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-60"
+                                      >
+                                        <RefreshCw
+                                          className={`h-3 w-3 ${forceSyncingKvId === dep.id ? 'animate-spin' : ''}`}
+                                          aria-hidden="true"
+                                        />
+                                        {forceSyncingKvId === dep.id ? 'Syncing…' : 'Force Sync KV'}
+                                      </button>
+                                    )}
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -2109,6 +2144,36 @@ export function AdminView({
                                         ? 'Refresh Demo'
                                         : 'Deploy Demo'}
                                   </button>
+                                  {(p.demo_branded_subdomain || demoHref) && onForceSyncProjectDemoKv && (
+                                    <button
+                                      type="button"
+                                      disabled={forceSyncingDemoProjectId === p.id}
+                                      onClick={() => {
+                                        setForceSyncingDemoProjectId(p.id);
+                                        void onForceSyncProjectDemoKv(p.id)
+                                          .then((res) => {
+                                            showInlineToast(res.ok ? 'success' : 'error', res.detail);
+                                          })
+                                          .finally(() =>
+                                            setForceSyncingDemoProjectId((cur) =>
+                                              cur === p.id ? null : cur
+                                            )
+                                          );
+                                      }}
+                                      title="Extract deployed *.workers.dev URL from GitHub Actions logs / CF API and sync demo subdomain to ROUTES_KV"
+                                      className="h-8 px-2.5 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-60"
+                                    >
+                                      <RefreshCw
+                                        className={`h-3.5 w-3.5 ${
+                                          forceSyncingDemoProjectId === p.id ? 'animate-spin' : ''
+                                        }`}
+                                        aria-hidden="true"
+                                      />
+                                      {forceSyncingDemoProjectId === p.id
+                                        ? 'Syncing…'
+                                        : 'Force Sync KV'}
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => {

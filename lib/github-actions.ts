@@ -546,3 +546,354 @@ export async function fetchApkBuildStatus(params: {
   };
 }
 
+export interface WorkflowWorkersUrlLookupResult {
+  ok: boolean;
+  found: boolean;
+  run_id: number | null;
+  status: string | null;
+  conclusion: string | null;
+  html_url: string | null;
+  workers_dev_url: string | null;
+  worker_name: string | null;
+  error?: string;
+}
+
+const ANSI_ESCAPE_REGEX = /\u001b\[[0-9;?]*[ -/]*[@-~]|\x1b\[[0-9;]*[a-zA-Z]/g;
+const WORKERS_DEV_URL_REGEX =
+  /https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.workers\.dev(?![a-z0-9.-])/gi;
+
+const PLACEHOLDER_WORKER_NAMES = new Set([
+  'your-worker',
+  'my-worker',
+  'example-worker',
+  'example',
+  'worker',
+  'placeholder',
+  'real-worker',
+  'demo-worker',
+]);
+
+const PLACEHOLDER_ACCOUNT_SUBDOMAINS = new Set([
+  'your-subdomain',
+  'your-account',
+  'account',
+  'example',
+  'edge-pool',
+  'subdomain',
+]);
+
+export function extractWorkersDevUrlFromText(rawText: string): {
+  workersDevUrl: string | null;
+  workerName: string | null;
+} {
+  if (!rawText) {
+    return { workersDevUrl: null, workerName: null };
+  }
+  const clean = rawText.replace(ANSI_ESCAPE_REGEX, '');
+  let lastValidUrl: string | null = null;
+  let lastWorkerName: string | null = null;
+  WORKERS_DEV_URL_REGEX.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = WORKERS_DEV_URL_REGEX.exec(clean)) !== null) {
+    const workerPart = (match[1] ?? '').trim().toLowerCase();
+    const accountPart = (match[2] ?? '').trim().toLowerCase();
+    if (!workerPart || !accountPart) continue;
+    if (PLACEHOLDER_WORKER_NAMES.has(workerPart)) continue;
+    if (PLACEHOLDER_ACCOUNT_SUBDOMAINS.has(accountPart)) continue;
+
+    lastWorkerName = workerPart;
+    lastValidUrl = `https://${workerPart}.${accountPart}.workers.dev`;
+  }
+
+  return { workersDevUrl: lastValidUrl, workerName: lastWorkerName };
+}
+
+function buildGithubHeaders(token: string): Record<string, string> {
+  return {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'User-Agent': 'ZxStudio-ControlPanel/1.0',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+}
+
+async function fetchGithubJobLogsText(
+  repo: string,
+  jobId: number,
+  headers: Record<string, string>
+): Promise<string | null> {
+  const endpoint = `https://api.github.com/repos/${repo}/actions/jobs/${jobId}/logs`;
+  try {
+    const initialRes = await fetch(endpoint, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (initialRes.status >= 300 && initialRes.status < 400) {
+      const redirectLocation = initialRes.headers.get('location');
+      if (!redirectLocation) return null;
+      // Follow Azure Blob / CDN signed URL without forwarding the GitHub Bearer token
+      const signedRes = await fetch(redirectLocation, {
+        method: 'GET',
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!signedRes.ok) return null;
+      return await signedRes.text();
+    }
+
+    if (initialRes.ok) {
+      return await initialRes.text();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchWorkflowRunAndExtractWorkersUrl(params: {
+  githubToken: string;
+  repo: string;
+  workflowFile?: string | null;
+  ref?: string | null;
+  dispatchedAfterMs?: number;
+  runId?: number | null;
+  extractLogsOnSuccess?: boolean;
+}): Promise<WorkflowWorkersUrlLookupResult> {
+  const cleanRepo = (params.repo ?? '').trim();
+  if (!REPO_FORMAT_REGEX.test(cleanRepo)) {
+    return {
+      ok: false,
+      found: false,
+      run_id: null,
+      status: null,
+      conclusion: null,
+      html_url: null,
+      workers_dev_url: null,
+      worker_name: null,
+      error: 'Invalid GitHub repository format.',
+    };
+  }
+
+  const cleanToken = (params.githubToken ?? '').trim();
+  if (!cleanToken) {
+    return {
+      ok: false,
+      found: false,
+      run_id: null,
+      status: null,
+      conclusion: null,
+      html_url: null,
+      workers_dev_url: null,
+      worker_name: null,
+      error: 'Missing GitHub dispatch token.',
+    };
+  }
+
+  const workflowFile = (params.workflowFile ?? 'provision.yml').trim() || 'provision.yml';
+  const headers = buildGithubHeaders(cleanToken);
+
+  type GhRun = {
+    id: number;
+    status?: string;
+    conclusion?: string | null;
+    html_url?: string;
+    head_branch?: string;
+    created_at?: string;
+    event?: string;
+  };
+
+  let matchedRun: GhRun | null = null;
+
+  try {
+    if (params.runId && Number.isFinite(params.runId) && params.runId > 0) {
+      const res = await fetch(
+        `https://api.github.com/repos/${cleanRepo}/actions/runs/${Math.trunc(params.runId)}`,
+        { method: 'GET', headers, signal: AbortSignal.timeout(8000) }
+      );
+      if (res.ok) {
+        matchedRun = (await res.json()) as GhRun;
+      }
+    } else {
+      const workflowCandidates = Array.from(
+        new Set([workflowFile, 'provision.yml'].filter((w) => WORKFLOW_FILE_REGEX.test(w)))
+      );
+
+      for (const wf of workflowCandidates) {
+        const branchQuery = params.ref?.trim() ? `&branch=${encodeURIComponent(params.ref.trim())}` : '';
+        const runsRes = await fetch(
+          `https://api.github.com/repos/${cleanRepo}/actions/workflows/${encodeURIComponent(wf)}/runs?per_page=10${branchQuery}`,
+          { method: 'GET', headers, signal: AbortSignal.timeout(8000) }
+        );
+        if (!runsRes.ok) continue;
+
+        const payload = (await runsRes.json().catch(() => ({}))) as { workflow_runs?: GhRun[] };
+        const runs = Array.isArray(payload.workflow_runs) ? payload.workflow_runs : [];
+        if (runs.length === 0) continue;
+
+        if (params.dispatchedAfterMs && Number.isFinite(params.dispatchedAfterMs)) {
+          const floorMs = params.dispatchedAfterMs - 20_000;
+          const postDispatch = runs.filter((r) => {
+            const createdMs = r.created_at ? Date.parse(r.created_at) : 0;
+            return Number.isFinite(createdMs) && createdMs >= floorMs;
+          });
+          if (postDispatch.length > 0) {
+            matchedRun =
+              postDispatch.find((r) => r.event === 'workflow_dispatch') ??
+              postDispatch[postDispatch.length - 1] ??
+              postDispatch[0];
+          }
+        } else {
+          matchedRun =
+            runs.find((r) => r.status === 'completed' && r.conclusion === 'success') ??
+            runs[0] ??
+            null;
+        }
+
+        if (matchedRun) break;
+      }
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      found: false,
+      run_id: null,
+      status: null,
+      conclusion: null,
+      html_url: null,
+      workers_dev_url: null,
+      worker_name: null,
+      error: err instanceof Error ? err.message : 'GitHub Actions run lookup failed.',
+    };
+  }
+
+  if (!matchedRun) {
+    return {
+      ok: true,
+      found: false,
+      run_id: null,
+      status: null,
+      conclusion: null,
+      html_url: null,
+      workers_dev_url: null,
+      worker_name: null,
+    };
+  }
+
+  const runStatus = matchedRun.status ?? null;
+  const runConclusion = matchedRun.conclusion ?? null;
+  const shouldExtractLogs =
+    params.extractLogsOnSuccess !== false &&
+    runStatus === 'completed' &&
+    runConclusion === 'success';
+
+  let workersDevUrl: string | null = null;
+  let workerName: string | null = null;
+
+  if (shouldExtractLogs) {
+    try {
+      const jobsRes = await fetch(
+        `https://api.github.com/repos/${cleanRepo}/actions/runs/${matchedRun.id}/jobs?per_page=20`,
+        { method: 'GET', headers, signal: AbortSignal.timeout(8000) }
+      );
+      if (jobsRes.ok) {
+        const jobsPayload = (await jobsRes.json().catch(() => ({}))) as {
+          jobs?: Array<{ id: number; name?: string; status?: string; conclusion?: string | null }>;
+        };
+        const jobs = Array.isArray(jobsPayload.jobs) ? [...jobsPayload.jobs] : [];
+        // Prioritize jobs whose name mentions deploy / provision / worker, scanning newest/deploy jobs first
+        jobs.sort((a, b) => {
+          const score = (name?: string) =>
+            /deploy|worker|provision|publish|edge/i.test(name ?? '') ? 1 : 0;
+          return score(b.name) - score(a.name);
+        });
+
+        for (const job of jobs) {
+          if (!job?.id) continue;
+          const logText = await fetchGithubJobLogsText(cleanRepo, job.id, headers);
+          if (!logText) continue;
+          const extracted = extractWorkersDevUrlFromText(logText);
+          if (extracted.workersDevUrl) {
+            workersDevUrl = extracted.workersDevUrl;
+            workerName = extracted.workerName;
+            break;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal job log extraction failure; caller can still fall back to CF API / stored URL
+    }
+  }
+
+  return {
+    ok: true,
+    found: true,
+    run_id: matchedRun.id,
+    status: runStatus,
+    conclusion: runConclusion,
+    html_url: matchedRun.html_url ?? null,
+    workers_dev_url: workersDevUrl,
+    worker_name: workerName,
+  };
+}
+
+export async function pollWorkflowCompletionAndWorkersUrl(params: {
+  githubToken: string;
+  repo: string;
+  workflowFile?: string | null;
+  ref?: string | null;
+  dispatchedAfterMs: number;
+  initialDelayMs?: number;
+  pollIntervalMs?: number;
+  maxAttempts?: number;
+}): Promise<WorkflowWorkersUrlLookupResult> {
+  const initialDelay = params.initialDelayMs ?? 8000;
+  const pollInterval = params.pollIntervalMs ?? 8000;
+  const maxAttempts = params.maxAttempts ?? 24;
+
+  if (initialDelay > 0) {
+    await new Promise((resolve) => setTimeout(resolve, initialDelay));
+  }
+
+  let trackedRunId: number | null = null;
+  let lastResult: WorkflowWorkersUrlLookupResult = {
+    ok: true,
+    found: false,
+    run_id: null,
+    status: null,
+    conclusion: null,
+    html_url: null,
+    workers_dev_url: null,
+    worker_name: null,
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    lastResult = await fetchWorkflowRunAndExtractWorkersUrl({
+      githubToken: params.githubToken,
+      repo: params.repo,
+      workflowFile: params.workflowFile,
+      ref: params.ref,
+      dispatchedAfterMs: params.dispatchedAfterMs,
+      runId: trackedRunId,
+      extractLogsOnSuccess: true,
+    });
+
+    if (lastResult.found && lastResult.run_id && !trackedRunId) {
+      trackedRunId = lastResult.run_id;
+    }
+
+    if (lastResult.found && lastResult.status === 'completed') {
+      return lastResult;
+    }
+
+    if (attempt < maxAttempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, pollInterval));
+    }
+  }
+
+  return lastResult;
+}
+
+

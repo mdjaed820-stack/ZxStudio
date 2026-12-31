@@ -59,18 +59,18 @@ export function CatalogView({
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch pb-7 sm:pb-9 border-b border-white/[0.08]">
           <div className="lg:col-span-7 flex flex-col justify-between gap-6">
             <div>
-              <p className="font-mono text-xs uppercase tracking-[0.16em] text-indigo-300/90">
+              <p className="font-mono text-xs uppercase tracking-[0.16em] text-indigo-300/90 awd-fade-in-up">
                 Ultra-Fast Global Hosting · Dedicated Private Workspace · Auto SSL
               </p>
-              <h1 className="mt-3 text-3xl sm:text-5xl font-extrabold tracking-tight leading-[1.08] [text-wrap:balance] bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent">
+              <h1 className="mt-3 text-3xl sm:text-5xl font-extrabold tracking-tight leading-[1.08] [text-wrap:balance] bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent awd-fade-in-up awd-delay-1">
                 Managed web platforms launched on your custom domain
               </h1>
-              <p className="mt-4 text-sm sm:text-base text-slate-300/90 leading-relaxed max-w-xl">
+              <p className="mt-4 text-sm sm:text-base text-slate-300/90 leading-relaxed max-w-xl awd-fade-in-up awd-delay-2">
                 Preview every live demo before ordering. Complete instant bKash, Nagad, or Rocket checkout to launch your own dedicated site with automatic SSL, secure cloud media storage, and hands-free updates.
               </p>
             </div>
 
-            <div className="space-y-4">
+            <div className="space-y-4 awd-fade-in-up awd-delay-3">
               <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3">
                 <button
                   type="button"
@@ -123,7 +123,7 @@ export function CatalogView({
           </div>
 
           {/* Right Column: Managed Launch Pipeline Card (Zero Mobile Truncation) */}
-          <aside className="lg:col-span-5 awd-surface rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-5">
+          <aside className="lg:col-span-5 awd-surface rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-5 awd-fade-in-up awd-delay-2">
             <div>
               <div className="flex items-center justify-between gap-3 pb-4 border-b border-white/[0.07]">
                 <div>
@@ -209,7 +209,7 @@ export function CatalogView({
       </ScrollReveal>
 
       {/* Interactive Plan Filter Toolbar (single-row on mobile and desktop) */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 awd-fade-in-up awd-delay-3">
         <div
           role="group"
           aria-label="Filter web packages by plan"
@@ -323,11 +323,16 @@ export function CatalogView({
             const displayVersionTag = selectedVersion
               ? selectedVersion.release_tag
               : `v${project.bundle_version}`;
+            const staggerClass =
+              idx < 2
+                ? `awd-fade-in-up ${idx === 0 ? 'awd-delay-3' : 'awd-delay-4'}`
+                : '';
             return (
               <ScrollReveal
                 key={project.id}
                 immediate={idx < 2}
-                delayMs={idx < 2 ? idx * 70 : (idx % 2) * 80}
+                delayMs={idx < 2 ? 0 : (idx % 2) * 80}
+                className={staggerClass}
               >
                 <article className="group h-full awd-surface-interactive rounded-2xl overflow-hidden flex flex-col justify-between">
                   <div>

@@ -280,6 +280,16 @@ export interface SubdomainDnsCheckResult {
   detail: string;
 }
 
+export interface ForceSyncKvActionResult {
+  ok: boolean;
+  branded_subdomain?: string | null;
+  workers_dev_url?: string | null;
+  live_url?: string | null;
+  kv_http_status?: number | null;
+  subdomain_dns_status?: SubdomainDnsStatus | null;
+  detail: string;
+}
+
 export function useControlStore() {
   const [state, setState] = useState<ControlPanelState>(createCleanInitialState);
   const [notice, setNotice] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -5147,6 +5157,199 @@ export function useControlStore() {
     [showNotice]
   );
 
+  const forceSyncKv = useCallback(
+    async (
+      deploymentId: string,
+      actor: 'admin' | 'buyer' = 'admin'
+    ): Promise<ForceSyncKvActionResult> => {
+      const endpoint =
+        actor === 'buyer'
+          ? `/api/buyer/deployments/${encodeURIComponent(deploymentId)}/force-sync-kv`
+          : `/api/admin/deployments/${encodeURIComponent(deploymentId)}/force-sync-kv`;
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({}),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          const msg = 'Force Sync KV API is unavailable in offline preview.';
+          showNotice('error', msg);
+          return { ok: false, detail: msg };
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          status?: number;
+          branded_subdomain?: string | null;
+          workers_dev_url?: string | null;
+          live_url?: string | null;
+          cf_dns_record_id?: string | null;
+          managed_domain_id?: string | null;
+          subdomain_dns_status?: SubdomainDnsStatus | null;
+          subdomain_dns_error?: string | null;
+          ssl_detail?: string | null;
+          kv_http_status?: number | null;
+          github_run_url?: string | null;
+          detail?: string;
+          error?: string;
+        };
+
+        const detail = data.detail ?? data.error ?? 'Completed ROUTES_KV sync check.';
+        if (!res.ok || !data.ok) {
+          if (data.workers_dev_url || data.subdomain_dns_status) {
+            setState((prev) => ({
+              ...prev,
+              deployments: prev.deployments.map((d) =>
+                d.id === deploymentId
+                  ? {
+                      ...d,
+                      workers_dev_url: data.workers_dev_url ?? d.workers_dev_url,
+                      subdomain_dns_status: data.subdomain_dns_status ?? d.subdomain_dns_status,
+                      subdomain_dns_error: data.error ?? detail,
+                      ssl_detail: detail,
+                      github_run_url: data.github_run_url ?? d.github_run_url,
+                    }
+                  : d
+              ),
+            }));
+          }
+          showNotice(res.status === 409 ? 'info' : 'error', detail);
+          return {
+            ok: false,
+            branded_subdomain: data.branded_subdomain,
+            workers_dev_url: data.workers_dev_url,
+            kv_http_status: data.kv_http_status ?? null,
+            subdomain_dns_status: data.subdomain_dns_status ?? null,
+            detail,
+          };
+        }
+
+        setState((prev) => ({
+          ...prev,
+          deployments: prev.deployments.map((d) =>
+            d.id === deploymentId
+              ? {
+                  ...d,
+                  status:
+                    d.status === 'provisioning' ||
+                    d.status === 'updating' ||
+                    d.status === 'awaiting_ns' ||
+                    d.status === 'failed'
+                      ? 'live'
+                      : d.status,
+                  branded_subdomain: data.branded_subdomain ?? d.branded_subdomain,
+                  workers_dev_url: data.workers_dev_url ?? d.workers_dev_url,
+                  live_url: data.live_url ?? d.live_url,
+                  cf_dns_record_id: data.cf_dns_record_id ?? d.cf_dns_record_id,
+                  managed_domain_id: data.managed_domain_id ?? d.managed_domain_id,
+                  subdomain_dns_status: data.subdomain_dns_status ?? 'live_ssl_active',
+                  subdomain_dns_error: data.subdomain_dns_error ?? null,
+                  ssl_detail: data.ssl_detail ?? detail,
+                  github_run_url: data.github_run_url ?? d.github_run_url,
+                  last_error: null,
+                  updated_at: new Date().toISOString(),
+                }
+              : d
+          ),
+        }));
+
+        showNotice('success', detail);
+        return {
+          ok: true,
+          branded_subdomain: data.branded_subdomain,
+          workers_dev_url: data.workers_dev_url,
+          live_url: data.live_url,
+          kv_http_status: data.kv_http_status ?? 200,
+          subdomain_dns_status: data.subdomain_dns_status ?? 'live_ssl_active',
+          detail,
+        };
+      } catch {
+        const msg = 'Network error while syncing subdomain route to ROUTES_KV.';
+        showNotice('error', msg);
+        return { ok: false, detail: msg };
+      }
+    },
+    [showNotice]
+  );
+
+  const forceSyncProjectDemoKv = useCallback(
+    async (projectId: string): Promise<ForceSyncKvActionResult> => {
+      try {
+        const res = await fetch(
+          `/api/admin/projects/${encodeURIComponent(projectId)}/force-sync-kv`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({}),
+          }
+        );
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          const msg = 'Demo Force Sync KV API is unavailable in offline preview.';
+          showNotice('error', msg);
+          return { ok: false, detail: msg };
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          branded_subdomain?: string | null;
+          workers_dev_url?: string | null;
+          live_url?: string | null;
+          subdomain_dns_status?: SubdomainDnsStatus | null;
+          subdomain_dns_error?: string | null;
+          kv_http_status?: number | null;
+          detail?: string;
+          error?: string;
+        };
+        const detail = data.detail ?? data.error ?? 'Completed demo ROUTES_KV sync.';
+        if (!res.ok || !data.ok) {
+          showNotice(res.status === 409 ? 'info' : 'error', detail);
+          return { ok: false, detail };
+        }
+
+        setState((prev) => ({
+          ...prev,
+          projects: prev.projects.map((p) =>
+            p.id === projectId
+              ? {
+                  ...p,
+                  demo_url: data.live_url ?? p.demo_url,
+                  demo_branded_subdomain: data.branded_subdomain ?? p.demo_branded_subdomain,
+                  demo_workers_dev_url: data.workers_dev_url ?? p.demo_workers_dev_url,
+                  demo_dns_status: data.subdomain_dns_status ?? 'live_ssl_active',
+                  demo_dns_error: data.subdomain_dns_error ?? null,
+                }
+              : p
+          ),
+        }));
+
+        showNotice('success', detail);
+        return {
+          ok: true,
+          branded_subdomain: data.branded_subdomain,
+          workers_dev_url: data.workers_dev_url,
+          live_url: data.live_url,
+          kv_http_status: data.kv_http_status ?? 200,
+          subdomain_dns_status: data.subdomain_dns_status ?? 'live_ssl_active',
+          detail,
+        };
+      } catch {
+        const msg = 'Network error while syncing demo subdomain route to ROUTES_KV.';
+        showNotice('error', msg);
+        return { ok: false, detail: msg };
+      }
+    },
+    [showNotice]
+  );
+
   const testAllAdminApis = useCallback(async (): Promise<AllApisTestResult> => {
     try {
       const res = await fetch('/api/admin/test-all-apis', {
@@ -5365,6 +5568,8 @@ export function useControlStore() {
     deleteManagedDomain,
     testManagedDomainConnection,
     checkSubdomainDns,
+    forceSyncKv,
+    forceSyncProjectDemoKv,
     testAllAdminApis,
     saveSettings,
     runCronMaintenance,

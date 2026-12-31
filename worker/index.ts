@@ -46,9 +46,12 @@ import {
 } from '../lib/crypto';
 import {
   fetchApkBuildStatus,
+  fetchWorkflowRunAndExtractWorkersUrl,
   isValidGithubRepoSlug,
+  pollWorkflowCompletionAndWorkersUrl,
   triggerApkBuildWorkflow,
   triggerProvisionWorkflow,
+  type WorkflowWorkersUrlLookupResult,
 } from '../lib/github-actions';
 import {
   createTakaPulseCheckout,
@@ -2250,6 +2253,823 @@ async function resolveWorkerTokenForAccountId(
   } catch {
     return null;
   }
+}
+
+export interface ForceSyncKvResult {
+  ok: boolean;
+  status: number;
+  deployment_id: string;
+  is_demo?: boolean;
+  project_id?: string;
+  branded_subdomain?: string | null;
+  workers_dev_url?: string | null;
+  live_url?: string | null;
+  cf_dns_record_id?: string | null;
+  managed_domain_id?: string | null;
+  subdomain_dns_status?: SubdomainDnsStatus | null;
+  subdomain_dns_error?: string | null;
+  ssl_detail?: string | null;
+  kv_synced?: boolean;
+  kv_http_status?: number | null;
+  routing_mode?: string | null;
+  github_run_url?: string | null;
+  source?: string | null;
+  detail?: string;
+  error?: string;
+}
+
+async function resolveCfAccountRuntimeForDeployment(
+  env: HonoAppEnv['Bindings'],
+  cfAccountRef: string | null | undefined
+): Promise<{
+  cfAccountIdRaw: string | null;
+  rawWorkerTok: string | null;
+  accountSubdomain: string | null;
+}> {
+  const cleanRef = (cfAccountRef ?? '').trim();
+  if (!cleanRef || !env.MASTER_DB) {
+    return { cfAccountIdRaw: null, rawWorkerTok: null, accountSubdomain: null };
+  }
+
+  const cfAcct = await env.MASTER_DB.prepare(
+    `SELECT id, cf_account_id, api_token_enc, account_subdomain
+     FROM cf_accounts WHERE id = ?1 OR cf_account_id = ?1 LIMIT 1`
+  )
+    .bind(cleanRef)
+    .first<{
+      id: string;
+      cf_account_id: string;
+      api_token_enc: string;
+      account_subdomain: string | null;
+    }>();
+
+  if (!cfAcct) {
+    return { cfAccountIdRaw: null, rawWorkerTok: null, accountSubdomain: null };
+  }
+
+  let rawWorkerTok: string | null = null;
+  try {
+    const encSecret = await resolveEncryptionSecret(env);
+    rawWorkerTok = (await decryptToken(cfAcct.api_token_enc, encSecret)).trim() || null;
+  } catch {
+    rawWorkerTok = null;
+  }
+
+  let accountSubdomain = cfAcct.account_subdomain;
+  if (!accountSubdomain && rawWorkerTok && cfAcct.cf_account_id) {
+    const fetchedSub = await fetchAccountWorkersSubdomain(rawWorkerTok, cfAcct.cf_account_id).catch(
+      () => null
+    );
+    if (fetchedSub) {
+      accountSubdomain = fetchedSub;
+      await env.MASTER_DB.prepare(
+        `UPDATE cf_accounts SET account_subdomain = ?1, updated_at = ?2 WHERE id = ?3`
+      )
+        .bind(fetchedSub, nowIso(), cfAcct.id)
+        .run()
+        .catch(() => {});
+    }
+  }
+
+  return {
+    cfAccountIdRaw: cfAcct.cf_account_id,
+    rawWorkerTok,
+    accountSubdomain,
+  };
+}
+
+async function resolveTargetSubdomainFromCandidates(
+  env: HonoAppEnv['Bindings'],
+  candidates: Array<string | null | undefined>
+): Promise<string | null> {
+  const protectedRoots = await getProtectedManagedRootNames(env);
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const normalized = normalizeKvSubdomainKey(candidate);
+    if (!normalized) continue;
+    const hostCheck = validateHostAgainstProtectedRoots(normalized, protectedRoots);
+    if (hostCheck.valid && hostCheck.matchedManagedRoot) {
+      return hostCheck.normalized;
+    }
+  }
+  return null;
+}
+
+async function resolveDeploymentWorkersDevHost(options: {
+  overrideUrl?: string | null;
+  githubLogUrl?: string | null;
+  storedWorkersDevUrl?: string | null;
+  projectDemoUrl?: string | null;
+  forbiddenHost?: string | null;
+  cfAccountId?: string | null;
+  workerApiToken?: string | null;
+  workerNames: Array<string | null | undefined>;
+  fallbackAccountSubdomain?: string | null;
+  allowSubdomainFallbackOnSuccess?: boolean;
+}): Promise<{ host: string | null; source: string | null }> {
+  const forbiddenClean = normalizeKvSubdomainKey(options.forbiddenHost);
+
+  const overrideClean = extractCleanOutputHostname(
+    options.overrideUrl,
+    forbiddenClean || options.forbiddenHost
+  );
+  if (overrideClean) {
+    return { host: overrideClean, source: 'override_url' };
+  }
+
+  const ghClean = extractCleanOutputHostname(
+    options.githubLogUrl,
+    forbiddenClean || options.forbiddenHost
+  );
+  if (ghClean) {
+    return { host: ghClean, source: 'github_logs' };
+  }
+
+  const storedClean = extractCleanOutputHostname(
+    options.storedWorkersDevUrl,
+    forbiddenClean || options.forbiddenHost
+  );
+  if (storedClean && !storedClean.includes('.edge-pool.workers.dev')) {
+    return { host: storedClean, source: 'stored_workers_dev' };
+  }
+
+  const cleanToken = (options.workerApiToken ?? '').trim();
+  const cleanAccountId = (options.cfAccountId ?? '').trim();
+  const uniqueNames = Array.from(
+    new Set(
+      options.workerNames
+        .map((n) => (n ?? '').trim().toLowerCase())
+        .filter((n) => Boolean(n) && /^[a-z0-9-]+$/.test(n))
+    )
+  );
+
+  if (cleanAccountId && (cleanToken || options.allowSubdomainFallbackOnSuccess)) {
+    for (const candidateName of uniqueNames) {
+      const fromCf = await resolveWorkerOutputHostnameFromCloudflare(
+        cleanToken,
+        cleanAccountId,
+        candidateName,
+        {
+          fallbackAccountSubdomain: options.fallbackAccountSubdomain,
+          allowSubdomainFallbackOnSuccess: options.allowSubdomainFallbackOnSuccess,
+        }
+      );
+      if (fromCf && fromCf !== forbiddenClean) {
+        return { host: fromCf, source: 'cloudflare_api' };
+      }
+    }
+  }
+
+  if (options.projectDemoUrl && /\.workers\.dev/i.test(options.projectDemoUrl)) {
+    const projectDemoClean = extractCleanOutputHostname(
+      options.projectDemoUrl,
+      forbiddenClean || options.forbiddenHost
+    );
+    if (projectDemoClean && !projectDemoClean.includes('.edge-pool.workers.dev')) {
+      return { host: projectDemoClean, source: 'project_demo_url' };
+    }
+  }
+
+  return { host: null, source: null };
+}
+
+async function syncDemoDeploymentFromGithubOrFallback(
+  env: HonoAppEnv['Bindings'],
+  demoId: string,
+  options?: {
+    dispatchedAfterMs?: number;
+    pollUntilComplete?: boolean;
+    overrideWorkersDevUrl?: string | null;
+  }
+): Promise<ForceSyncKvResult> {
+  await ensureSchema(env.MASTER_DB);
+  await ensureManagedDomainsRouterColumns(env.MASTER_DB);
+
+  const demoJob = await env.MASTER_DB.prepare(
+    `SELECT d.id, d.project_id, d.status, d.cf_account_id, d.client_worker_name, d.workers_dev_url,
+            d.branded_subdomain, d.cf_dns_record_id, d.managed_domain_id, d.custom_domain,
+            d.subdomain_dns_status, d.subdomain_dns_error,
+            p.slug AS project_slug, p.github_repo, p.github_workflow, p.github_ref, p.demo_url AS project_demo_url
+     FROM demo_deployments d
+     JOIN catalog_projects p ON p.id = d.project_id
+     WHERE d.id = ?1 LIMIT 1`
+  )
+    .bind(demoId)
+    .first<{
+      id: string;
+      project_id: string;
+      status: string;
+      cf_account_id: string | null;
+      client_worker_name: string | null;
+      workers_dev_url: string;
+      branded_subdomain: string | null;
+      cf_dns_record_id: string | null;
+      managed_domain_id: string | null;
+      custom_domain: string | null;
+      subdomain_dns_status: SubdomainDnsStatus | null;
+      subdomain_dns_error: string | null;
+      project_slug: string | null;
+      github_repo: string | null;
+      github_workflow: string | null;
+      github_ref: string | null;
+      project_demo_url: string | null;
+    }>();
+
+  if (!demoJob) {
+    return { ok: false, status: 404, deployment_id: demoId, is_demo: true, error: 'Demo deployment not found.' };
+  }
+
+  const settingsMap = await readSettingsMap(env.MASTER_DB);
+  const githubToken = await resolveGithubDispatchToken(env, settingsMap);
+  const workflowFile =
+    (demoJob.github_workflow && demoJob.github_workflow.trim()) ||
+    settingsMap.github_default_workflow ||
+    'provision.yml';
+
+  let ghLookup: WorkflowWorkersUrlLookupResult | null = null;
+  if (githubToken && demoJob.github_repo) {
+    ghLookup = options?.pollUntilComplete
+      ? await pollWorkflowCompletionAndWorkersUrl({
+          githubToken,
+          repo: demoJob.github_repo,
+          workflowFile,
+          ref: demoJob.github_ref || 'main',
+          dispatchedAfterMs: options.dispatchedAfterMs ?? Date.now(),
+        })
+      : !options?.overrideWorkersDevUrl
+        ? await fetchWorkflowRunAndExtractWorkersUrl({
+            githubToken,
+            repo: demoJob.github_repo,
+            workflowFile,
+            ref: demoJob.github_ref || 'main',
+            dispatchedAfterMs: options?.dispatchedAfterMs,
+            extractLogsOnSuccess: true,
+          })
+        : null;
+  }
+
+  const ts = nowIso();
+  if (
+    options?.pollUntilComplete &&
+    ghLookup?.found &&
+    ghLookup.status === 'completed' &&
+    ghLookup.conclusion &&
+    ghLookup.conclusion !== 'success'
+  ) {
+    const failMsg = `GitHub Actions workflow ${workflowFile} finished with conclusion "${ghLookup.conclusion}". Skipped ROUTES_KV sync.`;
+    await env.MASTER_DB.prepare(
+      `UPDATE demo_deployments
+       SET status = 'failed',
+           last_error = ?1,
+           subdomain_dns_status = CASE WHEN branded_subdomain IS NOT NULL THEN 'dns_error' ELSE subdomain_dns_status END,
+           subdomain_dns_error = CASE WHEN branded_subdomain IS NOT NULL THEN ?1 ELSE subdomain_dns_error END,
+           job_token_hash = NULL,
+           updated_at = ?2
+       WHERE id = ?3`
+    )
+      .bind(failMsg.slice(0, 500), ts, demoJob.id)
+      .run();
+
+    return {
+      ok: false,
+      status: 400,
+      deployment_id: demoJob.id,
+      is_demo: true,
+      project_id: demoJob.project_id,
+      github_run_url: ghLookup.html_url,
+      error: failMsg,
+    };
+  }
+
+  const { cfAccountIdRaw, rawWorkerTok, accountSubdomain } =
+    await resolveCfAccountRuntimeForDeployment(env, demoJob.cf_account_id);
+
+  const targetDemoSubdomain = await resolveTargetSubdomainFromCandidates(env, [
+    demoJob.branded_subdomain,
+    demoJob.custom_domain,
+  ]);
+
+  const repoBasename = demoJob.github_repo?.split('/')[1]?.trim().toLowerCase() || '';
+  const ghSucceeded = Boolean(
+    ghLookup?.found && ghLookup.status === 'completed' && ghLookup.conclusion === 'success'
+  );
+
+  const { host: capturedOutputHost, source } = await resolveDeploymentWorkersDevHost({
+    overrideUrl: options?.overrideWorkersDevUrl,
+    githubLogUrl: ghLookup?.workers_dev_url,
+    storedWorkersDevUrl: demoJob.workers_dev_url,
+    projectDemoUrl: demoJob.project_demo_url,
+    forbiddenHost: targetDemoSubdomain || demoJob.custom_domain,
+    cfAccountId: cfAccountIdRaw,
+    workerApiToken: rawWorkerTok,
+    workerNames: [
+      ghLookup?.worker_name,
+      demoJob.client_worker_name,
+      repoBasename ? `${repoBasename}-edge-api` : null,
+      repoBasename,
+      demoJob.project_slug,
+    ],
+    fallbackAccountSubdomain: accountSubdomain,
+    allowSubdomainFallbackOnSuccess: ghSucceeded || demoJob.status === 'live',
+  });
+
+  if (!targetDemoSubdomain) {
+    return {
+      ok: false,
+      status: 400,
+      deployment_id: demoJob.id,
+      is_demo: true,
+      project_id: demoJob.project_id,
+      workers_dev_url: capturedOutputHost ? `https://${capturedOutputHost}` : null,
+      github_run_url: ghLookup?.html_url ?? null,
+      error: 'No managed demo subdomain (e.g. *.jahid.one) is attached to this demo deployment.',
+    };
+  }
+
+  if (!capturedOutputHost) {
+    const errMsg =
+      ghLookup?.found && ghLookup.status !== 'completed'
+        ? `GitHub Actions run is still ${ghLookup.status}; Worker output URL (*.workers.dev) is not ready yet.`
+        : 'Could not extract a live https://*.workers.dev URL from GitHub Actions job logs or Cloudflare Workers API.';
+    return {
+      ok: false,
+      status: ghLookup?.found && ghLookup.status !== 'completed' ? 409 : 400,
+      deployment_id: demoJob.id,
+      is_demo: true,
+      project_id: demoJob.project_id,
+      branded_subdomain: targetDemoSubdomain,
+      github_run_url: ghLookup?.html_url ?? null,
+      error: errMsg,
+    };
+  }
+
+  const resolvedWorkerUrl = `https://${capturedOutputHost}`;
+  const derivedWorkerName =
+    ghLookup?.worker_name ||
+    demoJob.client_worker_name ||
+    (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : '');
+
+  const subRes = await provisionAutomatedBrandedSubdomain(env, {
+    purpose: 'demo',
+    exactFqdn: targetDemoSubdomain,
+    managedDomainId: demoJob.managed_domain_id,
+    targetUrlOrHost: capturedOutputHost,
+    requireLiveOutputTarget: true,
+    existingRecordId: demoJob.cf_dns_record_id,
+    workerAccountId: cfAccountIdRaw,
+    workerApiToken: rawWorkerTok,
+    workerName: derivedWorkerName || null,
+    comment: `ZxStudio auto KV sync demo (${demoJob.project_id})`,
+    skipPurposeCheck: true,
+  });
+
+  const kvHttpStatus = subRes.kv_http_status ?? null;
+  if (!subRes.ok || !subRes.record_id) {
+    const errMsg = subRes.error ?? 'Failed to sync demo subdomain to Cloudflare ROUTES_KV.';
+    await env.MASTER_DB.prepare(
+      `UPDATE demo_deployments
+       SET workers_dev_url = COALESCE(NULLIF(?1, ''), workers_dev_url),
+           subdomain_dns_status = 'dns_error',
+           subdomain_dns_error = ?2,
+           updated_at = ?3
+       WHERE id = ?4`
+    )
+      .bind(resolvedWorkerUrl, errMsg.slice(0, 500), ts, demoJob.id)
+      .run();
+
+    return {
+      ok: false,
+      status: 400,
+      deployment_id: demoJob.id,
+      is_demo: true,
+      project_id: demoJob.project_id,
+      branded_subdomain: targetDemoSubdomain,
+      workers_dev_url: resolvedWorkerUrl,
+      subdomain_dns_status: 'dns_error',
+      subdomain_dns_error: errMsg,
+      kv_synced: false,
+      kv_http_status: kvHttpStatus,
+      github_run_url: ghLookup?.html_url ?? null,
+      source,
+      error: errMsg,
+    };
+  }
+
+  const httpTag = kvHttpStatus ? ` [HTTP ${kvHttpStatus}]` : '';
+  const syncMsg =
+    subRes.routing_mode === 'router_kv'
+      ? `Synced to ROUTES_KV${httpTag}: ${targetDemoSubdomain} -> ${resolvedWorkerUrl}`
+      : `Synced demo ${targetDemoSubdomain} -> ${resolvedWorkerUrl} (${subRes.routing_mode ?? 'dns'})`;
+  const finalDemoUrl = `https://${targetDemoSubdomain}`;
+
+  await env.MASTER_DB.batch([
+    env.MASTER_DB.prepare(
+      `UPDATE demo_deployments
+       SET status = 'live',
+           client_worker_name = COALESCE(?1, client_worker_name),
+           workers_dev_url = ?2,
+           branded_subdomain = ?3,
+           cf_dns_record_id = ?4,
+           managed_domain_id = ?5,
+           subdomain_dns_status = ?6,
+           subdomain_dns_error = ?7,
+           job_token_hash = NULL,
+           last_error = NULL,
+           updated_at = ?8
+       WHERE id = ?9`
+    ).bind(
+      derivedWorkerName || null,
+      resolvedWorkerUrl,
+      targetDemoSubdomain,
+      subRes.record_id,
+      subRes.managed_domain_id,
+      subRes.dns_status,
+      subRes.warning ?? null,
+      ts,
+      demoJob.id
+    ),
+    env.MASTER_DB.prepare(
+      `UPDATE catalog_projects SET demo_url = ?1, updated_at = ?2 WHERE id = ?3`
+    ).bind(finalDemoUrl, ts, demoJob.project_id),
+  ]);
+
+  console.log(`[auto-kv-sync] ${demoJob.id}: ${syncMsg} (source=${source ?? 'unknown'})`);
+
+  return {
+    ok: true,
+    status: 200,
+    deployment_id: demoJob.id,
+    is_demo: true,
+    project_id: demoJob.project_id,
+    branded_subdomain: targetDemoSubdomain,
+    workers_dev_url: resolvedWorkerUrl,
+    live_url: finalDemoUrl,
+    cf_dns_record_id: subRes.record_id,
+    managed_domain_id: subRes.managed_domain_id,
+    subdomain_dns_status: subRes.dns_status,
+    subdomain_dns_error: subRes.warning ?? null,
+    ssl_detail: syncMsg,
+    kv_synced: subRes.routing_mode === 'router_kv',
+    kv_http_status: kvHttpStatus,
+    routing_mode: subRes.routing_mode ?? null,
+    github_run_url: ghLookup?.html_url ?? null,
+    source,
+    detail: syncMsg,
+  };
+}
+
+async function syncDeploymentFromGithubOrFallback(
+  env: HonoAppEnv['Bindings'],
+  deploymentId: string,
+  options?: {
+    dispatchedAfterMs?: number;
+    pollUntilComplete?: boolean;
+    overrideWorkersDevUrl?: string | null;
+  }
+): Promise<ForceSyncKvResult> {
+  if (deploymentId.startsWith('demo_')) {
+    return syncDemoDeploymentFromGithubOrFallback(env, deploymentId, options);
+  }
+
+  await ensureSchema(env.MASTER_DB);
+  await ensureManagedDomainsRouterColumns(env.MASTER_DB);
+
+  const dep = await env.MASTER_DB.prepare(
+    `SELECT d.id, d.project_id, d.status, d.cf_account_id, d.client_worker_name, d.workers_dev_url, d.live_url,
+            d.domain_normalized, d.buyer_domain, d.branded_subdomain, d.cf_dns_record_id, d.managed_domain_id,
+            d.subdomain_dns_status, d.subdomain_dns_error, d.ssl_detail, d.domain_mode, d.github_run_url,
+            p.slug AS project_slug, p.github_repo, p.github_workflow, p.github_ref, p.demo_url AS project_demo_url
+     FROM deployments d
+     LEFT JOIN catalog_projects p ON p.id = d.project_id
+     WHERE d.id = ?1 LIMIT 1`
+  )
+    .bind(deploymentId)
+    .first<{
+      id: string;
+      project_id: string;
+      status: string;
+      cf_account_id: string | null;
+      client_worker_name: string | null;
+      workers_dev_url: string | null;
+      live_url: string | null;
+      domain_normalized: string;
+      buyer_domain: string | null;
+      branded_subdomain: string | null;
+      cf_dns_record_id: string | null;
+      managed_domain_id: string | null;
+      subdomain_dns_status: SubdomainDnsStatus | null;
+      subdomain_dns_error: string | null;
+      ssl_detail: string | null;
+      domain_mode: DomainMode | null;
+      github_run_url: string | null;
+      project_slug: string | null;
+      github_repo: string | null;
+      github_workflow: string | null;
+      github_ref: string | null;
+      project_demo_url: string | null;
+    }>();
+
+  if (!dep) {
+    return { ok: false, status: 404, deployment_id: deploymentId, error: 'Deployment not found.' };
+  }
+
+  const settingsMap = await readSettingsMap(env.MASTER_DB);
+  const githubToken = await resolveGithubDispatchToken(env, settingsMap);
+  const workflowFile =
+    (dep.github_workflow && dep.github_workflow.trim()) ||
+    settingsMap.github_default_workflow ||
+    'provision.yml';
+
+  let ghLookup: WorkflowWorkersUrlLookupResult | null = null;
+  if (githubToken && dep.github_repo) {
+    ghLookup = options?.pollUntilComplete
+      ? await pollWorkflowCompletionAndWorkersUrl({
+          githubToken,
+          repo: dep.github_repo,
+          workflowFile,
+          ref: dep.github_ref || 'main',
+          dispatchedAfterMs: options.dispatchedAfterMs ?? Date.now(),
+        })
+      : !options?.overrideWorkersDevUrl
+        ? await fetchWorkflowRunAndExtractWorkersUrl({
+            githubToken,
+            repo: dep.github_repo,
+            workflowFile,
+            ref: dep.github_ref || 'main',
+            dispatchedAfterMs: options?.dispatchedAfterMs,
+            extractLogsOnSuccess: true,
+          })
+        : null;
+  }
+
+  const ts = nowIso();
+  if (
+    options?.pollUntilComplete &&
+    ghLookup?.found &&
+    ghLookup.status === 'completed' &&
+    ghLookup.conclusion &&
+    ghLookup.conclusion !== 'success'
+  ) {
+    const failMsg = `GitHub Actions workflow ${workflowFile} finished with conclusion "${ghLookup.conclusion}". Skipped ROUTES_KV sync.`;
+    await env.MASTER_DB.prepare(
+      `UPDATE deployments
+       SET status = 'failed',
+           last_error = ?1,
+           subdomain_dns_status = CASE WHEN branded_subdomain IS NOT NULL THEN 'dns_error' ELSE subdomain_dns_status END,
+           subdomain_dns_error = CASE WHEN branded_subdomain IS NOT NULL THEN ?1 ELSE subdomain_dns_error END,
+           ssl_detail = CASE WHEN branded_subdomain IS NOT NULL THEN ?1 ELSE ssl_detail END,
+           github_run_url = COALESCE(?2, github_run_url),
+           job_token_hash = NULL,
+           updated_at = ?3
+       WHERE id = ?4`
+    )
+      .bind(failMsg.slice(0, 500), ghLookup.html_url, ts, dep.id)
+      .run();
+
+    await writeLog(env, dep.id, 'error', 'deploy', failMsg, {
+      github_run_url: ghLookup.html_url,
+      conclusion: ghLookup.conclusion,
+    });
+    return {
+      ok: false,
+      status: 400,
+      deployment_id: dep.id,
+      project_id: dep.project_id,
+      github_run_url: ghLookup.html_url,
+      error: failMsg,
+    };
+  }
+
+  const { cfAccountIdRaw, rawWorkerTok, accountSubdomain } =
+    await resolveCfAccountRuntimeForDeployment(env, dep.cf_account_id);
+
+  const targetSubdomainFqdn = await resolveTargetSubdomainFromCandidates(env, [
+    dep.branded_subdomain,
+    dep.buyer_domain,
+    dep.domain_normalized,
+  ]);
+
+  const repoBasename = dep.github_repo?.split('/')[1]?.trim().toLowerCase() || '';
+  const defaultWorkerName = `site-${dep.id.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
+  const ghSucceeded = Boolean(
+    ghLookup?.found && ghLookup.status === 'completed' && ghLookup.conclusion === 'success'
+  );
+
+  const { host: capturedOutputHost, source } = await resolveDeploymentWorkersDevHost({
+    overrideUrl: options?.overrideWorkersDevUrl,
+    githubLogUrl: ghLookup?.workers_dev_url,
+    storedWorkersDevUrl: dep.workers_dev_url,
+    projectDemoUrl: dep.project_demo_url,
+    forbiddenHost: targetSubdomainFqdn || dep.buyer_domain || dep.domain_normalized,
+    cfAccountId: cfAccountIdRaw,
+    workerApiToken: rawWorkerTok,
+    workerNames: [
+      ghLookup?.worker_name,
+      dep.client_worker_name,
+      defaultWorkerName,
+      repoBasename ? `${repoBasename}-edge-api` : null,
+      repoBasename,
+      dep.project_slug,
+    ],
+    fallbackAccountSubdomain: accountSubdomain,
+    allowSubdomainFallbackOnSuccess: ghSucceeded || dep.status === 'live',
+  });
+
+  if (!targetSubdomainFqdn) {
+    if (ghSucceeded && capturedOutputHost) {
+      const nextWorkersDevUrl = `https://${capturedOutputHost}`;
+      const nextLiveUrl = dep.live_url || nextWorkersDevUrl;
+      await env.MASTER_DB.prepare(
+        `UPDATE deployments
+         SET status = CASE WHEN status IN ('provisioning', 'updating') THEN 'live' ELSE status END,
+             workers_dev_url = ?1,
+             live_url = COALESCE(NULLIF(live_url, ''), ?2),
+             github_run_url = COALESCE(?3, github_run_url),
+             update_available = 0,
+             last_error = NULL,
+             updated_at = ?4
+         WHERE id = ?5`
+      )
+        .bind(nextWorkersDevUrl, nextLiveUrl, ghLookup?.html_url ?? null, ts, dep.id)
+        .run();
+    }
+    return {
+      ok: false,
+      status: 400,
+      deployment_id: dep.id,
+      project_id: dep.project_id,
+      workers_dev_url: capturedOutputHost ? `https://${capturedOutputHost}` : dep.workers_dev_url,
+      github_run_url: ghLookup?.html_url ?? dep.github_run_url,
+      source,
+      error: 'No managed subdomain (e.g. *.jahid.one) is attached to this deployment for ROUTES_KV routing.',
+    };
+  }
+
+  if (!capturedOutputHost) {
+    const errMsg =
+      ghLookup?.found && ghLookup.status !== 'completed'
+        ? `GitHub Actions run is still ${ghLookup.status}; waiting for live https://*.workers.dev output URL.`
+        : 'Could not resolve live https://*.workers.dev Worker URL from GitHub Actions job logs, deployment state, or Cloudflare Workers API.';
+    return {
+      ok: false,
+      status: ghLookup?.found && ghLookup.status !== 'completed' ? 409 : 400,
+      deployment_id: dep.id,
+      project_id: dep.project_id,
+      branded_subdomain: targetSubdomainFqdn,
+      github_run_url: ghLookup?.html_url ?? dep.github_run_url,
+      error: errMsg,
+    };
+  }
+
+  const nextWorkersDevUrl = `https://${capturedOutputHost}`;
+  const derivedWorkerName =
+    ghLookup?.worker_name ||
+    dep.client_worker_name ||
+    (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : defaultWorkerName);
+
+  const subRes = await provisionAutomatedBrandedSubdomain(env, {
+    purpose: 'reseller',
+    exactFqdn: targetSubdomainFqdn,
+    managedDomainId: dep.managed_domain_id,
+    targetUrlOrHost: capturedOutputHost,
+    requireLiveOutputTarget: true,
+    existingRecordId: dep.cf_dns_record_id,
+    workerAccountId: cfAccountIdRaw,
+    workerApiToken: rawWorkerTok,
+    workerName: derivedWorkerName || null,
+    comment: `ZxStudio auto KV sync (${dep.id})`,
+    excludeDeploymentId: dep.id,
+    skipPurposeCheck: true,
+  });
+
+  const kvHttpStatus = subRes.kv_http_status ?? null;
+  if (!subRes.ok || !subRes.record_id) {
+    const errMsg = subRes.error ?? 'Failed to sync route to Cloudflare ROUTES_KV.';
+    await env.MASTER_DB.prepare(
+      `UPDATE deployments
+       SET workers_dev_url = ?1,
+           subdomain_dns_status = 'dns_error',
+           subdomain_dns_error = ?2,
+           ssl_detail = ?2,
+           github_run_url = COALESCE(?3, github_run_url),
+           updated_at = ?4
+       WHERE id = ?5`
+    )
+      .bind(nextWorkersDevUrl, errMsg.slice(0, 500), ghLookup?.html_url ?? null, ts, dep.id)
+      .run();
+
+    await writeLog(env, dep.id, 'error', 'dns', errMsg, {
+      kv_http_status: kvHttpStatus,
+      kv_key: targetSubdomainFqdn,
+      kv_value: nextWorkersDevUrl,
+      source: source ?? null,
+    });
+
+    return {
+      ok: false,
+      status: 400,
+      deployment_id: dep.id,
+      project_id: dep.project_id,
+      branded_subdomain: targetSubdomainFqdn,
+      workers_dev_url: nextWorkersDevUrl,
+      subdomain_dns_status: 'dns_error',
+      subdomain_dns_error: errMsg,
+      ssl_detail: errMsg,
+      kv_synced: false,
+      kv_http_status: kvHttpStatus,
+      github_run_url: ghLookup?.html_url ?? dep.github_run_url,
+      source,
+      error: errMsg,
+    };
+  }
+
+  const httpTag = kvHttpStatus ? ` [HTTP ${kvHttpStatus}]` : '';
+  const syncMsg =
+    subRes.routing_mode === 'router_kv'
+      ? `Synced to ROUTES_KV${httpTag}: ${targetSubdomainFqdn} -> ${nextWorkersDevUrl}`
+      : `Synced ${targetSubdomainFqdn} -> ${nextWorkersDevUrl} (${subRes.routing_mode ?? 'dns'})`;
+
+  const safeLiveUrl = `https://${targetSubdomainFqdn}`;
+  const nextStatus = ['provisioning', 'updating', 'awaiting_ns', 'failed'].includes(dep.status)
+    ? 'live'
+    : dep.status;
+
+  await env.MASTER_DB.prepare(
+    `UPDATE deployments
+     SET status = ?1,
+         client_worker_name = COALESCE(?2, client_worker_name),
+         workers_dev_url = ?3,
+         live_url = ?4,
+         branded_subdomain = ?5,
+         cf_dns_record_id = ?6,
+         managed_domain_id = ?7,
+         subdomain_dns_status = ?8,
+         subdomain_dns_error = ?9,
+         ssl_detail = ?10,
+         github_run_url = COALESCE(?11, github_run_url),
+         job_token_hash = NULL,
+         update_available = 0,
+         last_error = NULL,
+         updated_at = ?12
+     WHERE id = ?13`
+  )
+    .bind(
+      nextStatus,
+      derivedWorkerName || null,
+      nextWorkersDevUrl,
+      safeLiveUrl,
+      targetSubdomainFqdn,
+      subRes.record_id,
+      subRes.managed_domain_id,
+      subRes.dns_status,
+      subRes.warning ?? null,
+      syncMsg.slice(0, 500),
+      ghLookup?.html_url ?? null,
+      ts,
+      dep.id
+    )
+    .run();
+
+  await writeLog(env, dep.id, subRes.warning ? 'warn' : 'success', 'dns', syncMsg, {
+    kv_http_status: kvHttpStatus,
+    kv_key: targetSubdomainFqdn,
+    kv_value: nextWorkersDevUrl,
+    routing_mode: subRes.routing_mode ?? null,
+    source: source ?? null,
+  });
+
+  if (dep.status === 'provisioning' || dep.status === 'updating') {
+    await writeLog(
+      env,
+      dep.id,
+      'success',
+      'deploy',
+      `GitHub Actions build verified (${source ?? 'auto'}). Site live at ${safeLiveUrl}.`
+    );
+  }
+
+  console.log(`[auto-kv-sync] ${dep.id}: ${syncMsg} (source=${source ?? 'unknown'})`);
+
+  return {
+    ok: true,
+    status: 200,
+    deployment_id: dep.id,
+    project_id: dep.project_id,
+    branded_subdomain: targetSubdomainFqdn,
+    workers_dev_url: nextWorkersDevUrl,
+    live_url: safeLiveUrl,
+    cf_dns_record_id: subRes.record_id,
+    managed_domain_id: subRes.managed_domain_id,
+    subdomain_dns_status: subRes.dns_status,
+    subdomain_dns_error: subRes.warning ?? null,
+    ssl_detail: syncMsg,
+    kv_synced: subRes.routing_mode === 'router_kv',
+    kv_http_status: kvHttpStatus,
+    routing_mode: subRes.routing_mode ?? null,
+    github_run_url: ghLookup?.html_url ?? dep.github_run_url,
+    source,
+    detail: syncMsg,
+  };
 }
 
 /**
@@ -6025,6 +6845,35 @@ app.post('/api/buyer/deployments/:id/renew', verifyBuyerAuth, async (c: AppConte
   });
 });
 
+// POST /api/buyer/deployments/:id/force-sync-kv & /api/orders/:id/force-sync-kv — 1-click buyer KV route sync
+async function handleBuyerForceSyncKv(c: AppContext) {
+  const user = c.get('user')!;
+  const deploymentId = (c.req.param('id') ?? '').trim();
+  if (!deploymentId) return c.json({ error: 'Order ID is required.' }, 400);
+
+  const owned = await c.env.MASTER_DB.prepare(
+    `SELECT id FROM deployments WHERE id = ?1 AND buyer_id = ?2 LIMIT 1`
+  )
+    .bind(deploymentId, user.id)
+    .first<{ id: string }>();
+
+  if (!owned) return c.json({ error: 'Order not found.' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as { workers_dev_url?: string };
+  const result = await syncDeploymentFromGithubOrFallback(c.env, deploymentId, {
+    pollUntilComplete: false,
+    overrideWorkersDevUrl: body.workers_dev_url ?? null,
+  });
+
+  if (!result.ok) {
+    return c.json(result, result.status as 400 | 404 | 409 | 500);
+  }
+  return c.json(result);
+}
+
+app.post('/api/buyer/deployments/:id/force-sync-kv', verifyBuyerAuth, handleBuyerForceSyncKv);
+app.post('/api/orders/:id/force-sync-kv', verifyBuyerAuth, handleBuyerForceSyncKv);
+
 // GET /api/buyer/deployments/:id/dns-health — Human-friendly domain connection status (zero infra jargon)
 app.get('/api/buyer/deployments/:id/dns-health', verifyBuyerAuth, async (c: AppContext) => {
   const user = c.get('user')!;
@@ -7257,6 +8106,7 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       'provision.yml';
 
     let strippedInputs: string[] = [];
+    const dispatchStartedMs = Date.now();
     try {
       const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
       const dispatchRes = await triggerProvisionWorkflow({
@@ -7276,6 +8126,21 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         console.warn(
           `[demo-dispatch] ${demoJobId} (${project.github_repo}/${workflowFile}): GitHub Actions returned 422; stripped unexpected workflow_dispatch inputs [${strippedInputs.join(', ')}] and retried successfully.`
         );
+      }
+      try {
+        c.executionCtx?.waitUntil(
+          syncDemoDeploymentFromGithubOrFallback(c.env, demoJobId, {
+            dispatchedAfterMs: dispatchStartedMs,
+            pollUntilComplete: true,
+          }).catch((pollErr) => {
+            console.warn(
+              `[demo-auto-sync] ${demoJobId}: background GitHub polling failed:`,
+              pollErr instanceof Error ? pollErr.message : pollErr
+            );
+          })
+        );
+      } catch {
+        // Non-Worker request contexts do not expose ExecutionContext
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'GitHub workflow dispatch rejected.';
@@ -8691,6 +9556,50 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
     ssl_detail: check.detail,
     detail: check.detail,
   });
+});
+
+// POST /api/admin/deployments/:id/force-sync-kv — 1-click admin Force Sync to Cloudflare ROUTES_KV (extracts GitHub log URL or uses stored/CF Worker URL)
+app.post('/api/admin/deployments/:id/force-sync-kv', verifyAdminAuth, async (c: AppContext) => {
+  const id = (c.req.param('id') ?? '').trim();
+  if (!id) return c.json({ error: 'Deployment ID is required.' }, 400);
+
+  const body = (await c.req.json().catch(() => ({}))) as { workers_dev_url?: string };
+  const result = await syncDeploymentFromGithubOrFallback(c.env, id, {
+    pollUntilComplete: false,
+    overrideWorkersDevUrl: body.workers_dev_url ?? null,
+  });
+
+  if (!result.ok) {
+    return c.json(result, result.status as 400 | 404 | 409 | 500);
+  }
+  return c.json(result);
+});
+
+// POST /api/admin/projects/:id/force-sync-kv — 1-click admin Force Sync KV for a project's latest Demo build
+app.post('/api/admin/projects/:id/force-sync-kv', verifyAdminAuth, async (c: AppContext) => {
+  const projectId = (c.req.param('id') ?? '').trim();
+  if (!projectId) return c.json({ error: 'Project ID is required.' }, 400);
+
+  const latestDemo = await c.env.MASTER_DB.prepare(
+    `SELECT id FROM demo_deployments WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1`
+  )
+    .bind(projectId)
+    .first<{ id: string }>();
+
+  if (!latestDemo) {
+    return c.json({ ok: false, error: 'No demo deployment found for this project yet. Deploy Demo first.' }, 404);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as { workers_dev_url?: string };
+  const result = await syncDemoDeploymentFromGithubOrFallback(c.env, latestDemo.id, {
+    pollUntilComplete: false,
+    overrideWorkersDevUrl: body.workers_dev_url ?? null,
+  });
+
+  if (!result.ok) {
+    return c.json(result, result.status as 400 | 404 | 409 | 500);
+  }
+  return c.json(result);
 });
 
 // PATCH /api/admin/settings — Save Site Branding, GitHub Integration, Support Links, optional site_url override & encrypted credentials
@@ -11636,6 +12545,7 @@ async function dispatchDeploymentJob(
     settingsMap.github_default_workflow ||
     'provision.yml';
   const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
+  const dispatchStartedMs = Date.now();
 
   let strippedInputs: string[] = [];
   try {
@@ -11680,6 +12590,23 @@ async function dispatchDeploymentJob(
     'dispatch',
     `${reason}: dispatched ${workflowFile}${selectedReleaseTag ? ` (release_tag=${selectedReleaseTag})` : ''} with assigned Cloudflare account "${accountLabel}" credentials${strippedInputs.length > 0 ? ` (retried without unsupported inputs: ${strippedInputs.join(', ')})` : ' (CLOUDFLARE_ACCOUNT_ID + redacted CLOUDFLARE_API_TOKEN)'} and 1-time SHA-256 hashed job_token${existingD1Id ? ` (preserving D1 ${existingD1Id})` : ''}.`
   );
+
+  try {
+    c.executionCtx?.waitUntil(
+      syncDeploymentFromGithubOrFallback(c.env, deploymentId, {
+        dispatchedAfterMs: dispatchStartedMs,
+        pollUntilComplete: true,
+      }).catch((pollErr) => {
+        console.warn(
+          `[auto-kv-sync] ${deploymentId}: background GitHub polling failed:`,
+          pollErr instanceof Error ? pollErr.message : pollErr
+        );
+      })
+    );
+  } catch {
+    // Non-Worker request contexts do not expose ExecutionContext
+  }
+
   return { ok: true, status: targetStatus, release_tag: selectedReleaseTag, stripped_inputs: strippedInputs };
 }
 
@@ -13528,6 +14455,43 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
       } catch {
         // Non-fatal single deployment DNS cleanup failure
       }
+    }
+    // Task 5: Catch-up auto-sync for provisioning/updating deployments & demos (or live routes missing KV)
+    try {
+      const staleIso = new Date(Date.now() - 45_000).toISOString();
+      const pendingDeps = await env.MASTER_DB.prepare(
+        `SELECT id FROM deployments
+         WHERE status IN ('provisioning', 'updating')
+           AND updated_at <= ?1
+         ORDER BY updated_at ASC
+         LIMIT 8`
+      )
+        .bind(staleIso)
+        .all<{ id: string }>();
+
+      for (const row of pendingDeps.results) {
+        await syncDeploymentFromGithubOrFallback(env, row.id, {
+          pollUntilComplete: false,
+        }).catch(() => {});
+      }
+
+      const pendingDemos = await env.MASTER_DB.prepare(
+        `SELECT id FROM demo_deployments
+         WHERE status = 'provisioning'
+           AND updated_at <= ?1
+         ORDER BY updated_at ASC
+         LIMIT 5`
+      )
+        .bind(staleIso)
+        .all<{ id: string }>();
+
+      for (const row of pendingDemos.results) {
+        await syncDemoDeploymentFromGithubOrFallback(env, row.id, {
+          pollUntilComplete: false,
+        }).catch(() => {});
+      }
+    } catch {
+      // Non-fatal catch-up sync error
     }
   } catch {
     // Non-fatal subdomain cleanup task error

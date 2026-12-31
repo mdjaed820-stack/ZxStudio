@@ -237,6 +237,7 @@ export default function App() {
             onRemoveCustomDomain={(id) => store.removeCustomDomain(id, 'buyer')}
             onCompleteRenewal={store.completeTakaPulseRenewal}
             onCheckDomainHealth={store.checkDomainHealth}
+            onForceSyncKv={(id) => store.forceSyncKv(id, 'buyer')}
             onRequestSiteUpdate={(id) => store.pushUpdateToDeployment(id, 'client')}
             onCreateSupportTicket={store.createSupportTicket}
             onNotifyCopy={(label) => store.showNotice('success', `Copied ${label} to clipboard.`)}
@@ -418,6 +419,8 @@ export default function App() {
             onSaveMasterDomain={store.saveMasterDomain}
             onTestMasterDomain={store.testMasterDomainConnection}
             onCheckSubdomainDns={store.checkSubdomainDns}
+            onForceSyncKv={(id) => store.forceSyncKv(id, 'admin')}
+            onForceSyncProjectDemoKv={store.forceSyncProjectDemoKv}
             onTestAllApis={store.testAllAdminApis}
             onSaveSettings={store.saveSettings}
             onRunCron={store.runCronMaintenance}

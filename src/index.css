@@ -214,11 +214,38 @@
   transform: translate3d(0, 0, 0);
 }
 
+/* Subtle initial-load staggered fade-in animation (compositor-only) */
+@keyframes awdFadeInUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.awd-fade-in-up {
+  animation: awdFadeInUp 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: opacity, transform;
+}
+
+.awd-delay-1 { animation-delay: 70ms; }
+.awd-delay-2 { animation-delay: 140ms; }
+.awd-delay-3 { animation-delay: 210ms; }
+.awd-delay-4 { animation-delay: 280ms; }
+.awd-delay-5 { animation-delay: 350ms; }
+.awd-delay-6 { animation-delay: 420ms; }
+.awd-delay-7 { animation-delay: 490ms; }
+.awd-delay-8 { animation-delay: 560ms; }
+
 @media (prefers-reduced-motion: reduce) {
   .awd-bg-grid,
   .awd-orb-a,
   .awd-orb-b,
-  .awd-top-beam {
+  .awd-top-beam,
+  .awd-fade-in-up {
     animation: none !important;
   }
 
