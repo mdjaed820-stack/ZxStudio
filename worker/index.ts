@@ -11749,7 +11749,7 @@ app.post('/api/admin/deployments/:id/resume', verifyAdminAuth, async (c: AppCont
  * so it cannot be replayed, decrypts the pool Cloudflare API token in memory, and returns ONLY
  * the minimal credentials required for this single deployment.
  */
-app.post('/api/internal/deploy-context', async (c: AppContext) => {
+async function handleDeployContext(c: AppContext) {
   const toHostname = (raw: string | null | undefined): string => {
     const trimmed = (raw ?? '').trim();
     if (!trimmed) return '';
@@ -12171,14 +12171,17 @@ app.post('/api/internal/deploy-context', async (c: AppContext) => {
     const message = err instanceof Error ? err.message : 'Unexpected server error.';
     return c.json({ error: `Failed to resolve deploy context: ${message}` }, 500);
   }
-});
+}
+
+app.post('/api/internal/deploy-context', handleDeployContext);
+app.post('/api/internal/deploy-context/', handleDeployContext);
 
 /**
- * POST /api/internal/deploy-complete
+ * POST /api/internal/deploy-complete (and root CALLBACK_URL / standard callback aliases)
  * Callback executed by GitHub Actions at the end of provisioning (success or failure).
  * Verified using the same SHA-256 `job_token` that was issued for the job.
  */
-app.post('/api/internal/deploy-complete', async (c: AppContext) => {
+async function handleDeployComplete(c: AppContext) {
   try {
     if (!c.env.MASTER_DB) {
       return c.json({ error: 'MASTER_DB binding is missing.' }, 500);
@@ -12215,18 +12218,46 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
     };
 
     const deploymentId = (body.deployment_id ?? '').trim();
-    const jobToken = (body.job_token ?? c.req.header('X-Job-Token') ?? '').trim();
+    const authHeader = (c.req.header('Authorization') ?? '').trim();
+    const bearerJobToken = /^Bearer\s+/i.test(authHeader)
+      ? authHeader.replace(/^Bearer\s+/i, '').trim()
+      : '';
+    const jobToken = (
+      body.job_token ??
+      c.req.header('X-Job-Token') ??
+      bearerJobToken ??
+      ''
+    ).trim();
 
     if (!deploymentId || !jobToken) {
       return c.json({ error: 'deployment_id and job_token are required.' }, 400);
     }
 
+    const callbackCandidateUrls = [
+      body.workers_dev_url,
+      body.worker_url,
+      body.output_url,
+      body.deployment_url,
+      body.target_url,
+      body.deployed_url,
+      body.workers_url,
+      body.worker_origin,
+      body.origin_url,
+      body.url,
+      body.live_url,
+    ];
+
     const providedHash = await sha256Hex(jobToken);
     const normalizedStatus = (body.status ?? '').trim().toLowerCase();
+    const hasOutputUrl = callbackCandidateUrls.some(
+      (candidate) => typeof candidate === 'string' && candidate.trim().length > 0
+    );
     const isSucceeded =
       typeof body.success === 'boolean'
         ? body.success
-        : normalizedStatus === 'live' || normalizedStatus === 'success';
+        : normalizedStatus
+          ? ['live', 'success', 'succeeded', 'completed', 'ok', 'deployed'].includes(normalizedStatus)
+          : !body.error && !body.error_message && hasOutputUrl;
 
     const resolvedD1Id =
       (body.d1_database_id ?? body.client_d1_id ?? '').trim() || null;
@@ -12244,20 +12275,6 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
     )
       .trim()
       .slice(0, 500);
-
-    const callbackCandidateUrls = [
-      body.workers_dev_url,
-      body.worker_url,
-      body.output_url,
-      body.deployment_url,
-      body.target_url,
-      body.deployed_url,
-      body.workers_url,
-      body.worker_origin,
-      body.origin_url,
-      body.url,
-      body.live_url,
-    ];
 
     if (deploymentId.startsWith('demo_')) {
       const demoJob = await c.env.MASTER_DB.prepare(
@@ -12764,7 +12781,26 @@ app.post('/api/internal/deploy-complete', async (c: AppContext) => {
     const message = err instanceof Error ? err.message : 'Unexpected server error.';
     return c.json({ error: `Failed to process deploy completion: ${message}` }, 500);
   }
-});
+}
+
+const DEPLOY_CALLBACK_ROUTES = [
+  '/',
+  '/api/internal/deploy-complete',
+  '/api/internal/deploy-complete/',
+  '/api/provision/callback',
+  '/api/provision/callback/',
+  '/api/webhooks/github-actions',
+  '/api/webhooks/github-actions/',
+  '/api/deploy-complete',
+  '/api/deploy-complete/',
+  '/api/callback',
+  '/api/callback/',
+] as const;
+
+for (const routePath of DEPLOY_CALLBACK_ROUTES) {
+  app.post(routePath, handleDeployComplete);
+  app.put(routePath, handleDeployComplete);
+}
 
 // ===========================================================================
 // SECURE APK BUILD BRIDGE (TakaPulse -> ZxStudio -> GitHub Actions build-apk.yml)
