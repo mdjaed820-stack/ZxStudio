@@ -1374,11 +1374,13 @@ export interface AutoProductDetailsResult {
   tagline: string;
   description: string;
   features: string[];
+  who_its_for: string[];
+  whats_included: string[];
 }
 
 function humanizeProductTitle(rawName?: string | null, rawRepo?: string | null): string {
   const repoLeaf = (rawRepo ?? '').split('/').pop()?.trim() ?? '';
-  const candidate = (rawName ?? '').trim() || repoLeaf || 'Managed App';
+  const candidate = (rawName ?? '').trim() || repoLeaf || 'Ready App';
   return candidate
     .replace(/[-_]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -1396,147 +1398,216 @@ export function buildAutoProductDetails(input: {
   const repoLeaf = (input.github_repo ?? '').split('/').pop() ?? '';
   const haystack = `${input.name ?? ''} ${input.slug ?? ''} ${repoLeaf}`.toLowerCase();
   const displayName = humanizeProductTitle(input.name, input.github_repo);
-  const hostingFeature =
+  const linkFeature =
     input.domain_mode === 'free_subdomain'
-      ? `Free instant subdomain (*.${root}) with Auto SSL`
-      : `Custom domain or free *.${root} subdomain with Auto SSL`;
+      ? `Free instant *.${root} web link included`
+      : `Works with your own domain or free *.${root} link`;
+
+  const baseIncluded = [
+    'Ready-to-use website or bot — hosted and managed for you',
+    input.domain_mode === 'free_subdomain'
+      ? `Free instant *.${root} web link (no extra domain cost)`
+      : `Free *.${root} link or easy connection for your own domain`,
+    'Private data storage & automatic security lock (HTTPS)',
+    'Automatic updates & zero server maintenance',
+  ];
 
   if (/tele[-_\s]?group|group[-_\s]?bot|tg[-_\s]?group/.test(haystack)) {
     return {
-      tagline: 'Automated Telegram group moderation, welcome flows & member management bot',
+      tagline: 'Manage Telegram groups automatically with welcome messages & spam protection.',
       description:
-        `${displayName} is a managed Telegram group automation and moderation bot with an integrated web control panel. It automates smart welcome greetings with custom media and inline CTA buttons, anti-spam and flood filtering, scheduled group broadcasts, admin role permissions, and member activity analytics with isolated database storage.`,
+        `${displayName} helps you run busy Telegram groups effortlessly from a simple web dashboard. Greet new members automatically, block spam links and floods, schedule group announcements, and keep track of member activity in one private place.`,
       features: [
-        'Custom welcome intro cards, rules & inline CTA buttons',
-        'Anti-spam, link filtering & automated flood protection',
-        'Scheduled announcements, triggers & admin command logs',
-        hostingFeature,
+        'Custom welcome cards, group rules & clickable buttons',
+        'Automatic spam, link blocking & flood protection',
+        'Scheduled group announcements & admin controls',
+        linkFeature,
       ],
+      who_its_for: [
+        'Telegram community owners & group moderators',
+        'Online course, crypto, or gaming communities',
+        'Businesses running customer support groups',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   if (/topup[-_\s]?buzz|topup|recharge/.test(haystack)) {
     return {
-      tagline: 'Automated game credit, diamond & digital top-up storefront',
+      tagline: 'Sell game top-ups, diamonds & gift cards online with automated checkout.',
       description:
-        `${displayName} is a complete digital top-up and game credit storefront engineered for instant local and crypto payments. Buyers browse game/app top-up packages, complete checkout via bKash, Nagad, Rocket, or USDT, and receive automated order fulfillment with live order tracking, reseller rate tiers, and an isolated store admin dashboard.`,
+        `${displayName} gives you a complete ready-made store to sell game credits, diamonds, vouchers, and mobile top-ups. Customers can browse packages, pay easily with bKash, Nagad, Rocket, or USDT, and track their orders live while you manage prices and profits from your dashboard.`,
       features: [
-        'Game credits, vouchers & mobile top-up SKU catalog',
-        'Instant bKash, Nagad, Rocket & USDT checkout integration',
-        'Live order queue, reseller pricing & profit analytics',
-        hostingFeature,
+        'Clean game credit, diamond & digital voucher storefront',
+        'Built-in bKash, Nagad, Rocket & USDT checkout',
+        'Live order queue, reseller pricing & profit summary',
+        linkFeature,
       ],
+      who_its_for: [
+        'Game top-up & diamond shop owners',
+        'Digital voucher & gift card sellers',
+        'Entrepreneurs launching a fast recharge business',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   if (/telesync|sync[-_\s]?cloud/.test(haystack)) {
     return {
-      tagline: 'Telegram-backed cloud storage, file indexing & instant streaming portal',
+      tagline: 'Turn Telegram channels into a fast personal cloud drive & media library.',
       description:
-        `${displayName} turns Telegram bots and private channels into an organized edge cloud drive and fast media streaming portal. Upload, index, and categorize files with shareable expiring download links, folder permissions, search filtering, and a responsive web workspace backed by isolated D1 metadata.`,
+        `${displayName} turns your Telegram bots and private channels into an organized online drive and media player. Upload, organize into folders, search files in seconds, and share clean download or streaming links with expiry controls.`,
       features: [
-        'Unlimited Telegram channel & bot file indexing',
-        'Fast edge streaming & shareable download links',
-        'Folder hierarchy, search & access-token protection',
-        hostingFeature,
+        'Organize files from Telegram channels into neat folders',
+        'Fast online video & audio streaming with share links',
+        'Instant search & private access controls',
+        linkFeature,
       ],
+      who_its_for: [
+        'Content creators & media communities',
+        'Teams sharing large videos, files & archives',
+        'Anyone wanting a simple personal file portal',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   if (/televault|vault|passdesk/.test(haystack)) {
     return {
-      tagline: 'Encrypted digital vault, license key delivery & private file locker',
+      tagline: 'Store and deliver license keys, digital files & private accounts safely.',
       description:
-        `${displayName} is a secure digital asset vault and automated delivery system built on Cloudflare Workers and D1. Safely store license keys, private bundles, credentials, and digital downloads with verified buyer authentication, one-time access links, and instant Telegram delivery alerts.`,
+        `${displayName} is a private digital locker and automated delivery system. Safely store software license keys, digital downloads, and VIP access items, then deliver them automatically via one-time links with instant Telegram alerts.`,
       features: [
-        'Encrypted license key, account & digital asset vault',
-        'One-time buyer unlock links & expiry protection',
-        'Telegram bot notifications & automated stock alerts',
-        hostingFeature,
+        'Safe storage for license keys, accounts & digital files',
+        'One-time unlock links that protect against sharing',
+        'Instant Telegram notifications & low-stock alerts',
+        linkFeature,
       ],
+      who_its_for: [
+        'Software, script & license key sellers',
+        'Digital product creators selling private downloads',
+        'Shops needing safe, instant digital delivery',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   if (/teleshop|tele[-_\s]?shop/.test(haystack)) {
     return {
-      tagline: 'Telegram Mini App & web storefront for digital goods and subscriptions',
+      tagline: 'Sell digital products & subscriptions inside Telegram and on the web.',
       description:
-        `${displayName} is an all-in-one Telegram-integrated e-commerce storefront and Mini App for selling digital products, subscriptions, and services. It includes catalog and stock management, instant mobile wallet & crypto payments, automated Telegram receipt notifications, and a private merchant dashboard.`,
+        `${displayName} gives you both a Telegram Mini App and a full web shop for selling digital products, subscriptions, and services. Manage your product catalog, accept mobile wallet or crypto payments, and send instant order receipts automatically.`,
       features: [
-        'Telegram Mini App + responsive web storefront',
-        'Automated digital stock & subscription delivery',
-        'Mobile wallet, TrxID & crypto checkout workflows',
-        hostingFeature,
+        'Works inside Telegram Mini App and any web browser',
+        'Automatic digital product & subscription delivery',
+        'Easy bKash, Nagad, Rocket & crypto checkout',
+        linkFeature,
       ],
+      who_its_for: [
+        'Digital store owners selling directly to Telegram users',
+        'Subscription & membership sellers',
+        'Small online shops wanting instant checkout',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   if (/tg[-_\s]?task|task[-_\s]?bot/.test(haystack)) {
     return {
-      tagline: 'Telegram micro-task, referral reward & campaign automation bot',
+      tagline: 'Run Telegram micro-tasks, referral rewards & community growth campaigns.',
       description:
-        `${displayName} automates paid micro-tasks, Telegram channel/group join verification, multi-level referral rewards, and user payout requests directly inside Telegram alongside a web admin dashboard. Built for community growth campaigns, airdrop tasks, and reward portals.`,
+        `${displayName} automates simple user tasks, verifies Telegram channel or group joins, tracks friend referrals, and manages user reward balances from one easy admin dashboard.`,
       features: [
-        'Real-time Telegram channel & group join verification',
-        'Referral tracking, task quotas & user reward wallet',
-        'Admin payout approval queue & anti-abuse checks',
-        hostingFeature,
+        'Automatic Telegram channel & group join verification',
+        'Built-in referral tracking & user reward wallet',
+        'Simple payout approval queue & anti-cheat checks',
+        linkFeature,
       ],
+      who_its_for: [
+        'Marketers growing Telegram channels & groups',
+        'Airdrop, giveaway & referral campaign organizers',
+        'Community builders rewarding active members',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   if (/takapulse|pay|gateway|wallet|checkout/.test(haystack)) {
     return {
-      tagline: 'Automated payment gateway, TrxID verification & merchant checkout hub',
+      tagline: 'Accept mobile wallet & crypto payments with automatic verification.',
       description:
-        `${displayName} is a dedicated payment collection and merchant checkout platform supporting mobile wallets (bKash, Nagad, Rocket) and crypto payouts. Includes instant webhook verification, merchant API keys, invoice links, and a real-time transaction audit dashboard.`,
+        `${displayName} is your own branded payment collection and checkout hub supporting bKash, Nagad, Rocket, and crypto. Create payment links, automatically verify transactions, and view every payment in a clean live dashboard.`,
       features: [
-        'Hosted checkout pages with instant webhook callbacks',
-        'Mobile wallet SMS/TrxID matching & merchant API keys',
-        'Real-time settlement ledger & anti-duplicate checks',
-        hostingFeature,
+        'Clean branded checkout pages for your customers',
+        'Automatic mobile wallet & Transaction ID verification',
+        'Live payment history & duplicate-payment protection',
+        linkFeature,
       ],
+      who_its_for: [
+        'Online merchants & digital shop owners',
+        'Freelancers & service agencies collecting payments',
+        'Multi-store brands needing one central checkout',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   if (/smm|boost/.test(haystack)) {
     return {
-      tagline: 'Automated social media growth & SMM reseller service panel',
+      tagline: 'Launch your own automated social media marketing & follower service panel.',
       description:
-        `${displayName} is a full-featured SMM and digital marketing panel with automated provider API syncing, tiered service pricing, drip-feed order tracking, wallet deposits, and a fast client order dashboard.`,
+        `${displayName} is a complete social media growth storefront with automatic order syncing, custom profit margins, client wallet deposits, and live order tracking for your customers.`,
       features: [
-        'Multi-provider SMM API sync & automated order status',
-        'Custom profit margins, service categories & refills',
-        'Client wallet top-up & real-time order history',
-        hostingFeature,
+        'Automatic service syncing & live order status updates',
+        'Set your own profit margins & service categories',
+        'Customer wallet balance & instant order history',
+        linkFeature,
       ],
+      who_its_for: [
+        'Social media marketing agencies & resellers',
+        'Digital service freelancers selling growth packages',
+        'Entrepreneurs starting an automated SMM business',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   if (/\bbot\b|\btg\b|telegram/.test(haystack)) {
     return {
-      tagline: 'Managed Telegram bot backend, webhook automation & web admin console',
+      tagline: 'Always-online Telegram bot with an easy web control panel.',
       description:
-        `${displayName} is a serverless Telegram bot and web control dashboard running on Cloudflare Workers and D1. It processes instant webhook updates, inline keyboards, subscriber management, broadcast campaigns, and live operational logs with zero VPS maintenance.`,
+        `${displayName} gives you an always-online Telegram bot paired with a private web dashboard. Manage bot replies, subscribers, broadcasts, and settings anytime from your browser without touching servers or code.`,
       features: [
-        'Zero-downtime Telegram webhook & inline command engine',
-        'Web admin panel for subscribers, broadcasts & settings',
-        'Isolated D1 database & R2 media prefix per instance',
-        hostingFeature,
+        'Fast, always-online Telegram bot with custom commands',
+        'Easy web dashboard for users, broadcasts & settings',
+        'Private data storage for your bot & members',
+        linkFeature,
       ],
+      who_its_for: [
+        'Business owners automating customer chats & alerts',
+        'Channel & community managers on Telegram',
+        'Creators launching a custom Telegram service',
+      ],
+      whats_included: baseIncluded,
     };
   }
 
   return {
-    tagline: `Managed ${displayName} web application with isolated D1 database & Auto SSL`,
+    tagline: `Ready-to-launch ${displayName} website hosted for you with automatic SSL.`,
     description:
-      `${displayName} is a production-ready cloud web application deployed on an isolated Cloudflare Worker with its own private D1 database, R2 media namespace, automatic HTTPS protection, and one-click managed updates.`,
+      `${displayName} is a complete, ready-to-run website or web app set up on your own private link. Everything is hosted, secured with HTTPS, and kept updated automatically so you can focus on your customers.`,
     features: [
-      'Isolated Worker runtime & private D1 SQL database',
-      'Dedicated R2 cloud media prefix with zero shared state',
-      'One-click managed release updates with DB preservation',
-      hostingFeature,
+      'Private website & admin dashboard ready in minutes',
+      'Fast global loading with automatic security lock (SSL)',
+      'Automatic future updates that keep your data safe',
+      linkFeature,
     ],
+    who_its_for: [
+      'Business owners launching quickly without hiring developers',
+      'Creators & sellers wanting a reliable online storefront',
+      'Anyone looking for a hassle-free ready website',
+    ],
+    whats_included: baseIncluded,
   };
 }
 
@@ -1547,6 +1618,8 @@ export function resolveProductDetails(
   tagline: string;
   description: string;
   features: string[];
+  who_its_for: string[];
+  whats_included: string[];
 } {
   const auto = buildAutoProductDetails({
     name: project.name,
@@ -1572,6 +1645,8 @@ export function resolveProductDetails(
     tagline: cleanTagline && cleanTagline !== 'Managed edge web deployment' ? cleanTagline : auto.tagline,
     description: !isGenericBoilerplate && cleanDesc ? cleanDesc : auto.description,
     features,
+    who_its_for: auto.who_its_for,
+    whats_included: auto.whats_included,
   };
 }
 

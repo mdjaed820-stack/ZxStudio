@@ -249,18 +249,18 @@ export function OrderModal({
               </div>
             )}
             <h2 id="order-modal-title" className="text-lg font-semibold text-white">
-              {pendingCheckout ? 'Complete TakaPulse Checkout' : 'Order managed site'}
+              {pendingCheckout ? 'Complete Your Payment' : 'Launch Your App'}
             </h2>
             <p className="text-xs text-slate-400">
               {pendingCheckout
                 ? pendingCheckout.isFreeInstantAddress
-                  ? 'Your instant site goes live automatically once checkout completes.'
+                  ? 'Your site goes live automatically right after payment.'
                   : pendingCheckout.isPreviewSubdomain
-                    ? 'Your managed preview address goes live immediately once checkout completes.'
-                    : 'Your assigned Nameservers unlock immediately once checkout completes.'
+                    ? `Your free *.${activeManagedRoot} link goes live immediately once payment finishes.`
+                    : 'Your site starts launching immediately once payment finishes.'
                 : isFreeInstantAddress
-                  ? 'No custom domain needed — launches directly with a free instant HTTPS address.'
-                  : 'Launch with your custom domain or start free on a preview subdomain.'}
+                  ? 'No domain needed — launches directly on a free instant web link.'
+                  : `Use your own domain or launch free on a *.${activeManagedRoot} link.`}
             </p>
           </div>
           <button
@@ -277,25 +277,24 @@ export function OrderModal({
           <div className="p-5 space-y-5">
             <div className="rounded-xl bg-[#080A10] border border-white/[0.1] p-4 space-y-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">Package</span>
+                <span className="text-slate-400">App</span>
                 <span className="font-medium text-white">{pendingCheckout.projectName}</span>
               </div>
               {pendingCheckout.versionLabel && (
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-slate-400">Release version</span>
-                  <span className="font-mono text-indigo-200">
+                  <span className="text-slate-400">Edition</span>
+                  <span className="text-indigo-200 font-medium">
                     {pendingCheckout.versionLabel}
-                    {pendingCheckout.releaseTag ? ` (${pendingCheckout.releaseTag})` : ''}
                   </span>
                 </div>
               )}
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-400">
                   {pendingCheckout.isFreeInstantAddress
-                    ? 'Web address'
+                    ? 'Your link'
                     : pendingCheckout.isPreviewSubdomain
-                      ? 'Preview address'
-                      : 'Custom domain'}
+                      ? 'Free web link'
+                      : 'Your domain'}
                 </span>
                 <span className="font-mono text-indigo-300">{pendingCheckout.domainNormalized}</span>
               </div>
@@ -375,10 +374,10 @@ export function OrderModal({
               >
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                 {pendingCheckout.isFreeInstantAddress
-                  ? 'Confirm TakaPulse Payment & Go Live'
+                  ? 'Confirm Payment & Auto-Launch'
                   : pendingCheckout.isPreviewSubdomain
-                    ? 'Confirm TakaPulse Payment & Launch Preview'
-                    : 'Confirm TakaPulse Payment & Get Nameservers'}
+                    ? 'Confirm Payment & Launch Link'
+                    : 'Confirm Payment & Continue'}
               </button>
 
               <button
@@ -395,7 +394,7 @@ export function OrderModal({
 
             <p className="flex items-center justify-center gap-1.5 text-[11px] text-slate-400">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-              Protected Single-Use Verification · Enterprise-Grade Security
+              Safe, Verified Checkout · Automatic Setup After Payment
             </p>
           </div>
         ) : (
@@ -403,7 +402,7 @@ export function OrderModal({
             <div>
               <div className="flex items-center justify-between gap-2 mb-1.5">
                 <label htmlFor="order-project" className="block text-sm font-medium text-slate-200">
-                  Web package
+                  Selected App
                 </label>
                 {demoHref && (
                   <a
@@ -443,21 +442,18 @@ export function OrderModal({
               </p>
             </div>
 
-            {activeReleases.length > 0 && selectedRelease && (
+            {activeReleases.length > 1 && selectedRelease && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="order-release-version" className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-200">
                     <Tag className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                    Release version
+                    Choose Edition
                   </label>
-                  <span className="font-mono text-[11px] text-indigo-300">
-                    Tag: {selectedRelease.release_tag}
-                  </span>
                 </div>
                 <div
                   id="order-release-version"
                   role="radiogroup"
-                  aria-label="Choose release version"
+                  aria-label="Choose app edition"
                   className="grid grid-cols-1 gap-2"
                 >
                   {activeReleases.map((rel) => {
@@ -483,12 +479,9 @@ export function OrderModal({
                             <span className="text-xs font-semibold text-white">
                               {rel.version_label}
                             </span>
-                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-slate-300">
-                              {rel.release_tag}
-                            </span>
                             {rel.is_latest && (
-                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-                                Latest
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
+                                Recommended
                               </span>
                             )}
                           </div>
@@ -508,23 +501,23 @@ export function OrderModal({
               </div>
             )}
 
-            {/* Domain Mode: Instant Free Address vs Custom Domain / Preview */}
+            {/* Domain Mode: Instant Free Link vs Own Domain / Free Subdomain */}
             {isFreeInstantAddress ? (
               <div className="rounded-xl bg-emerald-950/25 border border-emerald-500/25 p-4 flex items-start gap-3">
                 <Sparkles className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <div className="space-y-1 text-xs leading-relaxed">
                   <p className="font-semibold text-emerald-200">
-                    Free instant web address included — no domain needed
+                    Free instant web link included — no domain needed
                   </p>
                   <p className="text-slate-300">
-                    Skip domain setup and Nameserver steps completely. Your live HTTPS web address is created automatically as soon as payment confirms. You can still optionally connect a custom domain later from your Orders dashboard.
+                    Your live HTTPS link is created automatically right after payment. You can still connect your own domain later anytime from My Orders.
                   </p>
                 </div>
               </div>
             ) : (
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-medium text-slate-200">Site address</span>
+                  <span className="text-sm font-medium text-slate-200">Pick Your Link</span>
                   <div className="flex items-center gap-1 p-0.5 bg-white/[0.05] rounded-lg">
                     <button
                       type="button"
@@ -539,7 +532,7 @@ export function OrderModal({
                       }`}
                     >
                       <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                      Custom Domain
+                      Your Own Domain
                     </button>
                     <button
                       type="button"
@@ -617,12 +610,12 @@ export function OrderModal({
                         }`}
                       >
                         {slugPreview.valid
-                          ? `Instant subdomain address: https://${slugPreview.fullDomain}`
+                          ? `Your free link: https://${slugPreview.fullDomain}`
                           : slugPreview.error}
                       </p>
                     ) : (
                       <p className="text-xs text-slate-400">
-                        Don&apos;t have a domain yet? Launch immediately on a free <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span> subdomain and attach your custom domain later from <span className="font-mono text-slate-200">/orders</span>.
+                        Don&apos;t have a domain yet? Launch right away on a free <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span> link and connect your own domain later anytime.
                       </p>
                     )}
                   </div>
@@ -642,7 +635,7 @@ export function OrderModal({
                         mode === 'takapulse' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
                       }`}
                     >
-                      TakaPulse Instant
+                      Instant Pay
                     </button>
                   )}
                   <button
@@ -669,14 +662,14 @@ export function OrderModal({
               {mode === 'takapulse' && (
                 <div className="rounded-xl bg-indigo-950/30 border border-indigo-500/25 p-3.5 text-xs text-slate-300 leading-relaxed space-y-1">
                   <p className="font-medium text-indigo-200">
-                    Instant bKash, Nagad &amp; Rocket Checkout via TakaPulse
+                    Fast Checkout with bKash, Nagad &amp; Rocket
                   </p>
                   <p className="text-slate-400">
                     {isFreeInstantAddress
-                      ? 'Complete payment to activate your free instant HTTPS web address immediately with zero domain setup.'
+                      ? 'Complete payment to activate your free instant web link right away.'
                       : domainMode === 'preview'
-                        ? 'Complete payment to activate your free preview subdomain immediately with automatic HTTPS.'
-                        : 'Complete payment on the hosted checkout page to receive your 2 custom Nameservers automatically with zero waiting.'}
+                        ? `Complete payment to launch your free *.${activeManagedRoot} link automatically.`
+                        : 'Complete payment to start automatic launch with simple domain connection instructions.'}
                   </p>
                 </div>
               )}

@@ -1217,7 +1217,7 @@ export function DashboardView({
                                 setSyncingKvId((cur) => (cur === dep.id ? null : cur))
                               );
                             }}
-                            title="Extract deployed Worker URL from GitHub Actions / Cloudflare and sync ROUTES_KV immediately"
+                            title="Refresh and reconnect your live web address"
                             className="awd-press h-10 px-3.5 rounded-xl border border-emerald-400/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-200 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
                           >
                             <RefreshCw

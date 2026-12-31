@@ -5,11 +5,12 @@ import {
   ExternalLink,
   Globe,
   Info,
-  Layers,
+  PackageCheck,
   Server,
   ShieldCheck,
   Sparkles,
   Tag,
+  Users,
   X,
 } from 'lucide-react';
 import { useState } from 'react';
@@ -26,7 +27,6 @@ import {
   type CatalogProject,
   type DeploymentRecord,
 } from '../../lib/types';
-import { ReleaseFeedReader } from './ReleaseFeedReader';
 import { DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
 
 interface ProjectDetailsModalProps {
@@ -54,14 +54,13 @@ export function ProjectDetailsModal({
   const details = project
     ? resolveProductDetails(project, rootDomain)
     : buildAutoProductDetails({
-        name: deployment?.project_name || deployment?.domain || 'Managed App',
+        name: deployment?.project_name || deployment?.domain || 'Ready App',
         slug: deployment?.domain,
         domain_mode: deployment?.domain_mode,
         root_domain: rootDomain,
       });
 
-  const displayTitle = project?.name || deployment?.project_name || deployment?.domain || 'Project Details';
-  const displayVersion = deployment?.deployed_version || project?.bundle_version || '1.0.0';
+  const displayTitle = project?.name || deployment?.project_name || deployment?.domain || 'App Details';
   const activeReleases = project ? getActiveProductReleases(project) : [];
   const defaultRelease = project ? getDefaultProductRelease(project) : null;
   const displayPrice = defaultRelease ? defaultRelease.price_bdt : project?.price_bdt;
@@ -71,7 +70,7 @@ export function ProjectDetailsModal({
       if (deployment.branded_subdomain) {
         return safeHttpsUrl(`https://${deployment.branded_subdomain}`);
       }
-      return safeHttpsUrl(deployment.live_url) ?? safeHttpsUrl(deployment.workers_dev_url);
+      return safeHttpsUrl(deployment.live_url);
     }
     if (project?.demo_branded_subdomain) {
       return safeHttpsUrl(`https://${project.demo_branded_subdomain}`);
@@ -119,9 +118,6 @@ export function ProjectDetailsModal({
               <h2 id="project-details-modal-title" className="text-base sm:text-lg font-bold text-white">
                 {displayTitle}
               </h2>
-              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/30 text-indigo-200">
-                v{displayVersion}
-              </span>
               {deployment && <DeploymentStatusText status={deployment.status} />}
             </div>
             <p className="text-xs text-slate-300 mt-1">{details.tagline}</p>
@@ -129,30 +125,30 @@ export function ProjectDetailsModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close project details dialog"
+            aria-label="Close app details dialog"
             className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="p-5 space-y-5">
-          {/* What This Project Does */}
+        <div className="p-5 space-y-4">
+          {/* What This App Does */}
           <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
-              What This Project Does
+              What This App Does
             </h3>
             <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
               {details.description}
             </p>
           </section>
 
-          {/* Key Features */}
+          {/* Features */}
           {details.features.length > 0 && (
             <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                 <Sparkles className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                Key Features
+                Features
               </h3>
               <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {details.features.map((feat) => (
@@ -168,12 +164,51 @@ export function ProjectDetailsModal({
             </section>
           )}
 
-          {/* Live Preview & Managed Domain (*.jahid.one) */}
+          {/* Who It's For + What's Included */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2.5">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                <Users className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                Who It&apos;s For
+              </h3>
+              <ul className="space-y-2">
+                {details.who_its_for.map((item) => (
+                  <li key={item} className="flex items-start gap-2 text-xs text-slate-200">
+                    <Check
+                      className="h-3.5 w-3.5 text-indigo-400 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2.5">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                <PackageCheck className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                What&apos;s Included
+              </h3>
+              <ul className="space-y-2">
+                {details.whats_included.map((item) => (
+                  <li key={item} className="flex items-start gap-2 text-xs text-slate-200">
+                    <Check
+                      className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          </div>
+
+          {/* Live Demo & Link Preview */}
           <section className="rounded-xl bg-indigo-950/20 border border-indigo-500/25 p-4 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-200 flex items-center gap-1.5">
                 <Globe className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                {deployment ? 'Live Site & Preview URL' : 'Live Preview & Subdomain'}
+                {deployment ? 'Your Live Link' : 'Live Demo & Your Web Link'}
               </h3>
               {subdomainBadge && (
                 <span
@@ -185,7 +220,7 @@ export function ProjectDetailsModal({
                         : 'border-amber-400/35 bg-amber-500/12 text-amber-200'
                   }`}
                 >
-                  {subdomainBadge}
+                  {subdomainBadge === 'Live & SSL Active' ? 'Live & Protected' : subdomainBadge}
                 </span>
               )}
             </div>
@@ -219,7 +254,7 @@ export function ProjectDetailsModal({
                     rel="noopener noreferrer"
                     className="awd-btn-primary h-8 px-3 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5"
                   >
-                    Open Live Preview
+                    {deployment ? 'Open Live Site' : 'Open Live Demo'}
                     <ExternalLink className="h-3 w-3" aria-hidden="true" />
                   </a>
                 </div>
@@ -227,61 +262,56 @@ export function ProjectDetailsModal({
             ) : (
               <div className="rounded-lg bg-[#06080f] border border-white/[0.08] px-3 py-2.5 text-xs text-slate-300 space-y-1">
                 <div>
-                  Free managed subdomain format:{' '}
+                  Example free link:{' '}
                   <span className="font-mono text-indigo-300">{expectedSubdomainExample}</span>
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  Deploys automatically under <span className="font-mono text-slate-200">*.{rootDomain}</span> with Auto SSL immediately after payment confirmation.
+                  Your site launches automatically on your chosen <span className="font-mono text-slate-200">*.{rootDomain}</span> link or your own domain right after payment.
                 </p>
               </div>
             )}
 
-            {deployment?.ssl_detail && (
-              <p className="text-[11px] font-mono text-slate-300">
-                Route Status: {deployment.ssl_detail}
-              </p>
-            )}
             {deployment?.subdomain_dns_error && (
               <p className="text-[11px] text-rose-300">
-                Sync Error: {deployment.subdomain_dns_error}
+                Link Status Note: {deployment.subdomain_dns_error}
               </p>
             )}
           </section>
 
-          {/* Setup & Hosting Info */}
+          {/* Simple Pricing & Link Summary */}
           <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-3">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
               <Server className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-              Setup &amp; Hosting Info
+              Plan &amp; Setup Summary
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               {project && (
                 <>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Hosting Tier</div>
+                    <div className="text-[11px] text-slate-400">Plan</div>
                     <div className="mt-0.5 font-medium text-white">
                       {getPublicPlanLabel(project.tier_name)}
                     </div>
                   </div>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Setup &amp; Renewal</div>
+                    <div className="text-[11px] text-slate-400">Price &amp; Renewal</div>
                     <div className="mt-0.5 font-medium text-white tabular-nums">
                       {formatBdt(displayPrice ?? project.price_bdt)} · Renew {formatBdt(project.renewal_bdt)} / {project.billing_days}d
                     </div>
                   </div>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Domain Support</div>
+                    <div className="text-[11px] text-slate-400">Web Link Options</div>
                     <div className="mt-0.5 font-medium text-slate-200">
                       {project.domain_mode === 'free_subdomain'
-                        ? `Instant *.${rootDomain} subdomain`
-                        : `Custom Domain or *.${rootDomain}`}
+                        ? `Free *.${rootDomain} link`
+                        : `Your own domain or free *.${rootDomain}`}
                     </div>
                   </div>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Database &amp; Security</div>
+                    <div className="text-[11px] text-slate-400">Privacy &amp; Security</div>
                     <div className="mt-0.5 font-medium text-emerald-300 inline-flex items-center gap-1">
                       <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      Isolated D1 &amp; Automatic SSL
+                      Private Data &amp; Auto SSL Lock
                     </div>
                   </div>
                 </>
@@ -294,14 +324,14 @@ export function ProjectDetailsModal({
                     <div className="mt-0.5 font-mono text-white">{deployment.id}</div>
                   </div>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Assigned Host</div>
+                    <div className="text-[11px] text-slate-400">Your Web Address</div>
                     <div className="mt-0.5 font-mono text-indigo-200 break-all">
                       {deployment.branded_subdomain || deployment.domain}
                     </div>
                   </div>
                   {renewal && (
                     <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                      <div className="text-[11px] text-slate-400">Billing Cycle</div>
+                      <div className="text-[11px] text-slate-400">Plan Validity</div>
                       <div className="mt-0.5 font-medium text-slate-200">
                         {renewal.label}
                         {deployment.expires_at ? ` · ends ${formatRelativeDate(deployment.expires_at)}` : ''}
@@ -320,12 +350,12 @@ export function ProjectDetailsModal({
             </div>
           </section>
 
-          {/* Release Versions List if configured */}
-          {project && activeReleases.length > 0 && (
+          {/* Available Options if configured */}
+          {project && activeReleases.length > 1 && (
             <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                 <Tag className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                Available Release Editions
+                Available Editions
               </h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {activeReleases.map((rel) => (
@@ -335,10 +365,11 @@ export function ProjectDetailsModal({
                   >
                     <div className="min-w-0">
                       <div className="font-medium text-white truncate">{rel.version_label}</div>
-                      <div className="font-mono text-[10px] text-slate-400 truncate">
-                        {rel.release_tag}
-                        {rel.changelog_short ? ` · ${rel.changelog_short}` : ''}
-                      </div>
+                      {rel.changelog_short && (
+                        <div className="text-[11px] text-slate-400 truncate">
+                          {rel.changelog_short}
+                        </div>
+                      )}
                     </div>
                     <span className="font-mono font-semibold text-indigo-200 shrink-0 tabular-nums">
                       {formatBdt(rel.price_bdt)}
@@ -347,46 +378,6 @@ export function ProjectDetailsModal({
                 ))}
               </div>
             </section>
-          )}
-
-          {/* Release Feed & Tracked Updates */}
-          {project && (
-            <>
-              <ReleaseFeedReader project={project} compact />
-
-              {!safeHttpsUrl(project.release_feed_url) && project.releases.length > 0 && (
-                <div className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-3">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                    <Layers className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                    Tracked Releases
-                  </h3>
-                  <ol className="relative ml-2 border-l border-white/[0.1] space-y-4">
-                    {project.releases.map((rel, idx) => (
-                      <li key={`${project.id}-details-rel-${rel.version}`} className="relative pl-5">
-                        <span
-                          aria-hidden="true"
-                          className={`absolute -left-[5px] top-1.5 h-2 w-2 rounded-full ${
-                            idx === 0 ? 'bg-indigo-400' : 'bg-slate-600'
-                          }`}
-                        />
-                        <div className="flex flex-wrap items-baseline justify-between gap-2">
-                          <span className="font-mono text-xs font-semibold text-white">
-                            v{rel.version} · {rel.title}
-                          </span>
-                        </div>
-                        {rel.highlights.length > 0 && (
-                          <ul className="mt-1.5 space-y-1 text-xs text-slate-400 list-disc pl-4">
-                            {rel.highlights.map((h) => (
-                              <li key={h}>{h}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </li>
-                    ))}
-                  </ol>
-                </div>
-              )}
-            </>
           )}
 
           {/* Modal Footer */}
@@ -400,7 +391,7 @@ export function ProjectDetailsModal({
                 }}
                 className="text-xs font-medium text-indigo-300 hover:text-indigo-200 transition-colors"
               >
-                Open full Release Notes page →
+                See What&apos;s New →
               </button>
             ) : (
               <span />
@@ -422,7 +413,7 @@ export function ProjectDetailsModal({
                   }}
                   className="awd-btn-primary h-9 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5"
                 >
-                  Order Package
+                  Order Now
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               )}
