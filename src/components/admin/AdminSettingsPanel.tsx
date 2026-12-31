@@ -951,6 +951,10 @@ export function AdminSettingsPanel({
                   <img
                     src={safeLogoPreview}
                     alt="Uploaded site logo preview"
+                    width={160}
+                    height={44}
+                    loading="lazy"
+                    decoding="async"
                     className="max-h-11 max-w-full object-contain"
                   />
                 ) : (
@@ -1014,6 +1018,10 @@ export function AdminSettingsPanel({
                       <img
                         src={safeFaviconPreview}
                         alt="Uploaded favicon preview"
+                        width={32}
+                        height={32}
+                        loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-contain"
                       />
                     </div>

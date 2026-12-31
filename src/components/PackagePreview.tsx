@@ -38,6 +38,8 @@ export function PackagePreview({
   }, [src]);
 
   const showImage = Boolean(src) && !failed;
+  const imgWidth = variant === 'thumb' ? 160 : 640;
+  const imgHeight = variant === 'thumb' ? 90 : 360;
 
   return (
     <div
@@ -57,8 +59,11 @@ export function PackagePreview({
             ref={imgRef}
             src={src}
             alt={`${name} dark interface preview`}
+            width={imgWidth}
+            height={imgHeight}
             loading="lazy"
             decoding="async"
+            fetchPriority="low"
             referrerPolicy="no-referrer"
             onLoad={() => setLoaded(true)}
             onError={() => setFailed(true)}

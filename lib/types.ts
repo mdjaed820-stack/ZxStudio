@@ -1113,6 +1113,141 @@ export function computeAdminSummary(
   };
 }
 
+export interface DailyRevenuePoint {
+  dateKey: string;
+  label: string;
+  orders: number;
+  verifiedRevenueBdt: number;
+  grossRevenueBdt: number;
+}
+
+export interface TopProjectSalesPoint {
+  projectId: string;
+  name: string;
+  shortName: string;
+  orders: number;
+  verifiedRevenueBdt: number;
+  grossRevenueBdt: number;
+}
+
+export interface RevenueAnalyticsResult {
+  dailySeries: DailyRevenuePoint[];
+  topProjects: TopProjectSalesPoint[];
+  periodOrders: number;
+  periodVerifiedRevenueBdt: number;
+  avgOrderValueBdt: number;
+}
+
+export function computeRevenueAnalytics(
+  projects: CatalogProject[],
+  deployments: DeploymentRecord[],
+  days: number = 14,
+  nowMs: number = Date.now()
+): RevenueAnalyticsResult {
+  const safeDays = Math.max(1, Math.min(90, Math.floor(days)));
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
+
+  const toDayKey = (ms: number): string => {
+    const d = new Date(ms);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const toDayLabel = (ms: number): string =>
+    new Date(ms).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+  const dayBuckets = new Map<string, DailyRevenuePoint>();
+  const dayKeysOrder: string[] = [];
+  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+  for (let offset = safeDays - 1; offset >= 0; offset--) {
+    const dayMs = nowMs - offset * ONE_DAY_MS;
+    const dateKey = toDayKey(dayMs);
+    if (!dayBuckets.has(dateKey)) {
+      dayBuckets.set(dateKey, {
+        dateKey,
+        label: toDayLabel(dayMs),
+        orders: 0,
+        verifiedRevenueBdt: 0,
+        grossRevenueBdt: 0,
+      });
+      dayKeysOrder.push(dateKey);
+    }
+  }
+
+  let periodOrders = 0;
+  let periodVerifiedRevenueBdt = 0;
+
+  const projectSalesMap = new Map<string, TopProjectSalesPoint>();
+
+  for (const dep of deployments) {
+    const isCancelled = dep.status === 'cancelled_ns_expired';
+    const isVerified = Boolean(dep.payment_verified_at) && !isCancelled;
+    const amount = Number.isFinite(dep.amount_bdt) ? dep.amount_bdt : 0;
+
+    // Daily time-series bucket
+    const createdMs = Date.parse(dep.created_at);
+    if (!Number.isNaN(createdMs)) {
+      const key = toDayKey(createdMs);
+      const bucket = dayBuckets.get(key);
+      if (bucket && !isCancelled) {
+        bucket.orders += 1;
+        bucket.grossRevenueBdt += amount;
+        if (isVerified) {
+          bucket.verifiedRevenueBdt += amount;
+          periodVerifiedRevenueBdt += amount;
+        }
+        periodOrders += 1;
+      }
+    }
+
+    // Top-selling projects aggregation (all non-cancelled orders)
+    if (!isCancelled) {
+      const proj = projectMap.get(dep.project_id);
+      const fullName = proj?.name || dep.project_name || dep.project_id || 'App';
+      const shortName = fullName.length > 18 ? `${fullName.slice(0, 16).trimEnd()}…` : fullName;
+      const existing = projectSalesMap.get(dep.project_id) ?? {
+        projectId: dep.project_id,
+        name: fullName,
+        shortName,
+        orders: 0,
+        verifiedRevenueBdt: 0,
+        grossRevenueBdt: 0,
+      };
+      existing.orders += 1;
+      existing.grossRevenueBdt += amount;
+      if (isVerified) {
+        existing.verifiedRevenueBdt += amount;
+      }
+      projectSalesMap.set(dep.project_id, existing);
+    }
+  }
+
+  const dailySeries = dayKeysOrder.map((k) => dayBuckets.get(k)!);
+  const topProjects = Array.from(projectSalesMap.values())
+    .sort((a, b) => {
+      if (b.verifiedRevenueBdt !== a.verifiedRevenueBdt) {
+        return b.verifiedRevenueBdt - a.verifiedRevenueBdt;
+      }
+      if (b.orders !== a.orders) return b.orders - a.orders;
+      return b.grossRevenueBdt - a.grossRevenueBdt;
+    })
+    .slice(0, 6);
+
+  const avgOrderValueBdt =
+    periodOrders > 0 ? Math.round(periodVerifiedRevenueBdt / periodOrders) : 0;
+
+  return {
+    dailySeries,
+    topProjects,
+    periodOrders,
+    periodVerifiedRevenueBdt,
+    avgOrderValueBdt,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Custom Introduction & Telegram Bot Branding Helpers
 // ---------------------------------------------------------------------------

@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
 import {
+  DEFAULT_MANAGED_ROOT_DOMAIN,
   getSubdomainStatusBadge,
+  isNativeCustomDomainHost,
   normalizeCustomSubdomainLabel,
   PROTECTED_ROOT_DOMAINS,
   ROOT_DOMAIN_BLOCKED_ERROR,
@@ -25,6 +27,8 @@ import {
   type ManagedDomainRecord,
 } from '../../../lib/types';
 import type { DeployDemoOptions, DeployDemoResult } from '../../lib/controlStore';
+
+const NATIVE_JAHID_HOST_ID = '__native_jahid_host__';
 
 interface DemoBuildModalProps {
   project: CatalogProject;
@@ -51,10 +55,51 @@ export function DemoBuildModal({
   onDeploy,
   onClose,
 }: DemoBuildModalProps) {
-  const demoPoolDomains = useMemo(
-    () => managedDomains.filter((d) => d.is_active && d.allow_for_demo && d.has_dns_api_token),
-    [managedDomains]
-  );
+  const demoPoolDomains = useMemo(() => {
+    const filtered = managedDomains.filter(
+      (d) =>
+        d.is_active &&
+        d.allow_for_demo &&
+        (d.has_dns_api_token || isNativeCustomDomainHost(d.domain_name))
+    );
+
+    const hasNativeJahidHost = filtered.some(
+      (d) => d.domain_name.trim().toLowerCase() === DEFAULT_MANAGED_ROOT_DOMAIN
+    );
+
+    const list: ManagedDomainRecord[] = hasNativeJahidHost
+      ? [...filtered]
+      : [
+          {
+            id: NATIVE_JAHID_HOST_ID,
+            domain_name: DEFAULT_MANAGED_ROOT_DOMAIN,
+            zone_id: '',
+            default_cname_target: '',
+            has_dns_api_token: true,
+            dns_api_token_hint: 'native',
+            router_account_id: '',
+            router_kv_namespace_id: '',
+            has_router_api_token: false,
+            router_api_token_hint: null,
+            allow_for_demo: true,
+            allow_for_reseller: true,
+            is_active: true,
+            created_at: '',
+            updated_at: '',
+          },
+          ...filtered,
+        ];
+
+    return list.sort((a, b) => {
+      const rank = (name: string) => {
+        const lower = name.trim().toLowerCase();
+        if (isNativeCustomDomainHost(lower)) return 0;
+        if (lower === 'jahid.one') return 2;
+        return 1;
+      };
+      return rank(a.domain_name) - rank(b.domain_name);
+    });
+  }, [managedDomains]);
 
   const allProtectedRoots = useMemo(() => {
     const set = new Set<string>(PROTECTED_ROOT_DOMAINS);
@@ -68,12 +113,14 @@ export function DemoBuildModal({
   }, [managedDomains, protectedRootDomains]);
 
   const [domainMode, setDomainMode] = useState<'auto_subdomain' | 'custom_domain'>('auto_subdomain');
-  const [selectedManagedDomainId, setSelectedManagedDomainId] = useState<string>(
-    () =>
-      demoPoolDomains.find((d) => d.id === project.demo_managed_domain_id)?.id ??
-      demoPoolDomains[0]?.id ??
-      ''
-  );
+  const [selectedManagedDomainId, setSelectedManagedDomainId] = useState<string>(() => {
+    const savedDomain = demoPoolDomains.find((d) => d.id === project.demo_managed_domain_id);
+    if (savedDomain && isNativeCustomDomainHost(savedDomain.domain_name)) {
+      return savedDomain.id;
+    }
+    const nativeDefault = demoPoolDomains.find((d) => isNativeCustomDomainHost(d.domain_name));
+    return nativeDefault?.id ?? demoPoolDomains[0]?.id ?? '';
+  });
   const [customDomainInput, setCustomDomainInput] = useState<string>('');
   const [ttlHours, setTtlHours] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);

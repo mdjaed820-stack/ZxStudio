@@ -41,6 +41,7 @@ import {
   buildAutoProductDetails,
   computeAdminSummary,
   getSubdomainStatusBadge,
+  isNativeCustomDomainHost,
   isSafeBrandAssetUrl,
   LEGACY_GENERIC_PRODUCT_DESCRIPTION,
   normalizeDomain,
@@ -93,6 +94,7 @@ import type {
 import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
 import { AdminSettingsPanel } from './admin/AdminSettingsPanel';
 import { DemoBuildModal } from './admin/DemoBuildModal';
+import { RevenueAnalyticsCharts } from './admin/RevenueAnalyticsCharts';
 import { BlueprintsView } from './BlueprintsView';
 import { CfAccountManagerView } from './CfAccountManagerView';
 import { DocsView } from './DocsView';
@@ -964,6 +966,10 @@ export function AdminView({
               <img
                 src={settings.logo_url}
                 alt={settings.site_name || 'Admin'}
+                width={160}
+                height={28}
+                loading="lazy"
+                decoding="async"
                 className="h-7 max-w-[160px] object-contain"
               />
             )}
@@ -1165,6 +1171,13 @@ export function AdminView({
                   </div>
                 </button>
               </div>
+
+              {/* Revenue & Sales Analytics Charts (Daily Order Volume + Top-Selling Projects) */}
+              <RevenueAnalyticsCharts
+                projects={projects}
+                deployments={deployments}
+                onNavigate={(mod) => selectModule(mod)}
+              />
 
               {/* One-Click Central Update Push (Child / Reseller Hosts — Zero DB or Secret Overwrite) */}
               {onPushCentralUpdate && (
@@ -1834,10 +1847,30 @@ export function AdminView({
                                     <Activity className="h-3 w-3" aria-hidden="true" />
                                     Check Health
                                   </button>
-                                  {(dep.branded_subdomain ||
-                                    dep.domain_mode === 'free_subdomain' ||
-                                    dep.cf_dns_record_id) &&
-                                    onForceSyncKv && (
+                                  {(() => {
+                                    const routeTargetHost = (
+                                      dep.branded_subdomain ||
+                                      dep.domain ||
+                                      ''
+                                    )
+                                      .trim()
+                                      .toLowerCase();
+                                    const isNativeJahidHostRoute =
+                                      isNativeCustomDomainHost(routeTargetHost) ||
+                                      Boolean(dep.cf_dns_record_id?.startsWith('wdom:')) ||
+                                      (!dep.branded_subdomain &&
+                                        dep.domain_mode === 'free_subdomain' &&
+                                        isNativeCustomDomainHost(activeManagedRoot));
+                                    const isLegacyKvRoute =
+                                      !isNativeJahidHostRoute &&
+                                      (routeTargetHost.endsWith('.jahid.one') ||
+                                        Boolean(
+                                          dep.cf_dns_record_id &&
+                                            !dep.cf_dns_record_id.startsWith('wdom:')
+                                        ) ||
+                                        Boolean(dep.branded_subdomain));
+                                    if (!isLegacyKvRoute || !onForceSyncKv) return null;
+                                    return (
                                       <button
                                         type="button"
                                         disabled={forceSyncingKvId === dep.id}
@@ -1845,13 +1878,18 @@ export function AdminView({
                                           setForceSyncingKvId(dep.id);
                                           void onForceSyncKv(dep.id)
                                             .then((res) => {
-                                              showInlineToast(res.ok ? 'success' : 'error', res.detail);
+                                              showInlineToast(
+                                                res.ok ? 'success' : 'error',
+                                                res.detail
+                                              );
                                             })
                                             .finally(() =>
-                                              setForceSyncingKvId((cur) => (cur === dep.id ? null : cur))
+                                              setForceSyncingKvId((cur) =>
+                                                cur === dep.id ? null : cur
+                                              )
                                             );
                                         }}
-                                        title="Sync Cloudflare Custom Domain or legacy route using the deployed Worker URL"
+                                        title="Sync legacy *.jahid.one route to ROUTES_KV using the deployed Worker URL"
                                         aria-label={`Sync Route for ${dep.branded_subdomain ?? dep.domain}`}
                                         className="h-7 px-2 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-60"
                                       >
@@ -1861,7 +1899,8 @@ export function AdminView({
                                         />
                                         {forceSyncingKvId === dep.id ? 'Syncing…' : 'Sync Route'}
                                       </button>
-                                    )}
+                                    );
+                                  })()}
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -2033,7 +2072,7 @@ export function AdminView({
                                     }}
                                     title={`Edit cover photo for ${p.name}`}
                                     aria-label={`Edit cover photo for ${p.name}`}
-                                    className="group relative w-16 shrink-0 rounded-lg overflow-hidden border border-white/[0.12] hover:border-indigo-400/60 transition-colors"
+                                    className="group relative w-16 shrink-0 rounded-lg overflow-hidden bg-[#0b0c12] border border-white/[0.12] hover:border-indigo-400/60 transition-colors"
                                   >
                                     <PackagePreview
                                       projectId={p.id}
@@ -2144,36 +2183,56 @@ export function AdminView({
                                         ? 'Refresh Demo'
                                         : 'Deploy Demo'}
                                   </button>
-                                  {(p.demo_branded_subdomain || demoHref) && onForceSyncProjectDemoKv && (
-                                    <button
-                                      type="button"
-                                      disabled={forceSyncingDemoProjectId === p.id}
-                                      onClick={() => {
-                                        setForceSyncingDemoProjectId(p.id);
-                                        void onForceSyncProjectDemoKv(p.id)
-                                          .then((res) => {
-                                            showInlineToast(res.ok ? 'success' : 'error', res.detail);
-                                          })
-                                          .finally(() =>
-                                            setForceSyncingDemoProjectId((cur) =>
-                                              cur === p.id ? null : cur
-                                            )
-                                          );
-                                      }}
-                                      title="Sync demo Cloudflare Custom Domain or legacy route using the deployed Worker URL"
-                                      className="h-8 px-2.5 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-60"
-                                    >
-                                      <RefreshCw
-                                        className={`h-3.5 w-3.5 ${
-                                          forceSyncingDemoProjectId === p.id ? 'animate-spin' : ''
-                                        }`}
-                                        aria-hidden="true"
-                                      />
-                                      {forceSyncingDemoProjectId === p.id
-                                        ? 'Syncing…'
-                                        : 'Sync Route'}
-                                    </button>
-                                  )}
+                                  {(() => {
+                                    const demoHostForSync = (
+                                      p.demo_branded_subdomain ||
+                                      demoHref ||
+                                      ''
+                                    )
+                                      .trim()
+                                      .toLowerCase();
+                                    const needsLegacyDemoRouteSync =
+                                      Boolean(p.demo_branded_subdomain || demoHref) &&
+                                      !isNativeCustomDomainHost(demoHostForSync) &&
+                                      (demoHostForSync.includes('.jahid.one') ||
+                                        Boolean(p.demo_branded_subdomain));
+                                    if (!needsLegacyDemoRouteSync || !onForceSyncProjectDemoKv) {
+                                      return null;
+                                    }
+                                    return (
+                                      <button
+                                        type="button"
+                                        disabled={forceSyncingDemoProjectId === p.id}
+                                        onClick={() => {
+                                          setForceSyncingDemoProjectId(p.id);
+                                          void onForceSyncProjectDemoKv(p.id)
+                                            .then((res) => {
+                                              showInlineToast(
+                                                res.ok ? 'success' : 'error',
+                                                res.detail
+                                              );
+                                            })
+                                            .finally(() =>
+                                              setForceSyncingDemoProjectId((cur) =>
+                                                cur === p.id ? null : cur
+                                              )
+                                            );
+                                        }}
+                                        title="Sync legacy *.jahid.one demo route to ROUTES_KV using the deployed Worker URL"
+                                        className="h-8 px-2.5 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-60"
+                                      >
+                                        <RefreshCw
+                                          className={`h-3.5 w-3.5 ${
+                                            forceSyncingDemoProjectId === p.id ? 'animate-spin' : ''
+                                          }`}
+                                          aria-hidden="true"
+                                        />
+                                        {forceSyncingDemoProjectId === p.id
+                                          ? 'Syncing…'
+                                          : 'Sync Route'}
+                                      </button>
+                                    );
+                                  })()}
                                   <button
                                     type="button"
                                     onClick={() => {

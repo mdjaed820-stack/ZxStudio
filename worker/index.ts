@@ -1564,7 +1564,41 @@ async function pickActiveManagedDomainForPurpose(
     );
 
   if (preferredDomainId && preferredDomainId.trim()) {
-    const preferred = await resolveManagedDomainById(env, preferredDomainId.trim());
+    const trimmedPref = preferredDomainId.trim();
+    if (trimmedPref === '__native_jahid_host__' || trimmedPref === 'native-jahid-host') {
+      const existingJahidHost = await resolveManagedDomainByRootName(env, 'jahid.host');
+      if (existingJahidHost && existingJahidHost.is_active) {
+        return existingJahidHost;
+      }
+      const nativeJahidHost = await resolveNativeJahidHostZone(env).catch(() => null);
+      if (nativeJahidHost) {
+        const ts = nowIso();
+        return {
+          id: nativeJahidHost.managedDomainId ?? 'native-jahid-host',
+          domain_name: nativeJahidHost.rootDomain,
+          zone_id: nativeJahidHost.zoneId,
+          default_cname_target: nativeJahidHost.defaultCnameTarget,
+          has_dns_api_token: Boolean(nativeJahidHost.apiToken),
+          dns_api_token_hint: nativeJahidHost.apiToken ? getTokenHint(nativeJahidHost.apiToken) : null,
+          router_account_id: '',
+          router_kv_namespace_id: '',
+          has_router_api_token: false,
+          router_api_token_hint: null,
+          allow_for_demo: true,
+          allow_for_reseller: true,
+          is_active: true,
+          created_at: ts,
+          updated_at: ts,
+          api_token: nativeJahidHost.apiToken,
+          dns_api_token_enc: '',
+          router_api_token: '',
+          router_api_token_enc: '',
+        };
+      }
+      return null;
+    }
+
+    const preferred = await resolveManagedDomainById(env, trimmedPref);
     if (
       preferred &&
       preferred.is_active &&
@@ -8173,6 +8207,8 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
       !managedDomainId ||
       Boolean(existingDemo?.custom_domain) ||
       Boolean(customPrefix) ||
+      (requestedManagedDomainId === '__native_jahid_host__' &&
+        !isNativeCustomDomainHost(brandedSubdomain)) ||
       Boolean(requestedManagedDomainId && requestedManagedDomainId !== existingDemo?.managed_domain_id)
     ) {
       const reserved = await reserveBrandedSubdomainPlan(c.env, {

@@ -237,6 +237,10 @@ export function OrderModal({
                 <img
                   src={settings.logo_url}
                   alt={settings.site_name || 'Brand'}
+                  width={110}
+                  height={20}
+                  loading="lazy"
+                  decoding="async"
                   className="h-5 max-w-[110px] object-contain"
                 />
                 <span className="text-[11px] font-medium text-indigo-300/90 truncate">
