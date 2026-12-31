@@ -1502,6 +1502,7 @@ interface ProvisionSubdomainOutcome {
   target_host?: string | null;
   dns_status: SubdomainDnsStatus;
   routing_mode?: 'router_kv' | 'worker_custom_domain' | 'dns_cname_proxied' | 'dns_cname_only';
+  kv_http_status?: number | null;
   warning?: string;
   error?: string;
 }
@@ -1654,6 +1655,24 @@ async function reserveBrandedSubdomainPlan(
       routerAccountId = legacy.router_account_id;
       routerKvNamespaceId = legacy.router_kv_namespace_id;
       routerApiToken = legacy.router_api_token;
+    }
+  } else if (selectedDomain && (!routerAccountId || !routerKvNamespaceId || !routerApiToken)) {
+    const legacy = await resolveMasterDomainRuntimeConfig(env).catch(() => null);
+    if (legacy) {
+      if (!routerAccountId && legacy.router_account_id) routerAccountId = legacy.router_account_id;
+      if (!routerKvNamespaceId && legacy.router_kv_namespace_id) {
+        routerKvNamespaceId = legacy.router_kv_namespace_id;
+      }
+      if (!routerApiToken && legacy.router_api_token) routerApiToken = legacy.router_api_token;
+    }
+    if (!routerAccountId && env.ROUTER_ACCOUNT_ID?.trim()) {
+      routerAccountId = env.ROUTER_ACCOUNT_ID.trim();
+    }
+    if (!routerKvNamespaceId && env.ROUTER_KV_NAMESPACE_ID?.trim()) {
+      routerKvNamespaceId = env.ROUTER_KV_NAMESPACE_ID.trim();
+    }
+    if (!routerApiToken && env.ROUTER_API_TOKEN?.trim()) {
+      routerApiToken = env.ROUTER_API_TOKEN.trim();
     }
   }
 
@@ -1964,6 +1983,8 @@ async function provisionAutomatedBrandedSubdomain(
         record_id: null,
         managed_domain_id: managedDomainId,
         dns_status: 'dns_error',
+        routing_mode: 'router_kv',
+        kv_http_status: kvRouted.http_status ?? null,
         error: kvRouted.error ?? 'Failed to sync route to Cloudflare ROUTES_KV.',
       };
     }
@@ -1978,6 +1999,7 @@ async function provisionAutomatedBrandedSubdomain(
       target_host: cnameTarget,
       dns_status: 'live_ssl_active',
       routing_mode: 'router_kv',
+      kv_http_status: kvRouted.http_status ?? 200,
     };
   }
 
@@ -11797,6 +11819,8 @@ async function handleDeployContext(c: AppContext) {
       client_d1_id: string | null;
       client_d1_name: string | null;
       workers_dev_url: string | null;
+      branded_subdomain: string | null;
+      managed_domain_id: string | null;
       r2_prefix: string | null;
       job_token_hash: string | null;
       job_token_expires: string | null;
@@ -11850,10 +11874,17 @@ async function handleDeployContext(c: AppContext) {
       const legacyCustomDomainSelect = demoCols.has('custom_domain')
         ? 'dd.custom_domain AS legacy_custom_domain,'
         : 'NULL AS legacy_custom_domain,';
+      const brandedSubdomainSelect = demoCols.has('branded_subdomain')
+        ? 'dd.branded_subdomain,'
+        : 'NULL AS branded_subdomain,';
+      const managedDomainSelect = demoCols.has('managed_domain_id')
+        ? 'dd.managed_domain_id,'
+        : 'NULL AS managed_domain_id,';
 
       return c.env.MASTER_DB.prepare(
         `SELECT dd.id, dd.project_id, dd.client_worker_name, dd.client_d1_id, dd.client_d1_name,
-                dd.workers_dev_url, dd.r2_prefix, dd.job_token_hash, dd.job_token_expires, dd.job_token_used_at,
+                dd.workers_dev_url, ${brandedSubdomainSelect} ${managedDomainSelect}
+                dd.r2_prefix, dd.job_token_hash, dd.job_token_expires, dd.job_token_used_at,
                 ${legacyWorkerSelect}
                 ${legacyDemoUrlSelect}
                 ${legacyCustomDomainSelect}
@@ -12136,6 +12167,63 @@ async function handleDeployContext(c: AppContext) {
       // Non-fatal fallback to default bucket
     }
 
+    let resolvedSubdomainHost: string | null = null;
+    let resolvedManagedDomainId: string | null = null;
+    const ctxProtectedRoots = await getProtectedManagedRootNames(c.env);
+    if (isDemo && demoJob) {
+      resolvedManagedDomainId = demoJob.managed_domain_id ?? null;
+      const demoSubCandidate = normalizeKvSubdomainKey(
+        demoJob.branded_subdomain || demoJob.legacy_custom_domain
+      );
+      if (demoSubCandidate) {
+        const chk = validateHostAgainstProtectedRoots(demoSubCandidate, ctxProtectedRoots);
+        if (chk.valid && chk.matchedManagedRoot) {
+          resolvedSubdomainHost = chk.normalized;
+        }
+      }
+    } else if (regularJob) {
+      resolvedManagedDomainId = regularJob.managed_domain_id ?? null;
+      for (const candidate of [
+        regularJob.branded_subdomain,
+        regularJob.buyer_domain,
+        regularJob.domain_normalized,
+      ]) {
+        if (!candidate) continue;
+        const clean = normalizeKvSubdomainKey(candidate);
+        const chk = validateHostAgainstProtectedRoots(clean, ctxProtectedRoots);
+        if (chk.valid && chk.matchedManagedRoot) {
+          resolvedSubdomainHost = chk.normalized;
+          break;
+        }
+      }
+    }
+
+    let ctxRouterAccountId: string | null = null;
+    let ctxRouterKvNamespaceId: string | null = null;
+    let ctxRouterApiToken: string | null = null;
+    if (resolvedSubdomainHost) {
+      const hostCheck = validateHostAgainstProtectedRoots(resolvedSubdomainHost, ctxProtectedRoots);
+      const md =
+        (hostCheck.matchedManagedRoot
+          ? await resolveManagedDomainByRootName(c.env, hostCheck.matchedManagedRoot).catch(() => null)
+          : null) ||
+        (resolvedManagedDomainId
+          ? await resolveManagedDomainById(c.env, resolvedManagedDomainId).catch(() => null)
+          : null);
+      ctxRouterAccountId = (md?.router_account_id ?? '').trim() || null;
+      ctxRouterKvNamespaceId = (md?.router_kv_namespace_id ?? '').trim() || null;
+      ctxRouterApiToken = (md?.router_api_token ?? '').trim() || null;
+      if (!ctxRouterAccountId || !ctxRouterKvNamespaceId || !ctxRouterApiToken) {
+        const legacy = await resolveMasterDomainRuntimeConfig(c.env).catch(() => null);
+        ctxRouterAccountId =
+          ctxRouterAccountId || (legacy?.router_account_id ?? '').trim() || (c.env.ROUTER_ACCOUNT_ID ?? '').trim() || null;
+        ctxRouterKvNamespaceId =
+          ctxRouterKvNamespaceId || (legacy?.router_kv_namespace_id ?? '').trim() || (c.env.ROUTER_KV_NAMESPACE_ID ?? '').trim() || null;
+        ctxRouterApiToken =
+          ctxRouterApiToken || (legacy?.router_api_token ?? '').trim() || (c.env.ROUTER_API_TOKEN ?? '').trim() || null;
+      }
+    }
+
     return c.json({
       deployment_id: record.id,
       is_demo: isDemo,
@@ -12149,6 +12237,12 @@ async function handleDeployContext(c: AppContext) {
       d1_database_id: d1DatabaseId,
       r2_prefix: r2Prefix,
       master_r2_bucket: masterR2Bucket,
+      // Subdomain & Reverse Proxy Router (ROUTES_KV) metadata for automatic post-deploy sync
+      subdomain_host: resolvedSubdomainHost,
+      branded_subdomain: resolvedSubdomainHost,
+      router_account_id: ctxRouterAccountId,
+      router_kv_namespace_id: ctxRouterKvNamespaceId,
+      router_api_token: ctxRouterApiToken,
       // Backward-compatible aliases used by provision.yml
       cloudflare_api_token: cfApiToken,
       cloudflare_account_id: cfAccountId,
@@ -12211,6 +12305,11 @@ async function handleDeployComplete(c: AppContext) {
       worker_origin?: string | null;
       origin_url?: string | null;
       url?: string | null;
+      subdomain?: string | null;
+      subdomain_host?: string | null;
+      branded_subdomain?: string | null;
+      custom_domain?: string | null;
+      hostname?: string | null;
       admin_setup_url?: string | null;
       github_run_url?: string | null;
       error?: string | null;
@@ -12369,14 +12468,25 @@ async function handleDeployComplete(c: AppContext) {
         targetDemoSubdomain &&
           validateHostAgainstProtectedRoots(targetDemoSubdomain, protectedRoots).matchedManagedRoot
       );
-      if (!targetDemoSubdomain && demoJob.custom_domain) {
-        const customCheck = validateHostAgainstProtectedRoots(
-          normalizeKvSubdomainKey(demoJob.custom_domain),
-          protectedRoots
-        );
-        if (customCheck.valid && customCheck.matchedManagedRoot) {
-          targetDemoSubdomain = customCheck.normalized;
-          demoMatchesManagedRoot = true;
+      if (!targetDemoSubdomain) {
+        for (const candidateSub of [
+          demoJob.custom_domain,
+          body.branded_subdomain,
+          body.subdomain_host,
+          body.subdomain,
+          body.custom_domain,
+          body.hostname,
+        ]) {
+          if (!candidateSub) continue;
+          const customCheck = validateHostAgainstProtectedRoots(
+            normalizeKvSubdomainKey(candidateSub),
+            protectedRoots
+          );
+          if (customCheck.valid && customCheck.matchedManagedRoot) {
+            targetDemoSubdomain = customCheck.normalized;
+            demoMatchesManagedRoot = true;
+            break;
+          }
         }
       }
 
@@ -12402,6 +12512,8 @@ async function handleDeployComplete(c: AppContext) {
       let nextDemoDnsError: string | null = null;
       let demoRoutingMode: string | null = null;
       let demoRouteStatusMessage: string | null = null;
+      let demoKvHttpStatus: number | null = null;
+      let demoKvSynced = false;
 
       const isExternalCustomDemo = Boolean(
         !demoJob.managed_domain_id &&
@@ -12417,6 +12529,7 @@ async function handleDeployComplete(c: AppContext) {
           nextDemoDnsError =
             'Build succeeded, but no valid live output URL/hostname was returned by the workflow or Cloudflare Workers API; skipped ROUTES_KV sync.';
           demoRouteStatusMessage = nextDemoDnsError;
+          console.warn(`[deploy-complete] ${demoJob.id}: ${nextDemoDnsError}`);
         } else {
           const derivedWorkerName =
             candidateWorkerName ||
@@ -12436,19 +12549,26 @@ async function handleDeployComplete(c: AppContext) {
           });
 
           demoRoutingMode = subResult.routing_mode ?? null;
+          demoKvHttpStatus = subResult.kv_http_status ?? null;
           if (subResult.ok && subResult.record_id) {
             nextDemoRecordId = subResult.record_id;
             nextDemoManagedDomainId = subResult.managed_domain_id;
             nextDemoDnsStatus = subResult.dns_status;
             nextDemoDnsError = subResult.warning ?? null;
+            demoKvSynced = subResult.routing_mode === 'router_kv';
+            const httpTag = demoKvHttpStatus ? ` [HTTP ${demoKvHttpStatus}]` : '';
             demoRouteStatusMessage =
               subResult.routing_mode === 'router_kv'
-                ? `Synced to ROUTES_KV (${targetDemoSubdomain} -> https://${capturedOutputHost})`
+                ? `Synced to ROUTES_KV${httpTag}: ${targetDemoSubdomain} -> https://${capturedOutputHost}`
                 : `Subdomain ${targetDemoSubdomain} pointed to ${capturedOutputHost} (${subResult.routing_mode ?? 'dns'})`;
+            console.log(`[deploy-complete] ${demoJob.id}: ${demoRouteStatusMessage}`);
           } else {
             nextDemoDnsStatus = 'dns_error';
             nextDemoDnsError = subResult.error ?? 'Failed to sync demo subdomain to Cloudflare ROUTES_KV.';
             demoRouteStatusMessage = nextDemoDnsError;
+            console.error(
+              `[deploy-complete] ${demoJob.id}: ROUTES_KV sync failed (HTTP ${demoKvHttpStatus ?? 'N/A'}): ${nextDemoDnsError}`
+            );
           }
         }
       } else if (!capturedOutputHost && targetDemoSubdomain) {
@@ -12501,6 +12621,10 @@ async function handleDeployComplete(c: AppContext) {
         status: 'live',
         demo_url: finalDemoUrl,
         target_host: capturedOutputHost,
+        kv_synced: demoKvSynced,
+        kv_http_status: demoKvHttpStatus,
+        kv_key: targetDemoSubdomain,
+        kv_value: resolvedWorkerUrl || null,
         cf_dns_record_id: nextDemoRecordId,
         routing_mode: demoRoutingMode,
         route_status_message: demoRouteStatusMessage,
@@ -12548,7 +12672,15 @@ async function handleDeployComplete(c: AppContext) {
       : null;
 
     if (!targetSubdomainFqdn) {
-      for (const candidateHost of [dep.buyer_domain, dep.domain_normalized]) {
+      for (const candidateHost of [
+        dep.buyer_domain,
+        dep.domain_normalized,
+        body.branded_subdomain,
+        body.subdomain_host,
+        body.subdomain,
+        body.custom_domain,
+        body.hostname,
+      ]) {
         if (!candidateHost) continue;
         const cleanCandidate = normalizeKvSubdomainKey(candidateHost);
         const hostCheck = validateHostAgainstProtectedRoots(cleanCandidate, protectedRoots);
@@ -12658,6 +12790,8 @@ async function handleDeployComplete(c: AppContext) {
 
     let depRoutingMode: string | null = null;
     let depRouteStatusMessage: string | null = null;
+    let depKvHttpStatus: number | null = null;
+    let depKvSynced = false;
 
     if (targetSubdomainFqdn) {
       if (!capturedOutputHost) {
@@ -12687,26 +12821,36 @@ async function handleDeployComplete(c: AppContext) {
         });
 
         depRoutingMode = subRes.routing_mode ?? null;
+        depKvHttpStatus = subRes.kv_http_status ?? null;
         if (subRes.ok && subRes.record_id) {
           nextDepRecordId = subRes.record_id;
           nextDepManagedDomainId = subRes.managed_domain_id;
           nextDepDnsStatus = subRes.dns_status;
           nextDepDnsError = subRes.warning ?? null;
+          depKvSynced = subRes.routing_mode === 'router_kv';
+          const httpTag = depKvHttpStatus ? ` [HTTP ${depKvHttpStatus}]` : '';
           depRouteStatusMessage =
             subRes.routing_mode === 'router_kv'
-              ? `Synced to ROUTES_KV (${targetSubdomainFqdn} -> https://${capturedOutputHost})`
+              ? `Synced to ROUTES_KV${httpTag}: ${targetSubdomainFqdn} -> https://${capturedOutputHost}`
               : subRes.warning
                 ? `Subdomain ${targetSubdomainFqdn} pointed to live build output ${capturedOutputHost} (record ${subRes.record_id}). Warning: ${subRes.warning}`
                 : `Subdomain ${targetSubdomainFqdn} synced to live build output ${capturedOutputHost} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}).`;
           nextDepSslDetail = depRouteStatusMessage;
+          console.log(`[deploy-complete] ${dep.id}: ${depRouteStatusMessage}`);
           await writeLog(
             c,
             dep.id,
             subRes.warning ? 'warn' : 'success',
             'dns',
             subRes.routing_mode === 'router_kv'
-              ? `Synced to ROUTES_KV: ${targetSubdomainFqdn} -> https://${capturedOutputHost} (${subRes.record_id}).`
-              : depRouteStatusMessage
+              ? `Synced to ROUTES_KV (HTTP ${depKvHttpStatus ?? 200}): ${targetSubdomainFqdn} -> https://${capturedOutputHost} (${subRes.record_id}).`
+              : depRouteStatusMessage,
+            {
+              kv_http_status: depKvHttpStatus,
+              kv_key: targetSubdomainFqdn,
+              kv_value: `https://${capturedOutputHost}`,
+              routing_mode: depRoutingMode,
+            }
           );
         } else {
           nextDepDnsStatus = 'dns_error';
@@ -12714,7 +12858,15 @@ async function handleDeployComplete(c: AppContext) {
             subRes.error ?? 'Failed to sync reseller subdomain route to Cloudflare ROUTES_KV.';
           nextDepSslDetail = nextDepDnsError;
           depRouteStatusMessage = nextDepDnsError;
-          await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError);
+          console.error(
+            `[deploy-complete] ${dep.id}: ROUTES_KV sync failed (HTTP ${depKvHttpStatus ?? 'N/A'}): ${nextDepDnsError}`
+          );
+          await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError, {
+            kv_http_status: depKvHttpStatus,
+            kv_key: targetSubdomainFqdn,
+            kv_value: `https://${capturedOutputHost}`,
+            routing_mode: depRoutingMode,
+          });
         }
       }
     }
@@ -12769,6 +12921,10 @@ async function handleDeployComplete(c: AppContext) {
       status: 'live',
       live_url: safeLiveUrl,
       target_host: capturedOutputHost,
+      kv_synced: depKvSynced,
+      kv_http_status: depKvHttpStatus,
+      kv_key: targetSubdomainFqdn,
+      kv_value: nextWorkersDevUrl || null,
       cf_dns_record_id: nextDepRecordId,
       managed_domain_id: nextDepManagedDomainId,
       routing_mode: depRoutingMode,

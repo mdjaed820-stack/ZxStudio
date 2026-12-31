@@ -593,6 +593,7 @@ export interface CloudflareDnsRecordResult {
   content?: string;
   proxied?: boolean;
   updated?: boolean;
+  http_status?: number;
   routing_mode?: 'router_kv' | 'worker_custom_domain' | 'dns_cname_proxied' | 'dns_cname_only';
   error?: string;
 }
@@ -850,12 +851,16 @@ export async function upsertRouterKvRoute(options: {
         : '';
       return {
         ok: false,
-        error: cfErrors || `Cloudflare ROUTES_KV write failed (HTTP ${res.status}).`,
+        http_status: res.status,
+        error: cfErrors
+          ? `Cloudflare ROUTES_KV PUT failed (HTTP ${res.status}): ${cfErrors}`
+          : `Cloudflare ROUTES_KV PUT failed (HTTP ${res.status}).`,
       };
     }
 
     return {
       ok: true,
+      http_status: res.status,
       record_id: formatRouterKvRouteRef(cleanAccountId, cleanNamespaceId, cleanSubdomain),
       name: cleanSubdomain,
       content: originValue,
