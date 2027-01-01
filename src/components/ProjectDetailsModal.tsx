@@ -27,6 +27,12 @@ import {
   type CatalogProject,
   type DeploymentRecord,
 } from '../../lib/types';
+import {
+  formatPlanLabelForLocale,
+  formatRelativeDateForLocale,
+  toBanglaDigits,
+} from '../lib/banglaTranslator';
+import { useI18n } from '../lib/i18n';
 import { DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
 
 interface ProjectDetailsModalProps {
@@ -46,6 +52,7 @@ export function ProjectDetailsModal({
   onOrder,
   onGoReleases,
 }: ProjectDetailsModalProps) {
+  const { locale, t, td } = useI18n();
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   if (!project && !deployment) return null;
@@ -120,12 +127,12 @@ export function ProjectDetailsModal({
               </h2>
               {deployment && <DeploymentStatusText status={deployment.status} />}
             </div>
-            <p className="text-xs text-slate-300 mt-1">{details.tagline}</p>
+            <p className="text-xs text-slate-300 mt-1">{td(details.tagline)}</p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close app details dialog"
+            aria-label={t('details.close', 'Close')}
             className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] shrink-0"
           >
             <X className="h-4 w-4" />
@@ -136,10 +143,10 @@ export function ProjectDetailsModal({
           {/* What This App Does */}
           <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
-              What This App Does
+              {t('details.whatItDoes', 'What This App Does')}
             </h3>
             <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
-              {details.description}
+              {td(details.description)}
             </p>
           </section>
 
@@ -148,7 +155,7 @@ export function ProjectDetailsModal({
             <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                 <Sparkles className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                Features
+                {t('details.features', 'Features')}
               </h3>
               <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {details.features.map((feat) => (
@@ -157,7 +164,7 @@ export function ProjectDetailsModal({
                       className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5"
                       aria-hidden="true"
                     />
-                    <span>{feat}</span>
+                    <span>{td(feat)}</span>
                   </li>
                 ))}
               </ul>
@@ -169,7 +176,7 @@ export function ProjectDetailsModal({
             <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                 <Users className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                Who It&apos;s For
+                {t('details.whoItsFor', "Who It's For")}
               </h3>
               <ul className="space-y-2">
                 {details.who_its_for.map((item) => (
@@ -178,7 +185,7 @@ export function ProjectDetailsModal({
                       className="h-3.5 w-3.5 text-indigo-400 shrink-0 mt-0.5"
                       aria-hidden="true"
                     />
-                    <span>{item}</span>
+                    <span>{td(item)}</span>
                   </li>
                 ))}
               </ul>
@@ -187,7 +194,7 @@ export function ProjectDetailsModal({
             <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                 <PackageCheck className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                What&apos;s Included
+                {t('details.whatsIncluded', "What's Included")}
               </h3>
               <ul className="space-y-2">
                 {details.whats_included.map((item) => (
@@ -196,7 +203,7 @@ export function ProjectDetailsModal({
                       className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5"
                       aria-hidden="true"
                     />
-                    <span>{item}</span>
+                    <span>{td(item)}</span>
                   </li>
                 ))}
               </ul>
@@ -208,7 +215,9 @@ export function ProjectDetailsModal({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-200 flex items-center gap-1.5">
                 <Globe className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                {deployment ? 'Your Live Link' : 'Live Demo & Your Web Link'}
+                {deployment
+                  ? t('details.yourLiveLink', 'Your Live Link')
+                  : t('details.liveDemoAndLink', 'Live Demo & Your Web Link')}
               </h3>
               {subdomainBadge && (
                 <span
@@ -220,7 +229,9 @@ export function ProjectDetailsModal({
                         : 'border-amber-400/35 bg-amber-500/12 text-amber-200'
                   }`}
                 >
-                  {subdomainBadge === 'Live & SSL Active' ? 'Live & Protected' : subdomainBadge}
+                  {subdomainBadge === 'Live & SSL Active'
+                    ? t('details.liveProtected', 'Live & Protected')
+                    : subdomainBadge}
                 </span>
               )}
             </div>
@@ -239,12 +250,12 @@ export function ProjectDetailsModal({
                     {copiedUrl ? (
                       <>
                         <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
-                        Copied
+                        {t('details.copied', 'Copied')}
                       </>
                     ) : (
                       <>
                         <Copy className="h-3 w-3" aria-hidden="true" />
-                        Copy
+                        {t('details.copy', 'Copy')}
                       </>
                     )}
                   </button>
@@ -254,7 +265,9 @@ export function ProjectDetailsModal({
                     rel="noopener noreferrer"
                     className="awd-btn-primary h-8 px-3 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5"
                   >
-                    {deployment ? 'Open Live Site' : 'Open Live Demo'}
+                    {deployment
+                      ? t('details.openLiveSite', 'Open Live Site')
+                      : t('details.openLiveDemo', 'Open Live Demo')}
                     <ExternalLink className="h-3 w-3" aria-hidden="true" />
                   </a>
                 </div>
@@ -262,11 +275,15 @@ export function ProjectDetailsModal({
             ) : (
               <div className="rounded-lg bg-[#06080f] border border-white/[0.08] px-3 py-2.5 text-xs text-slate-300 space-y-1">
                 <div>
-                  Example free link:{' '}
+                  {t('details.exampleFreeLink', 'Example free link:')}{' '}
                   <span className="font-mono text-indigo-300">{expectedSubdomainExample}</span>
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  Your site launches automatically on your chosen <span className="font-mono text-slate-200">*.{rootDomain}</span> link or your own domain right after payment.
+                  {t(
+                    'details.exampleLinkHint',
+                    'Your site launches automatically on your chosen *.{root} link or your own domain right after payment.',
+                    { root: rootDomain }
+                  )}
                 </p>
               </div>
             )}
@@ -282,36 +299,52 @@ export function ProjectDetailsModal({
           <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-3">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
               <Server className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-              Plan &amp; Setup Summary
+              {t('details.planSummary', 'Plan & Setup Summary')}
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               {project && (
                 <>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Plan</div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('details.plan', 'Plan')}
+                    </div>
                     <div className="mt-0.5 font-medium text-white">
-                      {getPublicPlanLabel(project.tier_name)}
+                      {locale === 'bn'
+                        ? formatPlanLabelForLocale(project.tier_name, 'bn')
+                        : getPublicPlanLabel(project.tier_name)}
                     </div>
                   </div>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Price &amp; Renewal</div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('details.priceRenewal', 'Price & Renewal')}
+                    </div>
                     <div className="mt-0.5 font-medium text-white tabular-nums">
-                      {formatBdt(displayPrice ?? project.price_bdt)} · Renew {formatBdt(project.renewal_bdt)} / {project.billing_days}d
+                      {formatBdt(displayPrice ?? project.price_bdt)} ·{' '}
+                      {t('catalog.renewLabel', 'Renew {price} / {days} days', {
+                        price: formatBdt(project.renewal_bdt),
+                        days: locale === 'bn' ? toBanglaDigits(project.billing_days) : project.billing_days,
+                      })}
                     </div>
                   </div>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Web Link Options</div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('details.webLinkOptions', 'Web Link Options')}
+                    </div>
                     <div className="mt-0.5 font-medium text-slate-200">
                       {project.domain_mode === 'free_subdomain'
-                        ? `Free *.${rootDomain} link`
-                        : `Your own domain or free *.${rootDomain}`}
+                        ? t('details.freeLinkOnly', 'Free *.{root} link', { root: rootDomain })
+                        : t('details.ownOrFreeLink', 'Your own domain or free *.{root}', {
+                            root: rootDomain,
+                          })}
                     </div>
                   </div>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Privacy &amp; Security</div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('details.privacySecurity', 'Privacy & Security')}
+                    </div>
                     <div className="mt-0.5 font-medium text-emerald-300 inline-flex items-center gap-1">
                       <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      Private Data &amp; Auto SSL Lock
+                      {t('details.privateAutoSsl', 'Private Data & Auto SSL Lock')}
                     </div>
                   </div>
                 </>
@@ -320,26 +353,40 @@ export function ProjectDetailsModal({
               {deployment && (
                 <>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Order ID</div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('details.orderId', 'Order ID')}
+                    </div>
                     <div className="mt-0.5 font-mono text-white">{deployment.id}</div>
                   </div>
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Your Web Address</div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('details.webAddress', 'Your Web Address')}
+                    </div>
                     <div className="mt-0.5 font-mono text-indigo-200 break-all">
                       {deployment.branded_subdomain || deployment.domain}
                     </div>
                   </div>
                   {renewal && (
                     <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                      <div className="text-[11px] text-slate-400">Plan Validity</div>
+                      <div className="text-[11px] text-slate-400">
+                        {t('details.planValidity', 'Plan Validity')}
+                      </div>
                       <div className="mt-0.5 font-medium text-slate-200">
                         {renewal.label}
-                        {deployment.expires_at ? ` · ends ${formatRelativeDate(deployment.expires_at)}` : ''}
+                        {deployment.expires_at
+                          ? ` · ${
+                              locale === 'bn'
+                                ? formatRelativeDateForLocale(deployment.expires_at, 'bn')
+                                : `ends ${formatRelativeDate(deployment.expires_at)}`
+                            }`
+                          : ''}
                       </div>
                     </div>
                   )}
                   <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] px-3 py-2">
-                    <div className="text-[11px] text-slate-400">Payment</div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('details.payment', 'Payment')}
+                    </div>
                     <div className="mt-0.5 font-medium text-slate-200 tabular-nums">
                       {formatBdt(deployment.amount_bdt)}
                       {deployment.payment_trx_id ? ` · ${deployment.payment_trx_id}` : ''}
@@ -355,7 +402,7 @@ export function ProjectDetailsModal({
             <section className="rounded-xl bg-[#06080f] border border-white/[0.08] p-4 space-y-2.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                 <Tag className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                Available Editions
+                {t('details.availableEditions', 'Available Editions')}
               </h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {activeReleases.map((rel) => (
@@ -391,7 +438,7 @@ export function ProjectDetailsModal({
                 }}
                 className="text-xs font-medium text-indigo-300 hover:text-indigo-200 transition-colors"
               >
-                See What&apos;s New →
+                {t('details.seeWhatsNew', "See What's New →")}
               </button>
             ) : (
               <span />
@@ -402,7 +449,7 @@ export function ProjectDetailsModal({
                 onClick={onClose}
                 className="h-9 px-3.5 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
               >
-                Close
+                {t('details.close', 'Close')}
               </button>
               {onOrder && project && (
                 <button
@@ -413,7 +460,7 @@ export function ProjectDetailsModal({
                   }}
                   className="awd-btn-primary h-9 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5"
                 >
-                  Order Now
+                  {t('details.orderNow', 'Order Now')}
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               )}

@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { isSafeBrandAssetUrl, type Buyer, type SystemSettings } from '../../lib/types';
+import type { TranslationKey } from '../lib/banglaTranslator';
+import { useI18n } from '../lib/i18n';
 
 export type RoutePath =
   | '/'
@@ -40,17 +42,19 @@ interface AppShellProps {
 
 const PUBLIC_NAV_ITEMS: Array<{
   path: RoutePath;
+  labelKey: TranslationKey;
   label: string;
   mobileLabel: string;
   icon: typeof Store;
 }> = [
-  { path: '/', label: 'Catalog', mobileLabel: 'Catalog', icon: Store },
-  { path: '/orders', label: 'Orders', mobileLabel: 'Orders', icon: LayoutDashboard },
-  { path: '/releases', label: 'Releases', mobileLabel: 'Releases', icon: GitBranch },
+  { path: '/', labelKey: 'nav.catalog', label: 'Catalog', mobileLabel: 'Catalog', icon: Store },
+  { path: '/orders', labelKey: 'nav.orders', label: 'Orders', mobileLabel: 'Orders', icon: LayoutDashboard },
+  { path: '/releases', labelKey: 'nav.releases', label: 'Releases', mobileLabel: 'Releases', icon: GitBranch },
 ];
 
 const ADMIN_NAV_ITEM = {
   path: '/admin' as RoutePath,
+  labelKey: 'nav.admin' as TranslationKey,
   label: 'Admin',
   mobileLabel: 'Admin',
   icon: ShieldCheck,
@@ -79,10 +83,12 @@ export function AppShell({
   onDismissNotice,
   children,
 }: AppShellProps) {
+  const { locale, setLocale, t } = useI18n();
   const navItems = isAdmin ? [...PUBLIC_NAV_ITEMS, ADMIN_NAV_ITEM] : PUBLIC_NAV_ITEMS;
   const brandName = settings.site_name || 'Auto Web Delivery';
   const brandTagline =
-    settings.site_tagline || 'Fully Managed Hosting & Instant Custom Domains';
+    settings.site_tagline ||
+    t('nav.brandTaglineFallback', 'Fully Managed Hosting & Instant Custom Domains');
   const safeLogo = isSafeBrandAssetUrl(settings.logo_url) ? settings.logo_url : null;
 
   return (
@@ -102,27 +108,27 @@ export function AppShell({
 
       {/* Strict 3-zone Top Bar (static on mobile so fixed height stays under 15% cap) */}
       <header className="bg-[#06080F]/85 backdrop-blur-xl border-b border-white/[0.08] shadow-[inset_0_-1px_0_rgba(255,255,255,0.03)] md:sticky md:top-0 md:z-30">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-15 flex items-center justify-between gap-4 sm:gap-8">
-          <div className="flex items-center gap-2.5 shrink-0 min-w-0">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-15 flex items-center justify-between gap-2 sm:gap-6">
+          <div className="flex items-center gap-2 shrink-1 min-w-0">
             <a
               href="/"
               onClick={(e) => {
                 e.preventDefault();
                 onNavigate('/');
               }}
-              className="inline-flex items-center gap-2.5 font-display text-base sm:text-[17px] font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded"
+              className="inline-flex items-center gap-2 font-display text-sm sm:text-[17px] font-bold tracking-tight text-white whitespace-nowrap min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded"
             >
               {safeLogo && (
                 <img
                   src={safeLogo}
                   alt={brandName}
-                  className="h-7 max-w-[120px] object-contain shrink-0"
+                  className="h-6 sm:h-7 max-w-[96px] sm:max-w-[120px] object-contain shrink-0"
                 />
               )}
-              <span>{brandName}</span>
+              <span className="truncate">{brandName}</span>
             </a>
-            <span className="hidden lg:inline-flex items-center rounded-md border border-indigo-400/20 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-indigo-300/90 whitespace-nowrap">
-              by ZxStudio
+            <span className="hidden lg:inline-flex items-center rounded-md border border-indigo-400/20 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-indigo-300/90 whitespace-nowrap shrink-0">
+              {t('nav.byStudio', 'by ZxStudio')}
             </span>
           </div>
 
@@ -144,7 +150,7 @@ export function AppShell({
                       : 'text-slate-400 border-transparent hover:text-slate-100 hover:border-white/20'
                   }`}
                 >
-                  {item.label}
+                  {t(item.labelKey, item.label)}
                 </a>
               );
             })}
@@ -154,13 +160,45 @@ export function AppShell({
               className="py-1.5 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 border-transparent text-slate-400 hover:text-indigo-200 hover:border-indigo-400/50 transition-colors inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded-sm"
             >
               <Headphones className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
-              <span>Support</span>
+              <span>{t('nav.support', 'Support')}</span>
             </button>
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Compact 1-Click Bangla / English Translator Switcher */}
+            <div
+              role="group"
+              aria-label={t('nav.langSwitchLabel', 'Switch language (English / বাংলা)')}
+              className="inline-flex items-center rounded-lg border border-white/[0.12] bg-white/[0.04] p-0.5 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => setLocale('en')}
+                aria-pressed={locale === 'en'}
+                className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  locale === 'en'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => setLocale('bn')}
+                aria-pressed={locale === 'bn'}
+                className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  locale === 'bn'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                বাংলা
+              </button>
+            </div>
+
             {currentUser ? (
-              <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] pl-2.5 pr-1.5 py-1 text-xs text-slate-200">
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] pl-2 pr-1 py-1 text-xs text-slate-200">
                 <User className="h-3.5 w-3.5 text-indigo-300 shrink-0" aria-hidden="true" />
                 <span className="hidden sm:inline max-w-[110px] truncate font-medium">
                   {currentUser.full_name}
@@ -168,8 +206,8 @@ export function AppShell({
                 <button
                   type="button"
                   onClick={onSignOut}
-                  aria-label="Sign out"
-                  title="Sign out"
+                  aria-label={t('nav.signOut', 'Sign out')}
+                  title={t('nav.signOut', 'Sign out')}
                   className="p-1 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
                 >
                   <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
@@ -183,23 +221,23 @@ export function AppShell({
                   onNavigate('/login');
                 }}
                 aria-current={route === '/login' || route === '/signup' ? 'page' : undefined}
-                className={`px-3 py-2 text-xs sm:text-sm font-medium rounded-lg border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs sm:text-sm font-medium rounded-lg border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   route === '/login' || route === '/signup'
                     ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-200'
                     : 'border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-slate-200'
                 }`}
               >
-                <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Sign In</span>
+                <LogIn className="h-3.5 w-3.5 hidden sm:inline" aria-hidden="true" />
+                <span>{t('nav.signIn', 'Sign In')}</span>
               </a>
             )}
 
             <button
               type="button"
               onClick={onPrimaryAction}
-              className="awd-btn-primary px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#06080F]"
+              className="awd-btn-primary px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm font-medium text-white rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#06080F]"
             >
-              New Order
+              {t('nav.newOrder', 'New Order')}
             </button>
           </div>
         </div>
@@ -223,7 +261,7 @@ export function AppShell({
             <button
               type="button"
               onClick={onDismissNotice}
-              aria-label="Dismiss notification"
+              aria-label={t('nav.dismissNotice', 'Dismiss notification')}
               className="p-0.5 text-current opacity-75 hover:opacity-100 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-current rounded"
             >
               <X className="h-4 w-4" />
@@ -247,7 +285,7 @@ export function AppShell({
               />
             )}
             <span className="truncate">
-              {brandName} · <span className="text-indigo-300/80 font-medium">Powered by ZxStudio</span>
+              {brandName} · <span className="text-indigo-300/80 font-medium">{t('nav.poweredBy', 'Powered by ZxStudio')}</span>
             </span>
           </span>
           <div className="flex items-center gap-3 shrink-0">
@@ -256,7 +294,7 @@ export function AppShell({
               onClick={onOpenSupport}
               className="text-indigo-300 hover:text-indigo-200 font-medium transition-colors"
             >
-              Support
+              {t('nav.support', 'Support')}
             </button>
             {!isAdmin && (
               <a
@@ -267,7 +305,7 @@ export function AppShell({
                 }}
                 className="text-slate-500 hover:text-slate-300 transition-colors shrink-0"
               >
-                Admin
+                {t('nav.admin', 'Admin')}
               </a>
             )}
           </div>
@@ -290,18 +328,18 @@ export function AppShell({
             </span>
             <span className="text-slate-600" aria-hidden="true">·</span>
             <span className="inline-flex items-center rounded-md border border-indigo-400/20 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300 shrink-0">
-              Powered by ZxStudio
+              {t('nav.poweredBy', 'Powered by ZxStudio')}
             </span>
           </div>
           <div className="flex items-center gap-4 shrink-0">
-            <span>Enterprise-Grade Security · Automated SSL · 24/7 Cloud Uptime</span>
+            <span>{t('nav.footerTrust', 'Enterprise-Grade Security · Automated SSL · 24/7 Cloud Uptime')}</span>
             <button
               type="button"
               onClick={onOpenSupport}
               className="text-indigo-300 hover:text-indigo-200 font-medium transition-colors inline-flex items-center gap-1"
             >
               <Headphones className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Support</span>
+              <span>{t('nav.support', 'Support')}</span>
             </button>
             <a
               href="/admin"
@@ -311,7 +349,7 @@ export function AppShell({
               }}
               className="text-slate-500 hover:text-slate-200 transition-colors"
             >
-              Admin
+              {t('nav.admin', 'Admin')}
             </a>
           </div>
         </div>
@@ -337,7 +375,7 @@ export function AppShell({
                 }`}
               >
                 <Icon className="h-4 w-4" aria-hidden="true" />
-                <span>{item.mobileLabel}</span>
+                <span>{t(item.labelKey, item.mobileLabel)}</span>
               </button>
             );
           })}

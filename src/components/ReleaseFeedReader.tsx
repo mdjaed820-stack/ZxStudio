@@ -13,6 +13,7 @@ import {
   type ExternalReleaseFeedData,
   type ExternalReleaseFeedItem,
 } from '../../lib/types';
+import { useI18n } from '../lib/i18n';
 import { HighlightText } from './MotionPrimitives';
 import { formatRelativeDate } from './StatusText';
 
@@ -124,6 +125,7 @@ export function ReleaseFeedReader({
   compact = false,
   onFeedLoaded,
 }: ReleaseFeedReaderProps) {
+  const { t } = useI18n();
   const safeFeedHref = safeHttpsUrl(project.release_feed_url);
   const cacheKey = `${project.id}|${safeFeedHref ?? ''}`;
 
@@ -239,7 +241,7 @@ export function ReleaseFeedReader({
         <div className="flex items-center gap-2.5 min-w-0">
           <Rss className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />
           <p className="text-xs text-slate-400">
-            No live release feed URL configured for this product yet.
+            {t('releases.noFeedConfigured', 'No live release feed URL configured for this product yet.')}
           </p>
         </div>
         <span className="font-mono text-[11px] text-slate-500 shrink-0">

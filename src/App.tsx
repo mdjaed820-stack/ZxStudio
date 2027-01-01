@@ -17,6 +17,7 @@ import { OrderModal } from './components/OrderModal';
 import { ReleasesView } from './components/ReleasesView';
 import { SupportWidgetModal } from './components/SupportWidgetModal';
 import { useControlStore } from './lib/controlStore';
+import { useI18n } from './lib/i18n';
 
 function readRouteFromPath(): RoutePath {
   const path = window.location.pathname;
@@ -38,6 +39,7 @@ function isProtectedAdminRoute(r: RoutePath): boolean {
 
 export default function App() {
   const store = useControlStore();
+  const { t } = useI18n();
   const [route, setRoute] = useState<RoutePath>(readRouteFromPath);
   // Strict fail-closed admin session state (verified via HttpOnly cookie / POST /api/admin/login)
   const [isAdminSession, setIsAdminSession] = useState<boolean>(false);
@@ -216,7 +218,7 @@ export default function App() {
       {(route === '/orders' || route === '/dashboard') &&
         (!store.authChecked ? (
           <div className="max-w-md mx-auto my-14 awd-surface rounded-2xl p-8 text-center text-xs text-slate-400">
-            Checking your session…
+            {t('auth.checkingSession', 'Checking your session…')}
           </div>
         ) : store.currentUser ? (
           <DashboardView
@@ -253,10 +255,13 @@ export default function App() {
             </div>
             <div className="space-y-1.5">
               <h1 id="orders-signin-title" className="text-xl font-bold text-white">
-                Please sign in to view your orders
+                {t('auth.ordersSignInTitle', 'Please sign in to view your orders')}
               </h1>
               <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-                Sign in with your account or Google to access your ordered websites, domain settings, and renewals.
+                {t(
+                  'auth.ordersSignInDesc',
+                  'Sign in with your account or Google to access your ordered websites, domain settings, and renewals.'
+                )}
               </p>
             </div>
             <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-1">
@@ -265,14 +270,14 @@ export default function App() {
                 onClick={() => navigate('/login')}
                 className="awd-btn-primary w-full sm:w-auto h-10 px-5 rounded-xl text-xs font-semibold text-white"
               >
-                Sign In / Google Login
+                {t('auth.signInGoogle', 'Sign In / Google Login')}
               </button>
               <button
                 type="button"
                 onClick={() => navigate('/signup')}
                 className="w-full sm:w-auto h-10 px-4 rounded-xl border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-slate-200 transition-colors"
               >
-                Create Account
+                {t('auth.createAccount', 'Create Account')}
               </button>
             </div>
             <div className="pt-2 border-t border-white/[0.08]">
@@ -281,7 +286,7 @@ export default function App() {
                 onClick={() => navigate('/')}
                 className="text-xs text-slate-400 hover:text-indigo-300 transition-colors"
               >
-                Browse Catalog
+                {t('auth.browseCatalog', 'Browse Catalog')}
               </button>
             </div>
           </section>
@@ -321,13 +326,16 @@ export default function App() {
           </div>
           <div className="space-y-1.5">
             <p className="font-mono text-[11px] uppercase tracking-[0.16em] text-rose-300">
-              403 · Admin Access Only
+              {t('docs.badge', '403 · Admin Access Only')}
             </p>
             <h1 id="docs-denied-title" className="text-xl sm:text-2xl font-bold text-white">
-              Internal Setup Documentation Is Restricted
+              {t('docs.title', 'Internal Setup Documentation Is Restricted')}
             </h1>
             <p className="text-sm text-slate-400 leading-relaxed">
-              Platform setup guides and internal deployment tools are restricted to authorized administrators.
+              {t(
+                'docs.desc',
+                'Platform setup guides and internal deployment tools are restricted to authorized administrators.'
+              )}
             </p>
           </div>
           <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
@@ -336,14 +344,14 @@ export default function App() {
               onClick={() => navigate('/')}
               className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white"
             >
-              Return to Catalog
+              {t('docs.returnCatalog', 'Return to Catalog')}
             </button>
             <button
               type="button"
               onClick={() => navigate('/admin/docs')}
               className="h-10 px-4 rounded-lg border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-slate-200 transition-colors"
             >
-              Admin Sign In
+              {t('docs.adminSignIn', 'Admin Sign In')}
             </button>
           </div>
         </section>
@@ -437,7 +445,7 @@ export default function App() {
           />
         ) : (
           <div className="max-w-md mx-auto my-14 awd-surface rounded-2xl p-8 text-center text-xs text-slate-400">
-            Checking admin session…
+            {t('auth.checkingAdminSession', 'Checking admin session…')}
           </div>
         ))}
 

@@ -45,6 +45,8 @@ import {
   type SystemSettings,
 } from '../../lib/types';
 import type { ActionResult, ForceSyncKvActionResult } from '../lib/controlStore';
+import { formatRelativeDateForLocale, toBanglaDigits } from '../lib/banglaTranslator';
+import { useI18n } from '../lib/i18n';
 import {
   AnimatedCounter,
   EmptyStateIllustration,
@@ -53,7 +55,7 @@ import {
 } from './MotionPrimitives';
 import { ProjectDetailsModal } from './ProjectDetailsModal';
 import { ScrollReveal } from './ScrollReveal';
-import { DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
+import { DeploymentStatusText, formatBdt } from './StatusText';
 
 interface DashboardViewProps {
   currentUser: Buyer;
@@ -91,11 +93,11 @@ interface DashboardViewProps {
 
 type OrderFilter = 'all' | 'live' | 'attention' | 'preview';
 
-const PROGRESS_STEPS = [
-  'Order placed',
-  'Payment verified',
-  'Domain connected',
-  'Live site',
+const PROGRESS_STEP_KEYS = [
+  { key: 'dash.stepPlaced' as const, fallback: 'Order placed' },
+  { key: 'dash.stepVerified' as const, fallback: 'Payment verified' },
+  { key: 'dash.stepConnected' as const, fallback: 'Domain connected' },
+  { key: 'dash.stepLive' as const, fallback: 'Live site' },
 ];
 
 function getProgressIndex(status: DeploymentRecord['status']): number {
@@ -199,6 +201,7 @@ export function DashboardView({
   onNotifyCopy,
   onGoCatalog,
 }: DashboardViewProps) {
+  const { locale, t } = useI18n();
   const activeManagedRoot = resolveActiveManagedRootDomain(publicManagedDomains, 'reseller');
   const [searchQuery, setSearchQuery] = useState('');
   const [orderFilter, setOrderFilter] = useState<OrderFilter>('all');
@@ -401,13 +404,16 @@ export function DashboardView({
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-white/[0.08]">
           <div>
             <p className="font-mono text-xs uppercase tracking-[0.16em] text-indigo-300/90">
-              Client Launch Portal
+              {t('dash.eyebrow', 'Client Launch Portal')}
             </p>
             <h1 className="mt-2 text-2xl sm:text-4xl font-bold tracking-tight bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent">
-              My Orders &amp; Sites
+              {t('dash.title', 'My Orders & Sites')}
             </h1>
             <p className="mt-1.5 text-sm text-slate-400">
-              Manage renewals, verify domain health, connect custom domains from preview mode, or contact support for any order.
+              {t(
+                'dash.subtitle',
+                'Manage renewals, verify domain health, connect custom domains from preview mode, or contact support for any order.'
+              )}
             </p>
           </div>
           <button
@@ -415,7 +421,7 @@ export function DashboardView({
             onClick={onGoCatalog}
             className="awd-btn-primary h-10 px-4 rounded-xl text-sm font-medium text-white whitespace-nowrap self-start sm:self-auto"
           >
-            Browse Packages
+            {t('dash.browsePackages', 'Browse Packages')}
           </button>
         </div>
       </ScrollReveal>
@@ -425,14 +431,18 @@ export function DashboardView({
         <ScrollReveal immediate delayMs={40}>
           <div className="grid grid-cols-3 gap-3 sm:gap-4">
             <div className="awd-surface rounded-2xl p-4 sm:p-5">
-              <div className="text-[11px] sm:text-xs text-slate-400">Total Orders</div>
+              <div className="text-[11px] sm:text-xs text-slate-400">
+                {t('dash.totalOrders', 'Total Orders')}
+              </div>
               <div className="mt-1 text-xl sm:text-2xl font-bold font-display text-white">
                 <AnimatedCounter value={buyerOrders.length} />
               </div>
             </div>
             <div className="awd-surface rounded-2xl p-4 sm:p-5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] sm:text-xs text-slate-400">Live &amp; Online</span>
+                <span className="text-[11px] sm:text-xs text-slate-400">
+                  {t('dash.liveOnline', 'Live & Online')}
+                </span>
                 <span
                   className="awd-pulse-dot h-2 w-2 rounded-full bg-emerald-400 text-emerald-400 shrink-0"
                   aria-hidden="true"
@@ -443,7 +453,9 @@ export function DashboardView({
               </div>
             </div>
             <div className="awd-surface rounded-2xl p-4 sm:p-5">
-              <div className="text-[11px] sm:text-xs text-slate-400">Needs Action</div>
+              <div className="text-[11px] sm:text-xs text-slate-400">
+                {t('dash.needsAction', 'Needs Action')}
+              </div>
               <div
                 className={`mt-1 text-xl sm:text-2xl font-bold font-display ${
                   attentionCount > 0 ? 'text-amber-300' : 'text-slate-300'
@@ -469,8 +481,8 @@ export function DashboardView({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search domain, Order ID, or TrxID…"
-                aria-label="Search your orders"
+                placeholder={t('dash.searchPlaceholder', 'Search domain, Order ID, or TrxID…')}
+                aria-label={t('dash.searchPlaceholder', 'Search your orders')}
                 className="w-full h-10 pl-9 pr-8 rounded-xl bg-white/[0.04] border border-white/[0.09] text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/70 transition-colors"
               />
               {searchQuery && (
@@ -492,10 +504,25 @@ export function DashboardView({
             >
               {(
                 [
-                  { id: 'all', label: `All (${buyerOrders.length})` },
-                  { id: 'live', label: `Live (${liveCount})` },
-                  { id: 'attention', label: `Action Needed (${attentionCount})` },
-                  { id: 'preview', label: 'Preview' },
+                  {
+                    id: 'all',
+                    label: t('dash.filterAll', 'All ({n})', {
+                      n: locale === 'bn' ? toBanglaDigits(buyerOrders.length) : buyerOrders.length,
+                    }),
+                  },
+                  {
+                    id: 'live',
+                    label: t('dash.filterLive', 'Live ({n})', {
+                      n: locale === 'bn' ? toBanglaDigits(liveCount) : liveCount,
+                    }),
+                  },
+                  {
+                    id: 'attention',
+                    label: t('dash.filterAttention', 'Action Needed ({n})', {
+                      n: locale === 'bn' ? toBanglaDigits(attentionCount) : attentionCount,
+                    }),
+                  },
+                  { id: 'preview', label: t('dash.filterPreview', 'Preview') },
                 ] as Array<{ id: OrderFilter; label: string }>
               ).map((tab) => {
                 const active = orderFilter === tab.id;
@@ -518,27 +545,36 @@ export function DashboardView({
           </div>
 
           <p className="text-xs text-slate-400 tabular-nums shrink-0">
-            Showing {filteredOrders.length} of {buyerOrders.length} order{buyerOrders.length === 1 ? '' : 's'}
+            {t('dash.showingOrders', 'Showing {shown} of {total} orders', {
+              shown: locale === 'bn' ? toBanglaDigits(filteredOrders.length) : filteredOrders.length,
+              total: locale === 'bn' ? toBanglaDigits(buyerOrders.length) : buyerOrders.length,
+            })}
           </p>
         </div>
       )}
 
       {loading && buyerOrders.length === 0 ? (
         <div className="awd-surface rounded-2xl p-10 text-center text-sm text-slate-400">
-          Loading your orders…
+          {t('dash.loadingOrders', 'Loading your orders…')}
         </div>
       ) : buyerOrders.length === 0 ? (
         <EmptyStateIllustration
-          title="No orders yet"
-          description="Order a web package from the catalog with your custom domain or a free preview subdomain to launch immediately."
-          actionLabel="Browse Catalog"
+          title={t('dash.noOrdersTitle', 'No orders yet')}
+          description={t(
+            'dash.noOrdersDesc',
+            'Order a web package from the catalog with your custom domain or a free preview subdomain to launch immediately.'
+          )}
+          actionLabel={t('auth.browseCatalog', 'Browse Catalog')}
           onAction={onGoCatalog}
         />
       ) : filteredOrders.length === 0 ? (
         <EmptyStateIllustration
-          title="No matching orders"
-          description="No site orders match your current search or filter selection."
-          actionLabel="Reset Search & Filters"
+          title={t('dash.noMatchTitle', 'No matching orders')}
+          description={t(
+            'dash.noMatchDesc',
+            'No site orders match your current search or filter selection.'
+          )}
+          actionLabel={t('dash.resetFilters', 'Reset Search & Filters')}
           onAction={() => {
             setSearchQuery('');
             setOrderFilter('all');
@@ -751,7 +787,9 @@ export function DashboardView({
                     {/* Color-coded Renewal Countdown + 1-click Renew Now */}
                     <div className="flex flex-wrap sm:flex-col sm:items-end items-center justify-between gap-2 shrink-0">
                       <div className="text-left sm:text-right text-xs tabular-nums">
-                        <span className="text-slate-500 block">Renewal status</span>
+                        <span className="text-slate-500 block">
+                          {t('dash.renewalStatus', 'Renewal status')}
+                        </span>
                         <span
                           className={`inline-flex items-center gap-1.5 font-semibold mt-0.5 ${
                             renewal.state === 'expired'
@@ -793,7 +831,9 @@ export function DashboardView({
                           }`}
                         >
                           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                          Renew Now ({formatBdt(proj?.renewal_bdt ?? Math.round(dep.amount_bdt * 0.25))})
+                          {t('dash.renewNow', 'Renew Now ({price})', {
+                            price: formatBdt(proj?.renewal_bdt ?? Math.round(dep.amount_bdt * 0.25)),
+                          })}
                         </button>
                       )}
                     </div>
@@ -802,11 +842,11 @@ export function DashboardView({
                   {/* Lifecycle Progress Steps */}
                   {dep.status !== 'cancelled_ns_expired' && (
                     <ol className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4 border-t border-white/[0.06]">
-                      {PROGRESS_STEPS.map((label, sIdx) => {
+                      {PROGRESS_STEP_KEYS.map((step, sIdx) => {
                         const done = sIdx <= stepIndex && dep.status !== 'awaiting_payment';
                         const active = sIdx === stepIndex && dep.status !== 'live';
                         return (
-                          <li key={label} className="flex items-center gap-2">
+                          <li key={step.key} className="flex items-center gap-2">
                             <span
                               className={`h-6 w-6 rounded-full text-xs font-semibold flex items-center justify-center shrink-0 tabular-nums ${
                                 done
@@ -816,14 +856,20 @@ export function DashboardView({
                                     : 'bg-white/[0.06] text-slate-500'
                               }`}
                             >
-                              {done && sIdx < stepIndex ? <Check className="h-3.5 w-3.5" /> : sIdx + 1}
+                              {done && sIdx < stepIndex ? (
+                                <Check className="h-3.5 w-3.5" />
+                              ) : locale === 'bn' ? (
+                                toBanglaDigits(sIdx + 1)
+                              ) : (
+                                sIdx + 1
+                              )}
                             </span>
                             <span
                               className={`text-xs ${
                                 done || active ? 'font-medium text-slate-100' : 'text-slate-500'
                               }`}
                             >
-                              {label}
+                              {t(step.key, step.fallback)}
                             </span>
                           </li>
                         );
@@ -1000,7 +1046,7 @@ export function DashboardView({
                               onClick={() => handlePaySubmit(dep.id)}
                               className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white"
                             >
-                              Submit TrxID
+                              {t('dash.submitTrxId', 'Submit TrxID')}
                             </button>
                             <button
                               type="button"
@@ -1010,14 +1056,17 @@ export function DashboardView({
                               }}
                               className="awd-press h-10 px-3 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06]"
                             >
-                              Cancel
+                              {t('order.cancel', 'Cancel')}
                             </button>
                           </div>
                         </div>
                       ) : (
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                           <p className="text-sm text-slate-300">
-                            Payment pending. Complete instant checkout via TakaPulse or submit a manual TrxID to launch your site.
+                            {t(
+                              'dash.pendingPayBanner',
+                              'Payment pending. Complete instant checkout via TakaPulse or submit a manual TrxID to launch your site.'
+                            )}
                           </p>
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
                             {settings.takapulse_enabled && (
@@ -1029,7 +1078,7 @@ export function DashboardView({
                                     rel="noopener noreferrer"
                                     className="awd-press h-10 px-3.5 rounded-lg border border-indigo-400/35 bg-indigo-500/12 hover:bg-indigo-500/20 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 whitespace-nowrap"
                                   >
-                                    Hosted Checkout
+                                    {t('dash.hostedCheckout', 'Hosted Checkout')}
                                     <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                                   </a>
                                 )}
@@ -1039,7 +1088,7 @@ export function DashboardView({
                                   className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap"
                                 >
                                   <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                  Pay via TakaPulse
+                                  {t('dash.payViaTakaPulse', 'Pay via TakaPulse')}
                                 </button>
                               </>
                             )}
@@ -1048,7 +1097,7 @@ export function DashboardView({
                               onClick={() => setPayingId(dep.id)}
                               className="awd-press h-10 px-3.5 rounded-lg border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200 whitespace-nowrap"
                             >
-                              Manual TrxID
+                              {t('order.manualTrx', 'Manual TrxID')}
                             </button>
                           </div>
                         </div>
@@ -1072,7 +1121,7 @@ export function DashboardView({
                         </h3>
                         {dep.ns_deadline_at && (
                           <span className="text-xs text-amber-400 font-medium tabular-nums">
-                            Deadline {formatRelativeDate(dep.ns_deadline_at)} (connect within 72 hours)
+                            Deadline {formatRelativeDateForLocale(dep.ns_deadline_at, locale)} (connect within 72 hours)
                           </span>
                         )}
                       </div>
@@ -1224,7 +1273,9 @@ export function DashboardView({
                               className={`h-3.5 w-3.5 ${isSyncingKv ? 'animate-spin' : ''}`}
                               aria-hidden="true"
                             />
-                            {isSyncingKv ? 'Syncing KV…' : 'Force Sync KV'}
+                            {isSyncingKv
+                              ? t('dash.syncingKv', 'Syncing KV…')
+                              : t('dash.forceSyncKv', 'Force Sync KV')}
                           </button>
                         )}
                         {hasUpdate && !isExpired && onRequestSiteUpdate && (
@@ -1234,7 +1285,7 @@ export function DashboardView({
                             className="awd-press h-10 px-4 rounded-xl border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-200 inline-flex items-center gap-1.5 whitespace-nowrap"
                           >
                             <ArrowUpCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                            Update Now
+                            {t('dash.updateNow', 'Update Now')}
                           </button>
                         )}
                         {liveHref && dep.status === 'live' && (
@@ -1244,7 +1295,7 @@ export function DashboardView({
                             rel="noopener noreferrer"
                             className="awd-btn-primary h-10 px-4 rounded-xl text-xs font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap"
                           >
-                            Open Live Site
+                            {t('dash.openLiveSite', 'Open Live Site')}
                             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                           </a>
                         )}
@@ -1420,7 +1471,7 @@ export function DashboardView({
                           <span className="font-semibold">{sslBadge}</span>
                           {(dnsHealth?.checkedAt || dep.ssl_last_checked_at) && (
                             <span className="font-mono text-[10px] opacity-75">
-                              Checked {formatRelativeDate((dnsHealth?.checkedAt || dep.ssl_last_checked_at)!)}
+                              {formatRelativeDateForLocale((dnsHealth?.checkedAt || dep.ssl_last_checked_at)!, locale)}
                             </span>
                           )}
                         </div>
@@ -1446,7 +1497,9 @@ export function DashboardView({
                             className="awd-press h-9 px-3 rounded-lg border border-indigo-400/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                           >
                             <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                            {hasCustomDomain ? 'Change Domain' : 'Add / Connect Domain'}
+                            {hasCustomDomain
+                              ? t('dash.changeDomain', 'Change Domain')
+                              : t('dash.addConnectDomain', 'Add / Connect Domain')}
                           </button>
                           {hasCustomDomain && (
                             <button
@@ -1455,7 +1508,7 @@ export function DashboardView({
                               className="awd-press h-9 px-3 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                             >
                               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              Remove Domain
+                              {t('dash.removeDomain', 'Remove Domain')}
                             </button>
                           )}
                         </>
@@ -1471,7 +1524,9 @@ export function DashboardView({
                         ) : (
                           <Activity className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
                         )}
-                        {isCheckingDns ? 'Checking...' : 'Check DNS & SSL'}
+                        {isCheckingDns
+                          ? t('dash.checking', 'Checking...')
+                          : t('dash.checkDnsSsl', 'Check DNS & SSL')}
                       </button>
                       <button
                         type="button"
@@ -1484,7 +1539,7 @@ export function DashboardView({
                         className="awd-press h-9 px-3 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                       >
                         <Info className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
-                        View Details
+                        {t('dash.viewDetails', 'View Details')}
                       </button>
                       <button
                         type="button"
@@ -1495,7 +1550,7 @@ export function DashboardView({
                         className="awd-press h-9 px-3 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                       >
                         <LifeBuoy className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
-                        Contact Support
+                        {t('dash.contactSupport', 'Contact Support')}
                         {orderTickets.length > 0 && (
                           <span className="font-mono text-[11px] text-slate-400">
                             ({orderTickets.length})
@@ -1506,7 +1561,9 @@ export function DashboardView({
 
                     {dep.expires_at && (
                       <span className="text-[11px] text-slate-500 tabular-nums">
-                        Cycle ends {formatRelativeDate(dep.expires_at)}
+                        {t('dash.cycleEnds', 'Cycle ends {rel}', {
+                          rel: formatRelativeDateForLocale(dep.expires_at, locale),
+                        })}
                       </span>
                     )}
                   </div>
@@ -1612,7 +1669,7 @@ export function DashboardView({
                                         : 'text-indigo-300'
                                     }`}
                                   >
-                                    {t.status} · {formatRelativeDate(t.created_at)}
+                                    {t.status} · {formatRelativeDateForLocale(t.created_at, locale)}
                                   </span>
                                 </div>
                                 <p className="mt-1 text-slate-400 leading-relaxed">{t.message}</p>

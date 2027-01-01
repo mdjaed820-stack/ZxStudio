@@ -22,6 +22,8 @@ import {
   type SystemSettings,
 } from '../../lib/types';
 import type { ActionResult } from '../lib/controlStore';
+import { formatPlanLabelForLocale, toBanglaDigits } from '../lib/banglaTranslator';
+import { useI18n } from '../lib/i18n';
 import { formatBdt } from './StatusText';
 
 interface OrderModalProps {
@@ -68,6 +70,7 @@ export function OrderModal({
   onNotifyCopy,
   onOrderCreated,
 }: OrderModalProps) {
+  const { locale, t } = useI18n();
   const activeProjects = projects.filter((p) => p.is_active);
   const initialProject = project ?? activeProjects[0] ?? null;
   const [selectedId, setSelectedId] = useState(initialProject?.id ?? '');
@@ -182,7 +185,7 @@ export function OrderModal({
 
     if (mode === 'takapulse' && result.deploymentId) {
       const resolvedDomain = isFreeInstantAddress
-        ? 'Assigned automatically on launch'
+        ? t('order.autoAssigned', 'Assigned automatically on launch')
         : usePreview
           ? (slugPreview?.valid ? slugPreview.fullDomain : `${previewSlug.trim().toLowerCase()}.${activeManagedRoot}`)
           : (domainPreview?.valid ? domainPreview.normalized : domain.trim().toLowerCase());
@@ -253,24 +256,37 @@ export function OrderModal({
               </div>
             )}
             <h2 id="order-modal-title" className="text-lg font-semibold text-white">
-              {pendingCheckout ? 'Complete Your Payment' : 'Launch Your App'}
+              {pendingCheckout
+                ? t('order.completePayment', 'Complete Your Payment')
+                : t('order.launchYourApp', 'Launch Your App')}
             </h2>
             <p className="text-xs text-slate-400">
               {pendingCheckout
                 ? pendingCheckout.isFreeInstantAddress
-                  ? 'Your site goes live automatically right after payment.'
+                  ? t('order.subFreeInstant', 'Your site goes live automatically right after payment.')
                   : pendingCheckout.isPreviewSubdomain
-                    ? `Your free *.${activeManagedRoot} link goes live immediately once payment finishes.`
-                    : 'Your site starts launching immediately once payment finishes.'
+                    ? t(
+                        'order.subPreview',
+                        'Your free *.{root} link goes live immediately once payment finishes.',
+                        { root: activeManagedRoot }
+                      )
+                    : t('order.subCustom', 'Your site starts launching immediately once payment finishes.')
                 : isFreeInstantAddress
-                  ? 'No domain needed — launches directly on a free instant web link.'
-                  : `Use your own domain or launch free on a *.${activeManagedRoot} link.`}
+                  ? t(
+                      'order.hintFreeInstant',
+                      'No domain needed — launches directly on a free instant web link.'
+                    )
+                  : t(
+                      'order.hintPickLink',
+                      'Use your own domain or launch free on a *.{root} link.',
+                      { root: activeManagedRoot }
+                    )}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close order dialog"
+            aria-label={t('details.close', 'Close')}
             className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors shrink-0"
           >
             <X className="h-5 w-5" />
@@ -281,12 +297,12 @@ export function OrderModal({
           <div className="p-5 space-y-5">
             <div className="rounded-xl bg-[#080A10] border border-white/[0.1] p-4 space-y-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">App</span>
+                <span className="text-slate-400">{t('order.appLabel', 'App')}</span>
                 <span className="font-medium text-white">{pendingCheckout.projectName}</span>
               </div>
               {pendingCheckout.versionLabel && (
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-slate-400">Edition</span>
+                  <span className="text-slate-400">{t('order.editionLabel', 'Edition')}</span>
                   <span className="text-indigo-200 font-medium">
                     {pendingCheckout.versionLabel}
                   </span>
@@ -295,15 +311,15 @@ export function OrderModal({
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-400">
                   {pendingCheckout.isFreeInstantAddress
-                    ? 'Your link'
+                    ? t('order.yourLink', 'Your link')
                     : pendingCheckout.isPreviewSubdomain
-                      ? 'Free web link'
-                      : 'Your domain'}
+                      ? t('order.freeWebLink', 'Free web link')
+                      : t('order.yourDomain', 'Your domain')}
                 </span>
                 <span className="font-mono text-indigo-300">{pendingCheckout.domainNormalized}</span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">Invoice ID</span>
+                <span className="text-slate-400">{t('order.invoiceId', 'Invoice ID')}</span>
                 <button
                   type="button"
                   onClick={() => copyValue('invoice', 'Invoice ID', pendingCheckout.invoiceId)}
@@ -318,7 +334,9 @@ export function OrderModal({
                 </button>
               </div>
               <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.07]">
-                <span className="text-slate-300 font-medium">Total payable</span>
+                <span className="text-slate-300 font-medium">
+                  {t('order.totalPayable', 'Total payable')}
+                </span>
                 <span className="text-base font-bold font-display text-white tabular-nums">
                   {formatBdt(pendingCheckout.amountBdt)}
                 </span>
@@ -327,7 +345,7 @@ export function OrderModal({
 
             <div className="space-y-2">
               <span className="block text-xs font-medium text-slate-300">
-                Select payment method (BDT or USDT BEP20)
+                {t('order.selectPayMethod', 'Select payment method (BDT or USDT BEP20)')}
               </span>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 {(['bkash', 'nagad', 'rocket', 'usdt_bep20'] as PaymentMethod[]).map((m) => (
@@ -347,7 +365,11 @@ export function OrderModal({
               </div>
               {method === 'usdt_bep20' && (
                 <p className="text-[11px] text-emerald-300/90 tabular-nums">
-                  Approx. {estimateUsdtFromBdt(pendingCheckout.amountBdt)} USDT on BNB Smart Chain (BEP20) via TakaPulse.
+                  {t(
+                    'order.usdtApprox',
+                    'Approx. {usdt} USDT on BNB Smart Chain (BEP20) via TakaPulse.',
+                    { usdt: estimateUsdtFromBdt(pendingCheckout.amountBdt) }
+                  )}
                 </p>
               )}
             </div>
@@ -366,7 +388,7 @@ export function OrderModal({
                   rel="noopener noreferrer"
                   className="w-full h-11 px-4 rounded-lg border border-indigo-400/35 bg-indigo-500/12 hover:bg-indigo-500/20 text-sm font-medium text-indigo-200 inline-flex items-center justify-center gap-2 transition-colors"
                 >
-                  Open TakaPulse Hosted Checkout
+                  {t('order.openTakaPulse', 'Open TakaPulse Hosted Checkout')}
                   <ExternalLink className="h-4 w-4" aria-hidden="true" />
                 </a>
               )}
@@ -378,10 +400,10 @@ export function OrderModal({
               >
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                 {pendingCheckout.isFreeInstantAddress
-                  ? 'Confirm Payment & Auto-Launch'
+                  ? t('order.confirmAutoLaunch', 'Confirm Payment & Auto-Launch')
                   : pendingCheckout.isPreviewSubdomain
-                    ? 'Confirm Payment & Launch Link'
-                    : 'Confirm Payment & Continue'}
+                    ? t('order.confirmLaunchLink', 'Confirm Payment & Launch Link')
+                    : t('order.confirmContinue', 'Confirm Payment & Continue')}
               </button>
 
               <button
@@ -392,13 +414,13 @@ export function OrderModal({
                 }}
                 className="w-full h-10 px-4 rounded-lg border border-white/[0.1] text-xs font-medium text-slate-300 hover:bg-white/[0.05] transition-colors"
               >
-                View Order in Orders Dashboard
+                {t('order.viewDashboard', 'View Order in Orders Dashboard')}
               </button>
             </div>
 
             <p className="flex items-center justify-center gap-1.5 text-[11px] text-slate-400">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-              Safe, Verified Checkout · Automatic Setup After Payment
+              {t('order.safeCheckout', 'Safe, Verified Checkout · Automatic Setup After Payment')}
             </p>
           </div>
         ) : (
@@ -406,7 +428,7 @@ export function OrderModal({
             <div>
               <div className="flex items-center justify-between gap-2 mb-1.5">
                 <label htmlFor="order-project" className="block text-sm font-medium text-slate-200">
-                  Selected App
+                  {t('order.selectedApp', 'Selected App')}
                 </label>
                 {demoHref && (
                   <a
@@ -415,7 +437,7 @@ export function OrderModal({
                     rel="noopener noreferrer"
                     className="text-xs font-medium text-indigo-300 hover:text-indigo-200 inline-flex items-center gap-1"
                   >
-                    Open Live Demo
+                    {t('details.openLiveDemo', 'Open Live Demo')}
                     <ExternalLink className="h-3 w-3" aria-hidden="true" />
                   </a>
                 )}
@@ -434,15 +456,34 @@ export function OrderModal({
                 {activeProjects.map((p) => {
                   const defRel = getDefaultProductRelease(p);
                   const optPrice = defRel ? defRel.price_bdt : p.price_bdt;
+                  const pLabel =
+                    locale === 'bn'
+                      ? formatPlanLabelForLocale(p.tier_name, 'bn')
+                      : getPublicPlanLabel(p.tier_name);
                   return (
                     <option key={p.id} value={p.id}>
-                      {p.name} — {formatBdt(optPrice)} ({getPublicPlanLabel(p.tier_name)})
+                      {p.name} — {formatBdt(optPrice)} ({pLabel})
                     </option>
                   );
                 })}
               </select>
               <p className="text-xs text-slate-400 mt-1.5 tabular-nums">
-                Setup {formatBdt(effectivePriceBdt)} · Renewal {formatBdt(currentProject.renewal_bdt)} / {currentProject.billing_days} days · {getPublicPlanLabel(currentProject.tier_name)}
+                {t(
+                  'order.setupRenewalLine',
+                  'Setup {setup} · Renewal {renewal} / {days} days · {plan}',
+                  {
+                    setup: formatBdt(effectivePriceBdt),
+                    renewal: formatBdt(currentProject.renewal_bdt),
+                    days:
+                      locale === 'bn'
+                        ? toBanglaDigits(currentProject.billing_days)
+                        : currentProject.billing_days,
+                    plan:
+                      locale === 'bn'
+                        ? formatPlanLabelForLocale(currentProject.tier_name, 'bn')
+                        : getPublicPlanLabel(currentProject.tier_name),
+                  }
+                )}
               </p>
             </div>
 
@@ -451,7 +492,7 @@ export function OrderModal({
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="order-release-version" className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-200">
                     <Tag className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
-                    Choose Edition
+                    {t('order.chooseEdition', 'Choose Edition')}
                   </label>
                 </div>
                 <div
@@ -485,7 +526,7 @@ export function OrderModal({
                             </span>
                             {rel.is_latest && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
-                                Recommended
+                                {t('catalog.recommended', 'Recommended')}
                               </span>
                             )}
                           </div>
@@ -511,17 +552,22 @@ export function OrderModal({
                 <Sparkles className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <div className="space-y-1 text-xs leading-relaxed">
                   <p className="font-semibold text-emerald-200">
-                    Free instant web link included — no domain needed
+                    {t('order.freeInstantTitle', 'Free instant web link included — no domain needed')}
                   </p>
                   <p className="text-slate-300">
-                    Your live HTTPS link is created automatically right after payment. You can still connect your own domain later anytime from My Orders.
+                    {t(
+                      'order.freeInstantDesc',
+                      'Your live HTTPS link is created automatically right after payment. You can still connect your own domain later anytime from My Orders.'
+                    )}
                   </p>
                 </div>
               </div>
             ) : (
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-medium text-slate-200">Pick Your Link</span>
+                  <span className="text-sm font-medium text-slate-200">
+                    {t('order.pickYourLink', 'Pick Your Link')}
+                  </span>
                   <div className="flex items-center gap-1 p-0.5 bg-white/[0.05] rounded-lg">
                     <button
                       type="button"
@@ -536,7 +582,7 @@ export function OrderModal({
                       }`}
                     >
                       <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                      Your Own Domain
+                      {t('order.ownDomainBtn', 'Your Own Domain')}
                     </button>
                     <button
                       type="button"
@@ -551,7 +597,7 @@ export function OrderModal({
                       }`}
                     >
                       <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                      Free Subdomain
+                      {t('order.freeSubdomainBtn', 'Free Subdomain')}
                     </button>
                   </div>
                 </div>
@@ -580,7 +626,7 @@ export function OrderModal({
                         }`}
                       >
                         {domainPreview.valid
-                          ? `Ready domain: ${domainPreview.normalized}`
+                          ? `${t('order.readyDomain', 'Ready domain:')} ${domainPreview.normalized}`
                           : domainPreview.error}
                       </p>
                     )}
@@ -614,12 +660,16 @@ export function OrderModal({
                         }`}
                       >
                         {slugPreview.valid
-                          ? `Your free link: https://${slugPreview.fullDomain}`
+                          ? `${t('order.yourFreeLink', 'Your free link:')} https://${slugPreview.fullDomain}`
                           : slugPreview.error}
                       </p>
                     ) : (
                       <p className="text-xs text-slate-400">
-                        Don&apos;t have a domain yet? Launch right away on a free <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span> link and connect your own domain later anytime.
+                        {t(
+                          'order.noDomainTip',
+                          "Don't have a domain yet? Launch right away on a free *.{root} link and connect your own domain later anytime.",
+                          { root: activeManagedRoot }
+                        )}
                       </p>
                     )}
                   </div>
@@ -629,7 +679,9 @@ export function OrderModal({
 
             <div className="pt-3 border-t border-white/[0.08] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-medium text-slate-200">Payment method</span>
+                <span className="text-sm font-medium text-slate-200">
+                  {t('order.paymentMethod', 'Payment method')}
+                </span>
                 <div className="flex items-center gap-1 p-0.5 bg-white/[0.05] rounded-lg">
                   {settings.takapulse_enabled && (
                     <button
@@ -639,7 +691,7 @@ export function OrderModal({
                         mode === 'takapulse' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
                       }`}
                     >
-                      Instant Pay
+                      {t('order.instantPay', 'Instant Pay')}
                     </button>
                   )}
                   <button
@@ -649,7 +701,7 @@ export function OrderModal({
                       mode === 'manual' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    Manual TrxID
+                    {t('order.manualTrx', 'Manual TrxID')}
                   </button>
                   <button
                     type="button"
@@ -658,7 +710,7 @@ export function OrderModal({
                       mode === 'later' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    Pay later
+                    {t('order.payLater', 'Pay later')}
                   </button>
                 </div>
               </div>
@@ -666,14 +718,24 @@ export function OrderModal({
               {mode === 'takapulse' && (
                 <div className="rounded-xl bg-indigo-950/30 border border-indigo-500/25 p-3.5 text-xs text-slate-300 leading-relaxed space-y-1">
                   <p className="font-medium text-indigo-200">
-                    Fast Checkout with bKash, Nagad &amp; Rocket
+                    {t('order.fastCheckoutTitle', 'Fast Checkout with bKash, Nagad & Rocket')}
                   </p>
                   <p className="text-slate-400">
                     {isFreeInstantAddress
-                      ? 'Complete payment to activate your free instant web link right away.'
+                      ? t(
+                          'order.tkpInstantDesc',
+                          'Complete payment to activate your free instant web link right away.'
+                        )
                       : domainMode === 'preview'
-                        ? `Complete payment to launch your free *.${activeManagedRoot} link automatically.`
-                        : 'Complete payment to start automatic launch with simple domain connection instructions.'}
+                        ? t(
+                            'order.tkpPreviewDesc',
+                            'Complete payment to launch your free *.{root} link automatically.',
+                            { root: activeManagedRoot }
+                          )
+                        : t(
+                            'order.tkpCustomDesc',
+                            'Complete payment to start automatic launch with simple domain connection instructions.'
+                          )}
                   </p>
                 </div>
               )}
@@ -681,8 +743,20 @@ export function OrderModal({
               {mode === 'manual' && (
                 <div className="space-y-3">
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Send <strong className="tabular-nums text-white">{formatBdt(effectivePriceBdt)}</strong> via{' '}
-                    <span className="capitalize text-slate-200">{method}</span> send-money to{' '}
+                    {locale === 'bn' ? (
+                      <>
+                        {t('order.manualSendPrefix', 'নিচের নম্বরে {method} সেন্ড-মানি করে', {
+                          method: formatPaymentMethodLabel(method),
+                        })}{' '}
+                        <strong className="tabular-nums text-white">{formatBdt(effectivePriceBdt)}</strong>{' '}
+                        {t('order.manualSendMiddle', 'পাঠান:')}{' '}
+                      </>
+                    ) : (
+                      <>
+                        Send <strong className="tabular-nums text-white">{formatBdt(effectivePriceBdt)}</strong> via{' '}
+                        <span className="capitalize text-slate-200">{method}</span> send-money to{' '}
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -707,7 +781,11 @@ export function OrderModal({
                         <Copy className="h-3 w-3 opacity-75" aria-hidden="true" />
                       )}
                     </button>
-                    , then enter your Transaction ID below.
+                    {locale === 'bn' ? (
+                      <> {t('order.manualSendSuffix', '— এরপর নিচে প্রেরকের নম্বর ও ট্রানজেকশন আইডি (TrxID) লিখুন।')}</>
+                    ) : (
+                      <>, then enter your Transaction ID below.</>
+                    )}
                   </p>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -730,7 +808,7 @@ export function OrderModal({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label htmlFor="order-sender" className="block text-xs font-medium text-slate-300 mb-1">
-                        Sender number
+                        {t('order.senderNumber', 'Sender number')}
                       </label>
                       <input
                         id="order-sender"
@@ -743,14 +821,14 @@ export function OrderModal({
                     </div>
                     <div>
                       <label htmlFor="order-trxid" className="block text-xs font-medium text-slate-300 mb-1">
-                        Transaction ID (TrxID)
+                        {t('order.trxIdLabel', 'Transaction ID (TrxID)')}
                       </label>
                       <input
                         id="order-trxid"
                         type="text"
                         value={trxId}
                         onChange={(e) => setTrxId(e.target.value.toUpperCase())}
-                        placeholder="Enter Transaction ID"
+                        placeholder={t('order.trxIdPlaceholder', 'Enter Transaction ID')}
                         className="w-full h-10 px-3 rounded-lg bg-[#080A10] border border-white/[0.12] text-sm font-mono uppercase text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
@@ -760,7 +838,10 @@ export function OrderModal({
 
               {mode === 'later' && (
                 <p className="text-xs text-slate-400">
-                  Your order will be saved in <span className="font-medium text-slate-200">Awaiting payment</span> status on your orders dashboard so you can complete checkout whenever you are ready.
+                  {t(
+                    'order.payLaterNote',
+                    'Your order will be saved in Awaiting payment status on your orders dashboard so you can complete checkout whenever you are ready.'
+                  )}
                 </p>
               )}
             </div>
@@ -777,17 +858,17 @@ export function OrderModal({
                 onClick={onClose}
                 className="h-11 px-4 rounded-lg border border-white/[0.12] text-sm font-medium text-slate-300 hover:bg-white/[0.06] transition-colors"
               >
-                Cancel
+                {t('order.cancel', 'Cancel')}
               </button>
               <button
                 type="submit"
                 className="awd-btn-primary h-11 px-5 rounded-lg text-sm font-medium text-white inline-flex items-center gap-1.5"
               >
                 {mode === 'takapulse'
-                  ? 'Continue to TakaPulse'
+                  ? t('order.continueTakaPulse', 'Continue to TakaPulse')
                   : mode === 'manual'
-                    ? 'Place Order & Submit TrxID'
-                    : 'Save Unpaid Order'}
+                    ? t('order.placeOrderTrx', 'Place Order & Submit TrxID')
+                    : t('order.saveUnpaid', 'Save Unpaid Order')}
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>

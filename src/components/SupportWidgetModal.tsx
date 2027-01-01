@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { resolveSafeSupportChannels, type SystemSettings } from '../../lib/types';
+import { useI18n } from '../lib/i18n';
 
 interface SupportWidgetModalProps {
   open: boolean;
@@ -24,6 +25,7 @@ export function SupportWidgetModal({
   onOpen,
   onClose,
 }: SupportWidgetModalProps) {
+  const { t } = useI18n();
   const channels = resolveSafeSupportChannels(settings);
   const brandName = settings.site_name || 'Auto Web Delivery';
   const hasAnyChannel = Boolean(
@@ -37,11 +39,11 @@ export function SupportWidgetModal({
         <button
           type="button"
           onClick={onOpen}
-          aria-label="Open customer support channels"
+          aria-label={t('nav.support', 'Support')}
           className="fixed bottom-18 right-4 md:bottom-6 md:right-6 z-40 h-11 px-4 rounded-full bg-[#0B0F1C]/95 hover:bg-indigo-600/95 border border-indigo-400/35 text-slate-100 hover:text-white shadow-[0_10px_30px_rgba(0,0,0,0.55),0_0_20px_rgba(99,102,241,0.22)] backdrop-blur-xl inline-flex items-center gap-2 text-xs font-medium transition-all duration-200 hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
         >
           <Headphones className="h-4 w-4 text-indigo-300 shrink-0" aria-hidden="true" />
-          <span>Support</span>
+          <span>{t('nav.support', 'Support')}</span>
         </button>
       )}
 
@@ -64,17 +66,17 @@ export function SupportWidgetModal({
                 </div>
                 <div className="min-w-0">
                   <h2 id="support-modal-title" className="text-base font-semibold text-white truncate">
-                    {brandName} Support
+                    {t('support.title', '{brand} Support', { brand: brandName })}
                   </h2>
                   <p className="text-xs text-slate-400 truncate">
-                    Fast help for orders, domains, and renewals
+                    {t('support.subtitle', 'Fast help for orders, domains, and renewals')}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="Close support dialog"
+                aria-label={t('support.close', 'Close')}
                 className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08]"
               >
                 <X className="h-4 w-4" />
@@ -84,7 +86,10 @@ export function SupportWidgetModal({
             <div className="p-5 space-y-3">
               {!hasAnyChannel ? (
                 <div className="rounded-xl bg-[#070910] border border-white/[0.08] p-4 text-center text-xs text-slate-400">
-                  Support contact channels are currently being updated. Please check back shortly.
+                  {t(
+                    'support.noChannels',
+                    'Support contact channels are currently being updated. Please check back shortly.'
+                  )}
                 </div>
               ) : (
                 <>
@@ -100,9 +105,11 @@ export function SupportWidgetModal({
                           <Send className="h-4 w-4" aria-hidden="true" />
                         </div>
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold text-white">Telegram Live Chat</div>
+                          <div className="text-sm font-semibold text-white">
+                            {t('support.telegramTitle', 'Telegram Live Chat')}
+                          </div>
                           <div className="text-xs text-slate-400 truncate">
-                            {channels.telegramDisplay} · Fastest response
+                            {channels.telegramDisplay} · {t('support.fastestResponse', 'Fastest response')}
                           </div>
                         </div>
                       </div>
@@ -125,9 +132,13 @@ export function SupportWidgetModal({
                           <MessageCircle className="h-4 w-4" aria-hidden="true" />
                         </div>
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold text-white">WhatsApp Support</div>
+                          <div className="text-sm font-semibold text-white">
+                            {t('support.whatsappTitle', 'WhatsApp Support')}
+                          </div>
                           <div className="text-xs text-slate-400 truncate">
-                            {channels.whatsappDisplay} · Direct messaging
+                            {t('support.whatsappSubtitle', '{display} · Direct messaging', {
+                              display: channels.whatsappDisplay ?? '',
+                            })}
                           </div>
                         </div>
                       </div>
@@ -148,9 +159,13 @@ export function SupportWidgetModal({
                           <Mail className="h-4 w-4" aria-hidden="true" />
                         </div>
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold text-white">Email Support</div>
+                          <div className="text-sm font-semibold text-white">
+                            {t('support.emailTitle', 'Email Support')}
+                          </div>
                           <div className="text-xs text-slate-400 truncate">
-                            {channels.emailDisplay} · Billing &amp; account help
+                            {t('support.emailSubtitle', '{display} · Billing & account help', {
+                              display: channels.emailDisplay ?? '',
+                            })}
                           </div>
                         </div>
                       </div>
@@ -164,13 +179,13 @@ export function SupportWidgetModal({
               )}
 
               <div className="pt-2 flex items-center justify-between text-[11px] text-slate-500">
-                <span>Typical reply under 15 minutes</span>
+                <span>{t('support.typicalReply', 'Typical reply under 15 minutes')}</span>
                 <button
                   type="button"
                   onClick={onClose}
                   className="text-slate-300 hover:text-white font-medium"
                 >
-                  Close
+                  {t('support.close', 'Close')}
                 </button>
               </div>
             </div>

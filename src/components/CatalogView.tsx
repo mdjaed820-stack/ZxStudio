@@ -12,6 +12,11 @@ import {
   type PublicManagedDomainOption,
   type TierName,
 } from '../../lib/types';
+import {
+  formatPlanLabelForLocale,
+  toBanglaDigits,
+} from '../lib/banglaTranslator';
+import { useI18n } from '../lib/i18n';
 import { MicroBadge } from './MotionPrimitives';
 import { PackagePreview } from './PackagePreview';
 import { ProjectDetailsModal } from './ProjectDetailsModal';
@@ -39,6 +44,7 @@ export function CatalogView({
   onGoDashboard,
   onGoReleases,
 }: CatalogViewProps) {
+  const { locale, t, td } = useI18n();
   const [tierFilter, setTierFilter] = useState<TierFilter>('all');
   const [selectedReleases, setSelectedReleases] = useState<Record<string, string>>({});
   const [detailProject, setDetailProject] = useState<CatalogProject | null>(null);
@@ -60,15 +66,32 @@ export function CatalogView({
           <div className="lg:col-span-7 flex flex-col justify-between gap-6">
             <div>
               <p className="font-mono text-xs uppercase tracking-[0.14em] text-indigo-300/90 awd-fade-in-up">
-                Ready Websites · Online Shops · Telegram Bots
+                {t('catalog.eyebrow', 'Ready Websites · Online Shops · Telegram Bots')}
               </p>
-              <h1 className="mt-3 text-3xl sm:text-5xl font-extrabold tracking-tight leading-[1.1] [text-wrap:balance] bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent awd-fade-in-up awd-delay-1">
-                Launch Your Own Website, Shop, or Telegram Bot in 2 Minutes — No Coding Needed.
+              <h1
+                className={`mt-3 text-3xl sm:text-5xl font-extrabold tracking-tight ${
+                  locale === 'bn' ? 'leading-[1.22]' : 'leading-[1.1]'
+                } [text-wrap:balance] bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent awd-fade-in-up awd-delay-1`}
+              >
+                {t(
+                  'catalog.heroTitle',
+                  'Launch Your Own Website, Shop, or Telegram Bot in 2 Minutes — No Coding Needed.'
+                )}
               </h1>
               <p className="mt-4 text-sm sm:text-base text-slate-300/90 leading-relaxed max-w-xl awd-fade-in-up awd-delay-2">
-                Try any live demo first, pick a free{' '}
-                <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span> link or your
-                own domain, and pay with bKash, Nagad, or Rocket. We set up everything for you automatically.
+                {locale === 'bn' ? (
+                  t(
+                    'catalog.heroSubtitle',
+                    'Try any live demo first, pick a free *.{root} link or your own domain, and pay with bKash, Nagad, or Rocket. We set up everything for you automatically.',
+                    { root: activeManagedRoot }
+                  )
+                ) : (
+                  <>
+                    Try any live demo first, pick a free{' '}
+                    <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span> link or your
+                    own domain, and pay with bKash, Nagad, or Rocket. We set up everything for you automatically.
+                  </>
+                )}
               </p>
             </div>
 
@@ -88,7 +111,7 @@ export function CatalogView({
                   }}
                   className="awd-btn-primary col-span-2 sm:col-span-1 h-11 px-5 rounded-lg text-sm font-medium text-white inline-flex items-center justify-center gap-2 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#040508]"
                 >
-                  Launch an App
+                  {t('catalog.launchApp', 'Launch an App')}
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </button>
                 <button
@@ -96,29 +119,29 @@ export function CatalogView({
                   onClick={onGoDashboard}
                   className="h-11 px-4 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.08] text-sm font-medium text-slate-200 transition-colors whitespace-nowrap text-center"
                 >
-                  My Orders
+                  {t('catalog.myOrders', 'My Orders')}
                 </button>
                 <button
                   type="button"
                   onClick={onGoReleases}
                   className="h-11 px-4 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.08] text-sm font-medium text-slate-200 transition-colors whitespace-nowrap text-center"
                 >
-                  What&apos;s New
+                  {t('catalog.whatsNew', "What's New")}
                 </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-400 pt-1">
                 <span className="inline-flex items-center gap-1.5">
                   <Lock className="h-3.5 w-3.5 text-indigo-400 shrink-0" aria-hidden="true" />
-                  Safe &amp; Private Data
+                  {t('catalog.trustPrivate', 'Safe & Private Data')}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <Globe className="h-3.5 w-3.5 text-violet-400 shrink-0" aria-hidden="true" />
-                  Free *.{activeManagedRoot} Link
+                  {t('catalog.trustFreeLink', 'Free *.{root} Link', { root: activeManagedRoot })}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-                  Hosting &amp; Updates Included
+                  {t('catalog.trustHosting', 'Hosting & Updates Included')}
                 </span>
               </div>
             </div>
@@ -129,40 +152,50 @@ export function CatalogView({
             <div>
               <div className="flex items-center justify-between gap-3 pb-4 border-b border-white/[0.07]">
                 <div>
-                  <h2 className="text-sm font-semibold text-white">Everything Handled For You</h2>
+                  <h2 className="text-sm font-semibold text-white">
+                    {t('catalog.overviewTitle', 'Everything Handled For You')}
+                  </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    No coding, no servers, and no complicated setup
+                    {t('catalog.overviewSubtitle', 'No coding, no servers, and no complicated setup')}
                   </p>
                 </div>
                 <span className="font-mono text-[11px] text-emerald-300 shrink-0">
-                  2-Min Setup
+                  {t('catalog.twoMinSetup', '2-Min Setup')}
                 </span>
               </div>
 
               <div className="grid grid-cols-3 gap-3 py-4 border-b border-white/[0.07]">
                 <div>
-                  <div className="text-[11px] text-slate-400">Ready Apps</div>
+                  <div className="text-[11px] text-slate-400">
+                    {t('catalog.readyApps', 'Ready Apps')}
+                  </div>
                   <div className="mt-1 text-xl font-bold text-white font-display tabular-nums">
                     {isLoading ? (
                       <span
                         aria-label="Loading app count"
                         className="inline-block h-6 w-8 rounded bg-white/[0.08] animate-pulse align-middle"
                       />
+                    ) : locale === 'bn' ? (
+                      toBanglaDigits(activeProjects.length)
                     ) : (
                       activeProjects.length
                     )}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-400">Live Sites</div>
+                  <div className="text-[11px] text-slate-400">
+                    {t('catalog.liveSites', 'Live Sites')}
+                  </div>
                   <div className="mt-1 text-xl font-bold text-emerald-400 font-display tabular-nums">
-                    {liveSitesCount}
+                    {locale === 'bn' ? toBanglaDigits(liveSitesCount) : liveSitesCount}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-400">Hosting &amp; SSL</div>
+                  <div className="text-[11px] text-slate-400">
+                    {t('catalog.hostingSsl', 'Hosting & SSL')}
+                  </div>
                   <div className="mt-1 text-xl font-bold text-indigo-300 font-display">
-                    Included
+                    {t('catalog.included', 'Included')}
                   </div>
                 </div>
               </div>
@@ -172,16 +205,16 @@ export function CatalogView({
               <li className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2 text-slate-200 font-medium">
                   <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-                  Easy Checkout
+                  {t('catalog.easyCheckout', 'Easy Checkout')}
                 </span>
                 <span className="text-slate-400 text-[11px] whitespace-nowrap">
-                  bKash · Nagad · Rocket
+                  {t('catalog.checkoutMethods', 'bKash · Nagad · Rocket')}
                 </span>
               </li>
               <li className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2 text-slate-200 font-medium">
                   <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-                  Free Web Link
+                  {t('catalog.freeWebLink', 'Free Web Link')}
                 </span>
                 <span className="text-slate-400 font-mono text-[11px] whitespace-nowrap">
                   *.{activeManagedRoot}
@@ -190,19 +223,19 @@ export function CatalogView({
               <li className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2 text-slate-200 font-medium">
                   <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-                  Your Own Private Admin
+                  {t('catalog.privateAdmin', 'Your Own Private Admin')}
                 </span>
                 <span className="text-slate-400 text-[11px] whitespace-nowrap">
-                  Manage Anytime
+                  {t('catalog.manageAnytime', 'Manage Anytime')}
                 </span>
               </li>
               <li className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2 text-slate-200 font-medium">
                   <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-                  Security Lock &amp; Updates
+                  {t('catalog.securityLock', 'Security Lock & Updates')}
                 </span>
                 <span className="text-slate-400 text-[11px] whitespace-nowrap">
-                  100% Automatic
+                  {t('catalog.autoPercent', '100% Automatic')}
                 </span>
               </li>
             </ul>
@@ -213,48 +246,56 @@ export function CatalogView({
       {/* 3-Step "How It Works" Strip */}
       <ScrollReveal immediate>
         <section
-          aria-label="How it works"
+          aria-label={t('catalog.howItWorks', 'How it works')}
           className="awd-surface rounded-2xl p-4 sm:p-5 awd-fade-in-up awd-delay-2"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
             <h2 className="text-xs font-semibold uppercase tracking-[0.14em] text-indigo-300">
-              How It Works
+              {t('catalog.howItWorks', 'How It Works')}
             </h2>
             <span className="text-xs text-slate-400">
-              From choosing an app to going live in 3 simple steps
+              {t('catalog.howItWorksSub', 'From choosing an app to going live in 3 simple steps')}
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
             <div className="rounded-xl bg-[#070910] border border-white/[0.07] p-4 flex items-start gap-3">
               <span className="h-7 w-7 rounded-lg bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 font-mono text-xs font-bold flex items-center justify-center shrink-0">
-                1
+                {locale === 'bn' ? toBanglaDigits(1) : '1'}
               </span>
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-white">Choose a Ready App</h3>
+                <h3 className="text-sm font-semibold text-white">
+                  {t('catalog.step1Title', 'Choose a Ready App')}
+                </h3>
                 <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                  Check Live Demo &amp; Details
+                  {t('catalog.step1Desc', 'Check Live Demo & Details')}
                 </p>
               </div>
             </div>
             <div className="rounded-xl bg-[#070910] border border-white/[0.07] p-4 flex items-start gap-3">
               <span className="h-7 w-7 rounded-lg bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 font-mono text-xs font-bold flex items-center justify-center shrink-0">
-                2
+                {locale === 'bn' ? toBanglaDigits(2) : '2'}
               </span>
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-white">Pick Your Link</h3>
+                <h3 className="text-sm font-semibold text-white">
+                  {t('catalog.step2Title', 'Pick Your Link')}
+                </h3>
                 <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                  Free <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span> subdomain or your own domain
+                  {t('catalog.step2DescPrefix', 'Free')}{' '}
+                  <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span>{' '}
+                  {t('catalog.step2DescSuffix', 'subdomain or your own domain')}
                 </p>
               </div>
             </div>
             <div className="rounded-xl bg-[#070910] border border-white/[0.07] p-4 flex items-start gap-3">
               <span className="h-7 w-7 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 font-mono text-xs font-bold flex items-center justify-center shrink-0">
-                3
+                {locale === 'bn' ? toBanglaDigits(3) : '3'}
               </span>
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-white">Auto-Launch</h3>
+                <h3 className="text-sm font-semibold text-white">
+                  {t('catalog.step3Title', 'Auto-Launch')}
+                </h3>
                 <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                  Instant setup after order
+                  {t('catalog.step3Desc', 'Instant setup after order')}
                 </p>
               </div>
             </div>
@@ -271,10 +312,10 @@ export function CatalogView({
         >
           {(
             [
-              { id: 'all', label: 'All Apps' },
-              { id: 'dedicated', label: 'Dedicated Plan' },
-              { id: 'shared_medium', label: 'Standard Plan' },
-              { id: 'shared_light', label: 'Starter Plan' },
+              { id: 'all', label: t('catalog.filterAll', 'All Apps') },
+              { id: 'dedicated', label: t('catalog.filterDedicated', 'Dedicated Plan') },
+              { id: 'shared_medium', label: t('catalog.filterStandard', 'Standard Plan') },
+              { id: 'shared_light', label: t('catalog.filterStarter', 'Starter Plan') },
             ] as Array<{ id: TierFilter; label: string }>
           ).map((tab) => {
             const active = tierFilter === tab.id;
@@ -298,11 +339,13 @@ export function CatalogView({
         {isLoading ? (
           <p className="text-xs text-slate-400 inline-flex items-center gap-2">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400 shrink-0" aria-hidden="true" />
-            Loading ready apps…
+            {t('catalog.loadingApps', 'Loading ready apps…')}
           </p>
         ) : (
           <p className="text-xs text-slate-400 tabular-nums">
-            {filtered.length} ready app{filtered.length === 1 ? '' : 's'} with live demo
+            {locale === 'bn'
+              ? `${toBanglaDigits(filtered.length)}${t('catalog.readyCountPlural', 'টি লাইভ ডেমোসহ রেডি অ্যাপ')}`
+              : `${filtered.length} ready app${filtered.length === 1 ? '' : 's'} with live demo`}
           </p>
         )}
       </div>
@@ -342,20 +385,25 @@ export function CatalogView({
         </div>
       ) : filtered.length === 0 ? (
         <div className="awd-surface rounded-2xl p-10 text-center">
-          <p className="text-sm text-slate-400">No active apps match this plan filter.</p>
+          <p className="text-sm text-slate-400">
+            {t('catalog.noMatch', 'No active apps match this plan filter.')}
+          </p>
           <button
             type="button"
             onClick={() => setTierFilter('all')}
             className="mt-3 text-sm font-medium text-indigo-400 hover:text-indigo-300"
           >
-            Show all apps
+            {t('catalog.showAllApps', 'Show all apps')}
           </button>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
           {filtered.map((project, idx) => {
             const demoHref = safeHttpsUrl(project.demo_url);
-            const planLabel = getPublicPlanLabel(project.tier_name);
+            const planLabel =
+              locale === 'bn'
+                ? formatPlanLabelForLocale(project.tier_name, 'bn')
+                : getPublicPlanLabel(project.tier_name);
             const resolvedDetails = resolveProductDetails(project, activeManagedRoot);
             const activeVersions = getActiveProductReleases(project);
             const selectedVersion =
@@ -390,13 +438,20 @@ export function CatalogView({
                     <div className="p-6 pb-0">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="font-medium text-indigo-300">
-                          {planLabel} · Ready in 2 Min
+                          {planLabel} · {t('catalog.readyIn2Min', 'Ready in 2 Min')}
                         </span>
                         {project.domain_mode === 'free_subdomain' ? (
-                          <MicroBadge variant="instant" label={`Free *.${activeManagedRoot} Link`} />
+                          <MicroBadge
+                            variant="instant"
+                            label={t('catalog.trustFreeLink', 'Free *.{root} Link', {
+                              root: activeManagedRoot,
+                            })}
+                          />
                         ) : (
                           <span className="text-[11px] text-slate-400">
-                            Free *.{activeManagedRoot} or Own Domain
+                            {t('catalog.freeOrOwnDomain', 'Free *.{root} or Own Domain', {
+                              root: activeManagedRoot,
+                            })}
                           </span>
                         )}
                       </div>
@@ -405,7 +460,7 @@ export function CatalogView({
                         {project.name}
                       </h2>
                       <p className="mt-1.5 text-sm text-slate-300 leading-relaxed line-clamp-2">
-                        {resolvedDetails.tagline}
+                        {td(resolvedDetails.tagline)}
                       </p>
 
                       {activeVersions.length > 1 && selectedVersion && (
@@ -416,11 +471,11 @@ export function CatalogView({
                               className="inline-flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-indigo-300"
                             >
                               <Tag className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              Choose Option
+                              {t('catalog.chooseOption', 'Choose Option')}
                             </label>
                             {selectedVersion.is_latest && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
-                                Recommended
+                                {t('catalog.recommended', 'Recommended')}
                               </span>
                             )}
                           </div>
@@ -489,7 +544,11 @@ export function CatalogView({
                         {formatBdt(displayPrice)}
                       </div>
                       <div className="text-xs text-slate-400 mt-0.5 tabular-nums">
-                        Renew {formatBdt(project.renewal_bdt)} / {project.billing_days} days · {planLabel}
+                        {t('catalog.renewLabel', 'Renew {price} / {days} days', {
+                          price: formatBdt(project.renewal_bdt),
+                          days: locale === 'bn' ? toBanglaDigits(project.billing_days) : project.billing_days,
+                        })}{' '}
+                        · {planLabel}
                       </div>
                     </div>
 
@@ -501,7 +560,7 @@ export function CatalogView({
                         className="h-11 px-3.5 rounded-lg border border-white/[0.12] bg-white/[0.03] hover:bg-white/[0.09] text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                       >
                         <Info className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
-                        View Details
+                        {t('catalog.viewDetails', 'View Details')}
                       </button>
                       {demoHref && (
                         <a
@@ -511,7 +570,7 @@ export function CatalogView({
                           aria-label={`Open live demo for ${project.name}`}
                           className="h-11 px-3.5 rounded-lg border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.1] hover:border-white/[0.22] text-sm font-medium text-slate-100 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                         >
-                          Live Demo
+                          {t('catalog.liveDemo', 'Live Demo')}
                           <ExternalLink className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
                         </a>
                       )}
@@ -521,7 +580,7 @@ export function CatalogView({
                         aria-label={`Order ${project.name}`}
                         className="awd-btn-primary h-11 px-4 rounded-lg text-sm font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0a0c14]"
                       >
-                        Order
+                        {t('catalog.orderBtn', 'Order')}
                         <ArrowRight className="h-4 w-4" aria-hidden="true" />
                       </button>
                     </div>
@@ -537,38 +596,67 @@ export function CatalogView({
       <ScrollReveal>
         <section className="awd-surface rounded-2xl p-6 sm:p-7">
           <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 pb-5 border-b border-white/[0.07]">
-            <h2 className="text-lg font-bold text-white">Why launch with {activeManagedRoot}?</h2>
+            <h2 className="text-lg font-bold text-white">
+              {t('catalog.whyTitle', 'Why launch with {root}?', { root: activeManagedRoot })}
+            </h2>
             <p className="text-xs text-slate-400">
-              Built for business owners — zero technical knowledge needed
+              {t('catalog.whySubtitle', 'Built for business owners — zero technical knowledge needed')}
             </p>
           </div>
           <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
             <div>
-              <div className="font-mono text-xs font-semibold text-indigo-400">01</div>
-              <h3 className="mt-2 text-sm font-semibold text-white">Try Before You Buy</h3>
+              <div className="font-mono text-xs font-semibold text-indigo-400">
+                {locale === 'bn' ? '০১' : '01'}
+              </div>
+              <h3 className="mt-2 text-sm font-semibold text-white">
+                {t('catalog.why1Title', 'Try Before You Buy')}
+              </h3>
               <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-                Click Live Demo on any app to test how it works on your phone or computer before ordering.
+                {t(
+                  'catalog.why1Desc',
+                  'Click Live Demo on any app to test how it works on your phone or computer before ordering.'
+                )}
               </p>
             </div>
             <div>
-              <div className="font-mono text-xs font-semibold text-indigo-400">02</div>
-              <h3 className="mt-2 text-sm font-semibold text-white">Fast Local Payments</h3>
+              <div className="font-mono text-xs font-semibold text-indigo-400">
+                {locale === 'bn' ? '০২' : '02'}
+              </div>
+              <h3 className="mt-2 text-sm font-semibold text-white">
+                {t('catalog.why2Title', 'Fast Local Payments')}
+              </h3>
               <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-                Pay securely with bKash, Nagad, Rocket, or USDT and get automatic order confirmation.
+                {t(
+                  'catalog.why2Desc',
+                  'Pay securely with bKash, Nagad, Rocket, or USDT and get automatic order confirmation.'
+                )}
               </p>
             </div>
             <div>
-              <div className="font-mono text-xs font-semibold text-indigo-400">03</div>
-              <h3 className="mt-2 text-sm font-semibold text-white">Free Link Included</h3>
+              <div className="font-mono text-xs font-semibold text-indigo-400">
+                {locale === 'bn' ? '০৩' : '03'}
+              </div>
+              <h3 className="mt-2 text-sm font-semibold text-white">
+                {t('catalog.why3Title', 'Free Link Included')}
+              </h3>
               <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-                Start immediately on a free <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span> link or connect your own custom domain anytime.
+                {t('catalog.why3DescPrefix', 'Start immediately on a free')}{' '}
+                <span className="font-mono text-indigo-300">*.{activeManagedRoot}</span>{' '}
+                {t('catalog.why3DescSuffix', 'link or connect your own custom domain anytime.')}
               </p>
             </div>
             <div>
-              <div className="font-mono text-xs font-semibold text-indigo-400">04</div>
-              <h3 className="mt-2 text-sm font-semibold text-white">Automatic Updates</h3>
+              <div className="font-mono text-xs font-semibold text-indigo-400">
+                {locale === 'bn' ? '০৪' : '04'}
+              </div>
+              <h3 className="mt-2 text-sm font-semibold text-white">
+                {t('catalog.why4Title', 'Automatic Updates')}
+              </h3>
               <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-                Your site stays fast, protected with HTTPS security, and updated with new features automatically.
+                {t(
+                  'catalog.why4Desc',
+                  'Your site stays fast, protected with HTTPS security, and updated with new features automatically.'
+                )}
               </p>
             </div>
           </div>

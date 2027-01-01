@@ -29,6 +29,8 @@ import {
   type TrackedReleaseRecord,
 } from '../../lib/types';
 import type { ActionResult } from '../lib/controlStore';
+import { formatPlanLabelForLocale, formatRelativeDateForLocale } from '../lib/banglaTranslator';
+import { useI18n } from '../lib/i18n';
 import {
   AnimatedCounter,
   EmptyStateIllustration,
@@ -87,6 +89,7 @@ export function ReleasesView({
   onOpenLogs,
   embedded = false,
 }: ReleasesViewProps) {
+  const { locale, t, td } = useI18n();
   const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
   const [releaseSearch, setReleaseSearch] = useState('');
   const [showPublishModal, setShowPublishModal] = useState(false);
@@ -296,13 +299,16 @@ export function ReleasesView({
           <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-6 border-b border-white/[0.08]">
             <div>
               <p className="font-mono text-xs uppercase tracking-[0.16em] text-indigo-300/90">
-                Managed Product Updates · Seamless Rollouts
+                {t('releases.eyebrow', 'Managed Product Updates · Seamless Rollouts')}
               </p>
               <h1 className="mt-2 text-2xl sm:text-4xl font-bold tracking-tight [text-wrap:balance] bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent">
-                Product Release Notes
+                {t('releases.title', 'Product Release Notes')}
               </h1>
               <p className="mt-2 text-sm text-slate-400 max-w-2xl">
-                Explore the latest improvements, feature upgrades, and live demos across every Auto Web Delivery platform. All active sites receive managed updates with zero downtime.
+                {t(
+                  'releases.subtitle',
+                  'Explore the latest improvements, feature upgrades, and live demos across every Auto Web Delivery platform. All active sites receive managed updates with zero downtime.'
+                )}
               </p>
             </div>
           </div>
@@ -388,33 +394,39 @@ export function ReleasesView({
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="awd-surface rounded-2xl p-4 sm:p-5">
-              <div className="text-xs text-slate-400">Managed Platforms</div>
+              <div className="text-xs text-slate-400">
+                {t('releases.managedPlatforms', 'Managed Platforms')}
+              </div>
               <div className="mt-1.5 text-2xl font-bold font-display text-white">
                 <AnimatedCounter value={projects.length} />
               </div>
               <div className="mt-1 text-xs text-slate-400">
-                Continuously maintained with live demos
+                {t('releases.managedPlatformsSub', 'Continuously maintained with live demos')}
               </div>
             </div>
             <div className="awd-surface rounded-2xl p-4 sm:p-5">
-              <div className="text-xs text-slate-400">Published Updates</div>
+              <div className="text-xs text-slate-400">
+                {t('releases.publishedUpdates', 'Published Updates')}
+              </div>
               <div className="mt-1.5 text-2xl font-bold font-display text-indigo-300">
                 <AnimatedCounter value={totalReleaseCount} />
               </div>
               <div className="mt-1 text-xs text-slate-400">
-                Feature improvements &amp; security releases
+                {t('releases.publishedUpdatesSub', 'Feature improvements & security releases')}
               </div>
             </div>
             <div className="awd-surface rounded-2xl p-4 sm:p-5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-slate-400">Rollout Experience</span>
-                <MicroBadge variant="live" label="Live" />
+                <span className="text-xs text-slate-400">
+                  {t('releases.rolloutExp', 'Rollout Experience')}
+                </span>
+                <MicroBadge variant="live" label={t('status.live', 'Live')} />
               </div>
               <div className="mt-1.5 text-2xl font-bold font-display text-emerald-400">
-                Zero Downtime
+                {t('releases.zeroDowntime', 'Zero Downtime')}
               </div>
               <div className="mt-1 text-xs text-slate-400">
-                Managed upgrades included on active plans
+                {t('releases.rolloutSub', 'Managed upgrades included on active plans')}
               </div>
             </div>
           </div>
@@ -817,7 +829,9 @@ export function ReleasesView({
       <section className="space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-            <h2 className="text-lg font-bold text-white whitespace-nowrap">Package Release Notes</h2>
+            <h2 className="text-lg font-bold text-white whitespace-nowrap">
+              {embedded ? 'Package Release Notes' : t('releases.packageNotes', 'Package Release Notes')}
+            </h2>
             <div className="relative w-full sm:w-64">
               <Search
                 className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-500"
@@ -827,15 +841,19 @@ export function ReleasesView({
                 type="search"
                 value={releaseSearch}
                 onChange={(e) => setReleaseSearch(e.target.value)}
-                placeholder="Search versions or highlights…"
-                aria-label="Search release notes"
+                placeholder={
+                  embedded
+                    ? 'Search versions or highlights…'
+                    : t('releases.searchPlaceholder', 'Search versions or highlights…')
+                }
+                aria-label={embedded ? 'Search release notes' : t('releases.searchAria', 'Search release notes')}
                 className="w-full h-9 pl-8 pr-7 rounded-xl bg-white/[0.04] border border-white/[0.09] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/70"
               />
               {releaseSearch && (
                 <button
                   type="button"
                   onClick={() => setReleaseSearch('')}
-                  aria-label="Clear release search"
+                  aria-label={embedded ? 'Clear release search' : t('releases.clearSearch', 'Clear release search')}
                   className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-white"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -858,7 +876,7 @@ export function ReleasesView({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              All Packages
+              {embedded ? 'All Packages' : t('releases.allPackages', 'All Packages')}
             </button>
             {projects.map((p) => (
               <button
@@ -879,9 +897,22 @@ export function ReleasesView({
 
         {visibleProjects.length === 0 ? (
           <EmptyStateIllustration
-            title="No release notes match your search"
-            description="Try searching a different version number or reset the package filter."
-            actionLabel="Reset Release Filters"
+            title={
+              embedded
+                ? 'No release notes match your search'
+                : t('releases.noMatchTitle', 'No release notes match your search')
+            }
+            description={
+              embedded
+                ? 'Try searching a different version number or reset the package filter.'
+                : t(
+                    'releases.noMatchDesc',
+                    'Try searching a different version number or reset the package filter.'
+                  )
+            }
+            actionLabel={
+              embedded ? 'Reset Release Filters' : t('releases.resetFilters', 'Reset Release Filters')
+            }
             onAction={() => {
               setSelectedProjectId('all');
               setReleaseSearch('');
@@ -919,7 +950,10 @@ export function ReleasesView({
                           </p>
                         ) : (
                           <p className="text-xs text-slate-400 mt-1 truncate">
-                            {getPublicPlanLabel(project.tier_name)} · {project.tagline}
+                            {locale === 'bn'
+                              ? formatPlanLabelForLocale(project.tier_name, 'bn')
+                              : getPublicPlanLabel(project.tier_name)}{' '}
+                            · {td(project.tagline)}
                           </p>
                         )}
                       </div>
@@ -932,7 +966,7 @@ export function ReleasesView({
                         rel="noopener noreferrer"
                         className="h-9 px-3.5 rounded-lg border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.1] text-xs font-medium text-slate-100 inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto transition-colors shrink-0"
                       >
-                        Live Demo
+                        {embedded ? 'Live Demo' : t('catalog.liveDemo', 'Live Demo')}
                         <ExternalLink className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
                       </a>
                     )}
@@ -968,8 +1002,14 @@ export function ReleasesView({
                           </div>
                           <div className="flex items-center gap-2">
                             <span className="text-xs text-slate-500 tabular-nums">
-                              {rIdx === 0 ? 'Current · ' : ''}
-                              {formatRelativeDate(rel.released_at)}
+                              {rIdx === 0
+                                ? embedded
+                                  ? 'Current · '
+                                  : t('releases.currentPrefix', 'Current · ')
+                                : ''}
+                              {embedded
+                                ? formatRelativeDate(rel.released_at)
+                                : formatRelativeDateForLocale(rel.released_at, locale)}
                             </span>
                             {embedded && rel.id && onUpdateRelease && (
                               <button
@@ -1030,7 +1070,7 @@ export function ReleasesView({
                           </div>
                         ) : (
                           <div className="mt-1.5 text-xs text-emerald-400/90">
-                            Automatic zero-downtime update included
+                            {t('releases.autoZeroDowntime', 'Automatic zero-downtime update included')}
                           </div>
                         )}
 

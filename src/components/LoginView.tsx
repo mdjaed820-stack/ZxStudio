@@ -10,6 +10,7 @@ import {
 import { useEffect, useState, type FormEvent } from 'react';
 import { isSafeBrandAssetUrl, type Buyer, type SystemSettings } from '../../lib/types';
 import type { ActionResult } from '../lib/controlStore';
+import { useI18n } from '../lib/i18n';
 import { ScrollReveal } from './ScrollReveal';
 
 interface LoginViewProps {
@@ -31,6 +32,7 @@ export function LoginView({
   onAuthSuccess,
   onSwitchMode,
 }: LoginViewProps) {
+  const { locale, t } = useI18n();
   const [mode, setMode] = useState<'login' | 'signup'>(initialMode);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -46,7 +48,10 @@ export function LoginView({
 
   const brandName = settings.site_name || 'Auto Web Delivery';
   const brandTagline =
-    settings.site_tagline || 'Managed Web Apps & Instant Custom Domains';
+    locale === 'bn'
+      ? t('nav.brandTaglineFallback', 'Managed Web Apps & Instant Custom Domains')
+      : settings.site_tagline ||
+        t('nav.brandTaglineFallback', 'Managed Web Apps & Instant Custom Domains');
   const safeLogo = isSafeBrandAssetUrl(settings.logo_url) ? settings.logo_url : null;
 
   const toggleMode = (next: 'login' | 'signup') => {
@@ -182,7 +187,9 @@ export function LoginView({
 
             <div>
               <h1 id="auth-card-title" className="text-xl sm:text-2xl font-bold text-white tracking-tight">
-                {mode === 'login' ? `Sign in to ${brandName}` : `Create your ${brandName} account`}
+                {mode === 'login'
+                  ? t('auth.signInToBrand', 'Sign in to {brand}', { brand: brandName })
+                  : t('auth.createBrandAccount', 'Create your {brand} account', { brand: brandName })}
               </h1>
               <p className="mt-1 text-xs sm:text-sm text-slate-400">{brandTagline}</p>
             </div>
@@ -199,7 +206,7 @@ export function LoginView({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Sign In
+              {t('auth.signInTab', 'Sign In')}
             </button>
             <button
               type="button"
@@ -210,7 +217,7 @@ export function LoginView({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Sign Up
+              {t('auth.signUpTab', 'Sign Up')}
             </button>
           </div>
 
@@ -226,12 +233,12 @@ export function LoginView({
                 {googleLoading ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
-                    Connecting to Google…
+                    {t('auth.connectingGoogle', 'Connecting to Google…')}
                   </>
                 ) : (
                   <>
                     <Chrome className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-                    Continue with Google
+                    {t('auth.continueGoogle', 'Continue with Google')}
                   </>
                 )}
               </button>
@@ -239,7 +246,7 @@ export function LoginView({
               <div className="relative flex items-center justify-center">
                 <span className="h-px w-full bg-white/[0.08]" aria-hidden="true" />
                 <span className="px-3 text-[11px] uppercase tracking-[0.12em] text-slate-500 bg-[#0B0F1A] shrink-0">
-                  or with email
+                  {t('auth.orEmail', 'or with email')}
                 </span>
                 <span className="h-px w-full bg-white/[0.08]" aria-hidden="true" />
               </div>
@@ -251,7 +258,7 @@ export function LoginView({
             {mode === 'signup' && (
               <div>
                 <label htmlFor="auth-fullname" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Full name
+                  {t('auth.fullName', 'Full name')}
                 </label>
                 <div className="relative">
                   <User
@@ -277,7 +284,7 @@ export function LoginView({
 
             <div>
               <label htmlFor="auth-email" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Email address
+                {t('auth.email', 'Email address')}
               </label>
               <div className="relative">
                 <Mail
@@ -302,7 +309,7 @@ export function LoginView({
 
             <div>
               <label htmlFor="auth-password" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Password
+                {t('auth.password', 'Password')}
               </label>
               <div className="relative">
                 <Lock
@@ -343,11 +350,15 @@ export function LoginView({
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  {mode === 'login' ? 'Signing in…' : 'Creating account…'}
+                  {mode === 'login'
+                    ? t('auth.signingIn', 'Signing in…')
+                    : t('auth.creatingAccount', 'Creating account…')}
                 </>
               ) : (
                 <>
-                  {mode === 'login' ? 'Sign In' : 'Create Account'}
+                  {mode === 'login'
+                    ? t('auth.signInTab', 'Sign In')
+                    : t('auth.createAccount', 'Create Account')}
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </>
               )}
@@ -356,7 +367,7 @@ export function LoginView({
 
           <p className="flex items-center justify-center gap-1.5 text-[11px] text-slate-400 pt-1">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-            Protected account access · Instant dashboard sync
+            {t('auth.protectedAccess', 'Protected account access · Instant dashboard sync')}
           </p>
         </section>
       </ScrollReveal>
