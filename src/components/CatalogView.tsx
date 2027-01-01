@@ -410,18 +410,16 @@ export function CatalogView({
               activeVersions.find((r) => r.id === selectedReleases[project.id]) ??
               getDefaultProductRelease(project);
             const displayPrice = selectedVersion ? selectedVersion.price_bdt : project.price_bdt;
-            const staggerClass =
-              idx < 2
-                ? `awd-fade-in-up ${idx === 0 ? 'awd-delay-3' : 'awd-delay-4'}`
-                : '';
+            const delayIndex = Math.min(idx + 3, 8);
+            const staggerClass = `awd-fade-in-up awd-delay-${delayIndex}`;
             return (
               <ScrollReveal
                 key={project.id}
-                immediate={idx < 2}
-                delayMs={idx < 2 ? 0 : (idx % 2) * 80}
+                immediate={idx < 4}
+                delayMs={idx < 4 ? 0 : (idx % 2) * 80}
                 className={staggerClass}
               >
-                <article className="group h-full awd-surface-interactive rounded-2xl overflow-hidden flex flex-col justify-between">
+                <article className="group h-full awd-surface-interactive awd-catalog-card rounded-2xl overflow-hidden flex flex-col justify-between">
                   <div>
                     {/* 16:9 App Preview */}
                     <div className="border-b border-white/[0.07]">

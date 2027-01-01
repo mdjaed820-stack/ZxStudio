@@ -277,23 +277,35 @@ jobs:
             }
 
             if (isNativeCustom && targetHost && targetHost !== "jahid.host") {
-              out = out.replace(
-                /^routes\s*=.*$/m,
-                `# Native Cloudflare Workers Custom Domain (${targetHost})\nworkers_dev = true\nroutes = [{ pattern = "${targetHost}", custom_domain = true }]`
-              );
+              const nativeRouteBlock = `# Native Cloudflare Workers Custom Domain (${targetHost})\nroutes = [{ pattern = "${targetHost}", custom_domain = true }]`;
+              if (/^routes\s*=.*$/m.test(out)) {
+                out = out.replace(/^routes\s*=.*$/m, nativeRouteBlock);
+              } else {
+                const workersDevLine = /^workers_dev\s*=.*$/m.test(out) ? "" : "workers_dev = true\n";
+                out = `${out.trimEnd()}\n\n${workersDevLine}${nativeRouteBlock}\n`;
+              }
+              if (!/^workers_dev\s*=.*$/m.test(out)) {
+                out = `${out.trimEnd()}\nworkers_dev = true\n`;
+              }
             } else if (
               process.env.IS_DEMO === "true" ||
               process.env.USE_WORKERS_DEV === "true" ||
               !targetHost ||
               targetHost.endsWith(".workers.dev")
             ) {
-              out = out.replace(/^routes\s*=.*$/m, "# Managed/demo subdomain routed via workers.dev\nworkers_dev = true");
+              if (/^routes\s*=.*$/m.test(out)) {
+                out = out.replace(/^routes\s*=.*$/m, "# Managed/demo subdomain routed via workers.dev\nworkers_dev = true");
+              } else if (!/^workers_dev\s*=.*$/m.test(out)) {
+                out = `${out.trimEnd()}\nworkers_dev = true\n`;
+              }
             } else if (targetHost) {
               // Avoid 10084 Could not find zone when custom domain is a subdomain
-              out = out.replace(
-                /^routes\s*=.*$/m,
-                `routes = [{ pattern = "${targetHost}", custom_domain = true }]`
-              );
+              const customRouteLine = `routes = [{ pattern = "${targetHost}", custom_domain = true }]`;
+              if (/^routes\s*=.*$/m.test(out)) {
+                out = out.replace(/^routes\s*=.*$/m, customRouteLine);
+              } else {
+                out = `${out.trimEnd()}\n\n${customRouteLine}\n`;
+              }
             }
             fs.writeFileSync("wrangler.toml", out, "utf8");
           ' \
@@ -321,8 +333,52 @@ jobs:
           TARGET_WORKER_URL="${TARGET_WORKER_URL%/}"
           CLEAN_SUBDOMAIN=$(printf '%s' "${SUBDOMAIN_HOST:-${CUSTOM_DOMAIN:-}}" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s#\.$##')
 
-          if [ "${BYPASS_ROUTER_KV:-false}" = "true" ] || [[ "$CLEAN_SUBDOMAIN" == *.jahid.host ]]; then
+          if [ "${BYPASS_ROUTER_KV:-false}" = "true" ] || [ "${NATIVE_CUSTOM_DOMAIN:-false}" = "true" ] || [[ "$CLEAN_SUBDOMAIN" == *.jahid.host ]]; then
             echo "Native Cloudflare Custom Domain routing active for ${CLEAN_SUBDOMAIN}; bypassed ROUTES_KV."
+            DOT_COUNT=$(printf '%s' "$CLEAN_SUBDOMAIN" | awk -F'.' '{print NF-1}')
+            if [ -n "$CLEAN_SUBDOMAIN" ] && [ "$DOT_COUNT" -ge 2 ] && [ -n "${WORKER_NAME:-}" ] && [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] && [ -n "${CLOUDFLARE_API_TOKEN:-}" ]; then
+              ZONE_LOOKUP_NAME="${ZONE_NAME:-}"
+              if [ -z "$ZONE_LOOKUP_NAME" ] && [[ "$CLEAN_SUBDOMAIN" == *.jahid.host ]]; then
+                ZONE_LOOKUP_NAME="jahid.host"
+              fi
+              RESOLVED_ZONE_ID="${CLOUDFLARE_ZONE_ID:-}"
+              if [ -z "$RESOLVED_ZONE_ID" ] && [ -n "$ZONE_LOOKUP_NAME" ]; then
+                ZONE_RESP=$(mktemp)
+                ZONE_HTTP_CODE=$(curl -sS -o "$ZONE_RESP" -w "%{http_code}" \
+                  -X GET "https://api.cloudflare.com/client/v4/zones?name=${ZONE_LOOKUP_NAME}&per_page=10" \
+                  -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+                  -H "Content-Type: application/json")
+                if [ "$ZONE_HTTP_CODE" -ge 200 ] && [ "$ZONE_HTTP_CODE" -lt 300 ]; then
+                  RESOLVED_ZONE_ID=$(jq -r --arg z "$ZONE_LOOKUP_NAME" '.result[]? | select((.name // "" | ascii_downcase) == $z) | .id // empty' "$ZONE_RESP" | head -n 1 || true)
+                  if [ -z "$RESOLVED_ZONE_ID" ]; then
+                    RESOLVED_ZONE_ID=$(jq -r '.result[0]?.id // empty' "$ZONE_RESP" || true)
+                  fi
+                fi
+                echo "Cloudflare Zone lookup (${ZONE_LOOKUP_NAME}) HTTP ${ZONE_HTTP_CODE} -> zone_id=${RESOLVED_ZONE_ID:-none}"
+                rm -f "$ZONE_RESP"
+              fi
+
+              if [ -n "$RESOLVED_ZONE_ID" ]; then
+                WDOM_BODY=$(jq -n \
+                  --arg zone_id "$RESOLVED_ZONE_ID" \
+                  --arg hostname "$CLEAN_SUBDOMAIN" \
+                  --arg service "$WORKER_NAME" \
+                  '{zone_id:$zone_id, hostname:$hostname, service:$service, environment:"production"}')
+                WDOM_RESP=$(mktemp)
+                WDOM_HTTP_CODE=$(curl -sS -o "$WDOM_RESP" -w "%{http_code}" \
+                  -X PUT "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/domains" \
+                  -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+                  -H "Content-Type: application/json" \
+                  --data-raw "$WDOM_BODY")
+                echo "Cloudflare Workers Custom Domain PUT (${CLEAN_SUBDOMAIN} -> ${WORKER_NAME}) HTTP ${WDOM_HTTP_CODE}"
+                if [ "$WDOM_HTTP_CODE" -lt 200 ] || [ "$WDOM_HTTP_CODE" -ge 300 ]; then
+                  echo "::warning::Workers Custom Domain PUT returned HTTP ${WDOM_HTTP_CODE}: $(cat "$WDOM_RESP")"
+                fi
+                rm -f "$WDOM_RESP"
+              else
+                echo "::warning::Could not resolve Zone ID for ${ZONE_LOOKUP_NAME:-$CLEAN_SUBDOMAIN}; backend callback will attempt attachment."
+              fi
+            fi
           elif [ -n "$CLEAN_SUBDOMAIN" ] && [ -n "$TARGET_WORKER_URL" ] && [ -n "${ROUTER_ACCOUNT_ID:-}" ] && [ -n "${ROUTER_KV_NAMESPACE_ID:-}" ] && [ -n "${ROUTER_API_TOKEN:-}" ]; then
             # Block bare root domains (require at least 3 dot-separated labels)
             DOT_COUNT=$(printf '%s' "$CLEAN_SUBDOMAIN" | awk -F'.' '{print NF-1}')

@@ -20,6 +20,7 @@ import {
   checkZoneActiveStatus,
   checkZoneDnsAndSslStatus,
   createProxiedCnameRecord,
+  type CloudflareDnsRecordResult,
   deleteCloudflareDnsRecord,
   deleteCloudflareZone,
   deletePendingZone,
@@ -1382,21 +1383,36 @@ async function resolveNativeJahidHostZone(
   const existing = await resolveManagedDomainByRootName(env, rootDomain).catch(() => null);
   if (existing && existing.zone_id && existing.api_token) {
     const details = await fetchZoneDetails(existing.api_token, existing.zone_id).catch(() => null);
-    return {
-      managedDomainId: existing.id,
-      rootDomain,
-      zoneId: existing.zone_id,
-      apiToken: existing.api_token,
-      zoneAccountId: details?.account_id ?? null,
-      defaultCnameTarget: existing.default_cname_target || '',
-    };
+    if (details?.id) {
+      return {
+        managedDomainId: existing.id,
+        rootDomain,
+        zoneId: details.id,
+        apiToken: existing.api_token,
+        zoneAccountId: details.account_id ?? null,
+        defaultCnameTarget: existing.default_cname_target || '',
+      };
+    }
+    if (preferredToken && preferredToken.trim()) {
+      const prefDetails = await fetchZoneDetails(preferredToken.trim(), existing.zone_id).catch(() => null);
+      if (prefDetails?.id) {
+        return {
+          managedDomainId: existing.id,
+          rootDomain,
+          zoneId: prefDetails.id,
+          apiToken: preferredToken.trim(),
+          zoneAccountId: prefDetails.account_id ?? null,
+          defaultCnameTarget: existing.default_cname_target || '',
+        };
+      }
+    }
   }
 
   const candidateTokens: string[] = [];
   if (preferredToken && preferredToken.trim()) {
     candidateTokens.push(preferredToken.trim());
   }
-  if (existing?.api_token) {
+  if (existing?.api_token && !candidateTokens.includes(existing.api_token)) {
     candidateTokens.push(existing.api_token);
   }
 
@@ -2122,13 +2138,15 @@ async function provisionAutomatedBrandedSubdomain(
   const apiToken = plan.api_token;
   const managedDomainId = plan.managed_domain_id;
 
+  const isNativeCustom = isNativeCustomDomainHost(fqdn) || isNativeCustomDomainHost(rootDomain);
   const extractedTarget = extractCleanOutputHostname(options.targetUrlOrHost, fqdn);
   const fallbackTarget = options.requireLiveOutputTarget
     ? null
     : extractCleanOutputHostname(plan.default_cname_target, fqdn);
   const cnameTarget = extractedTarget || fallbackTarget;
+  const cleanExplicitWorkerName = (options.workerName ?? '').trim();
 
-  if (!cnameTarget) {
+  if (!cnameTarget && !(isNativeCustom && cleanExplicitWorkerName)) {
     return {
       configured: true,
       ok: false,
@@ -2155,13 +2173,12 @@ async function provisionAutomatedBrandedSubdomain(
     };
   }
 
-  const isWorkersDevTarget = cnameTarget.endsWith('.workers.dev');
+  const isWorkersDevTarget = Boolean(cnameTarget && cnameTarget.endsWith('.workers.dev'));
   const cleanWorkerAccountId = (options.workerAccountId ?? '').trim() || null;
   const resolvedWorkerName =
-    (options.workerName ?? '').trim() ||
-    (isWorkersDevTarget ? cnameTarget.split('.')[0] : '');
+    cleanExplicitWorkerName ||
+    (isWorkersDevTarget && cnameTarget ? cnameTarget.split('.')[0] : '');
 
-  const isNativeCustom = isNativeCustomDomainHost(fqdn) || isNativeCustomDomainHost(rootDomain);
   const hasRouterAccount = !isNativeCustom && Boolean(plan.router_account_id && plan.router_account_id.trim());
   const hasRouterNamespace =
     !isNativeCustom &&
@@ -2189,7 +2206,7 @@ async function provisionAutomatedBrandedSubdomain(
   }
 
   // 1. Reverse Proxy Router (`ROUTES_KV`) enabled on non-native domains: auto-write subdomain -> live output URL
-  if (hasRouterKv) {
+  if (hasRouterKv && cnameTarget) {
     const kvRouted = await upsertRouterKvRoute({
       apiToken: plan.router_api_token,
       accountId: plan.router_account_id,
@@ -2232,7 +2249,7 @@ async function provisionAutomatedBrandedSubdomain(
     };
   }
 
-  // Resolve jahid.host zone metadata if missing so native Workers Custom Domain binding succeeds cleanly
+  // Resolve jahid.host zone metadata via GET /zones?name=jahid.host if missing or unverified
   let effectiveZoneId = zoneId;
   let effectiveApiToken = apiToken;
   let resolvedNativeAccountId: string | null = null;
@@ -2251,8 +2268,27 @@ async function provisionAutomatedBrandedSubdomain(
 
   // Inspect zone ownership so we know whether Worker and Zone live in the same Cloudflare account
   const zoneLookupToken = effectiveApiToken || options.workerApiToken || '';
-  const zoneDetails =
+  let zoneDetails =
     effectiveZoneId && zoneLookupToken ? await fetchZoneDetails(zoneLookupToken, effectiveZoneId) : null;
+  if (isNativeCustom && !zoneDetails) {
+    const freshNativeZone = await resolveNativeJahidHostZone(
+      env,
+      options.workerApiToken,
+      cleanWorkerAccountId
+    ).catch(() => null);
+    if (freshNativeZone?.zoneId) {
+      effectiveZoneId = freshNativeZone.zoneId;
+      effectiveApiToken = freshNativeZone.apiToken || effectiveApiToken;
+      resolvedNativeAccountId = freshNativeZone.zoneAccountId;
+      zoneDetails = {
+        id: freshNativeZone.zoneId,
+        name: freshNativeZone.rootDomain,
+        status: 'active',
+        account_id: freshNativeZone.zoneAccountId,
+        account_name: null,
+      };
+    }
+  }
   const zoneAccountId = zoneDetails?.account_id ?? resolvedNativeAccountId ?? null;
   const isSameCloudflareAccount = Boolean(
     zoneAccountId &&
@@ -2262,49 +2298,78 @@ async function provisionAutomatedBrandedSubdomain(
 
   // 2. Native Cloudflare Workers Custom Domain API (`*.jahid.host` or same-account Workers)
   const customDomainAccountId = cleanWorkerAccountId || (isNativeCustom ? zoneAccountId : null);
-  if (
+  const canTryCustomDomain = Boolean(
     resolvedWorkerName &&
-    customDomainAccountId &&
-    effectiveZoneId &&
-    (effectiveApiToken || options.workerApiToken) &&
-    (isSameCloudflareAccount || (isNativeCustom && (!cleanWorkerAccountId || !zoneAccountId)))
-  ) {
-    const attached = await attachWorkerCustomDomain({
-      workerApiToken: options.workerApiToken,
-      zoneApiToken: effectiveApiToken || options.workerApiToken,
-      accountId: customDomainAccountId,
-      zoneId: effectiveZoneId,
-      hostname: fqdn,
-      service: resolvedWorkerName,
-      environment: 'production',
-      existingRecordId: options.existingRecordId,
-      rootDomain,
-    });
+      effectiveZoneId &&
+      (effectiveApiToken || options.workerApiToken) &&
+      (customDomainAccountId || (isNativeCustom && zoneAccountId))
+  );
 
-    if (attached.ok && attached.record_id) {
-      if (options.existingRecordId && parseRouterKvRouteRef(options.existingRecordId).isRouterKv) {
-        await deleteCloudflareDnsRecord(
-          effectiveApiToken || options.workerApiToken || '',
-          effectiveZoneId,
-          options.existingRecordId,
-          options.workerApiToken,
-          plan.router_api_token
-        ).catch(() => {});
-      }
-      return {
-        configured: true,
-        ok: true,
-        fqdn,
-        live_url: `https://${fqdn}`,
-        record_id: attached.record_id,
-        managed_domain_id: managedDomainId,
-        target_host: cnameTarget,
-        dns_status: 'live_ssl_active',
-        routing_mode: 'worker_custom_domain',
-      };
+  if (
+    canTryCustomDomain &&
+    (isSameCloudflareAccount || isNativeCustom)
+  ) {
+    const accountAttemptOrder: Array<{ acctId: string; workerTok: string | null | undefined }> = [];
+    if (
+      customDomainAccountId &&
+      (isSameCloudflareAccount || !cleanWorkerAccountId || !zoneAccountId || isNativeCustom)
+    ) {
+      accountAttemptOrder.push({
+        acctId: customDomainAccountId,
+        workerTok: options.workerApiToken,
+      });
+    }
+    if (
+      isNativeCustom &&
+      zoneAccountId &&
+      (!customDomainAccountId || zoneAccountId.toLowerCase() !== customDomainAccountId.toLowerCase())
+    ) {
+      const zoneAcctWorkerTok = await resolveWorkerTokenForAccountId(env, zoneAccountId);
+      accountAttemptOrder.push({
+        acctId: zoneAccountId,
+        workerTok: zoneAcctWorkerTok || effectiveApiToken || options.workerApiToken,
+      });
     }
 
-    if (!effectiveApiToken) {
+    let lastAttachResult: CloudflareDnsRecordResult | null = null;
+    for (const attempt of accountAttemptOrder) {
+      const attached = await attachWorkerCustomDomain({
+        workerApiToken: attempt.workerTok,
+        zoneApiToken: effectiveApiToken || attempt.workerTok,
+        accountId: attempt.acctId,
+        zoneId: effectiveZoneId,
+        hostname: fqdn,
+        service: resolvedWorkerName,
+        environment: 'production',
+        existingRecordId: options.existingRecordId,
+        rootDomain,
+      });
+      lastAttachResult = attached;
+      if (attached.ok && attached.record_id) {
+        if (options.existingRecordId && parseRouterKvRouteRef(options.existingRecordId).isRouterKv) {
+          await deleteCloudflareDnsRecord(
+            effectiveApiToken || attempt.workerTok || '',
+            effectiveZoneId,
+            options.existingRecordId,
+            attempt.workerTok,
+            plan.router_api_token
+          ).catch(() => {});
+        }
+        return {
+          configured: true,
+          ok: true,
+          fqdn,
+          live_url: `https://${fqdn}`,
+          record_id: attached.record_id,
+          managed_domain_id: managedDomainId,
+          target_host: cnameTarget || `${resolvedWorkerName}.workers.dev`,
+          dns_status: 'live_ssl_active',
+          routing_mode: 'worker_custom_domain',
+        };
+      }
+    }
+
+    if (!effectiveApiToken || !cnameTarget) {
       return {
         configured: true,
         ok: false,
@@ -2313,7 +2378,7 @@ async function provisionAutomatedBrandedSubdomain(
         record_id: null,
         managed_domain_id: managedDomainId,
         dns_status: 'dns_error',
-        error: attached.error ?? 'Failed to attach Cloudflare Workers Custom Domain.',
+        error: lastAttachResult?.error ?? 'Failed to attach Cloudflare Workers Custom Domain.',
       };
     }
 
@@ -2343,7 +2408,7 @@ async function provisionAutomatedBrandedSubdomain(
         target_host: cnameTarget,
         dns_status: 'propagating',
         routing_mode: 'dns_cname_only',
-        warning: `Workers Custom Domain unavailable (${attached.error ?? 'token lacks Workers Domains permission'}); created DNS-only CNAME (proxied: false) -> ${cnameTarget} to avoid Error 1014.`,
+        warning: `Workers Custom Domain unavailable (${lastAttachResult?.error ?? 'token lacks Workers Domains permission'}); created DNS-only CNAME (proxied: false) -> ${cnameTarget} to avoid Error 1014.`,
       };
     }
 
@@ -2355,7 +2420,20 @@ async function provisionAutomatedBrandedSubdomain(
       record_id: null,
       managed_domain_id: managedDomainId,
       dns_status: 'dns_error',
-      error: attached.error ?? fallbackDnsOnly.error ?? 'Failed to bind Workers Custom Domain.',
+      error: lastAttachResult?.error ?? fallbackDnsOnly.error ?? 'Failed to bind Workers Custom Domain.',
+    };
+  }
+
+  if (!cnameTarget) {
+    return {
+      configured: true,
+      ok: false,
+      fqdn,
+      live_url: null,
+      record_id: null,
+      managed_domain_id: managedDomainId,
+      dns_status: 'dns_error',
+      error: 'Could not determine Cloudflare Worker service name or Zone ID for native Custom Domain attachment.',
     };
   }
 
@@ -2812,9 +2890,17 @@ async function syncDemoDeploymentFromGithubOrFallback(
   const targetDemoSubdomain = await resolveTargetSubdomainFromCandidates(env, [
     demoJob.branded_subdomain,
     demoJob.custom_domain,
+    demoJob.project_demo_url,
   ]);
 
   const repoBasename = demoJob.github_repo?.split('/')[1]?.trim().toLowerCase() || '';
+  const safeDemoSlug =
+    (demoJob.project_slug ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || '';
   const ghSucceeded = Boolean(
     ghLookup?.found && ghLookup.status === 'completed' && ghLookup.conclusion === 'success'
   );
@@ -2830,6 +2916,7 @@ async function syncDemoDeploymentFromGithubOrFallback(
     workerNames: [
       ghLookup?.worker_name,
       demoJob.client_worker_name,
+      safeDemoSlug ? `demo-${safeDemoSlug}` : null,
       repoBasename ? `${repoBasename}-edge-api` : null,
       repoBasename,
       demoJob.project_slug,
@@ -2851,7 +2938,22 @@ async function syncDemoDeploymentFromGithubOrFallback(
     };
   }
 
-  if (!capturedOutputHost) {
+  const isNativeDemoSubdomain = isNativeCustomDomainHost(targetDemoSubdomain);
+  const derivedWorkerName =
+    ghLookup?.worker_name ||
+    demoJob.client_worker_name ||
+    (capturedOutputHost && capturedOutputHost.endsWith('.workers.dev')
+      ? capturedOutputHost.split('.')[0]
+      : '') ||
+    (safeDemoSlug ? `demo-${safeDemoSlug}` : '');
+
+  const canAttachNativeWithoutWorkersDev = Boolean(
+    isNativeDemoSubdomain &&
+      derivedWorkerName &&
+      (!options?.pollUntilComplete || ghSucceeded || demoJob.status === 'live')
+  );
+
+  if (!capturedOutputHost && !canAttachNativeWithoutWorkersDev) {
     const errMsg =
       ghLookup?.found && ghLookup.status !== 'completed'
         ? `GitHub Actions run is still ${ghLookup.status}; Worker output URL (*.workers.dev) is not ready yet.`
@@ -2868,23 +2970,21 @@ async function syncDemoDeploymentFromGithubOrFallback(
     };
   }
 
-  const resolvedWorkerUrl = `https://${capturedOutputHost}`;
-  const derivedWorkerName =
-    ghLookup?.worker_name ||
-    demoJob.client_worker_name ||
-    (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : '');
+  const resolvedWorkerUrl = capturedOutputHost
+    ? `https://${capturedOutputHost}`
+    : (demoJob.workers_dev_url || '');
 
   const subRes = await provisionAutomatedBrandedSubdomain(env, {
     purpose: 'demo',
     exactFqdn: targetDemoSubdomain,
     managedDomainId: demoJob.managed_domain_id,
     targetUrlOrHost: capturedOutputHost,
-    requireLiveOutputTarget: true,
+    requireLiveOutputTarget: !isNativeDemoSubdomain,
     existingRecordId: demoJob.cf_dns_record_id,
     workerAccountId: cfAccountIdRaw,
     workerApiToken: rawWorkerTok,
     workerName: derivedWorkerName || null,
-    comment: `ZxStudio auto KV sync demo (${demoJob.project_id})`,
+    comment: `ZxStudio auto custom domain sync demo (${demoJob.project_id})`,
     skipPurposeCheck: true,
   });
 
@@ -2924,7 +3024,9 @@ async function syncDemoDeploymentFromGithubOrFallback(
   const syncMsg =
     subRes.routing_mode === 'router_kv'
       ? `Synced to ROUTES_KV${httpTag}: ${targetDemoSubdomain} -> ${resolvedWorkerUrl}`
-      : `Synced demo ${targetDemoSubdomain} -> ${resolvedWorkerUrl} (${subRes.routing_mode ?? 'dns'})`;
+      : subRes.routing_mode === 'worker_custom_domain'
+        ? `Attached native Cloudflare Workers Custom Domain: ${targetDemoSubdomain} -> Worker ${derivedWorkerName || resolvedWorkerUrl}`
+        : `Synced demo ${targetDemoSubdomain} -> ${resolvedWorkerUrl || derivedWorkerName} (${subRes.routing_mode ?? 'dns'})`;
   const finalDemoUrl = `https://${targetDemoSubdomain}`;
 
   await env.MASTER_DB.batch([
@@ -3170,7 +3272,20 @@ async function syncDeploymentFromGithubOrFallback(
     };
   }
 
-  if (!capturedOutputHost) {
+  const isNativeTargetSubdomain = isNativeCustomDomainHost(targetSubdomainFqdn);
+  const derivedWorkerName =
+    ghLookup?.worker_name ||
+    dep.client_worker_name ||
+    (capturedOutputHost && capturedOutputHost.endsWith('.workers.dev')
+      ? capturedOutputHost.split('.')[0]
+      : defaultWorkerName);
+  const canAttachNativeWithoutWorkersDev = Boolean(
+    isNativeTargetSubdomain &&
+      derivedWorkerName &&
+      (!options?.pollUntilComplete || ghSucceeded || dep.status === 'live')
+  );
+
+  if (!capturedOutputHost && !canAttachNativeWithoutWorkersDev) {
     const errMsg =
       ghLookup?.found && ghLookup.status !== 'completed'
         ? `GitHub Actions run is still ${ghLookup.status}; waiting for live https://*.workers.dev output URL.`
@@ -3186,23 +3301,21 @@ async function syncDeploymentFromGithubOrFallback(
     };
   }
 
-  const nextWorkersDevUrl = `https://${capturedOutputHost}`;
-  const derivedWorkerName =
-    ghLookup?.worker_name ||
-    dep.client_worker_name ||
-    (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : defaultWorkerName);
+  const nextWorkersDevUrl = capturedOutputHost
+    ? `https://${capturedOutputHost}`
+    : (dep.workers_dev_url || '');
 
   const subRes = await provisionAutomatedBrandedSubdomain(env, {
     purpose: 'reseller',
     exactFqdn: targetSubdomainFqdn,
     managedDomainId: dep.managed_domain_id,
     targetUrlOrHost: capturedOutputHost,
-    requireLiveOutputTarget: true,
+    requireLiveOutputTarget: !isNativeTargetSubdomain,
     existingRecordId: dep.cf_dns_record_id,
     workerAccountId: cfAccountIdRaw,
     workerApiToken: rawWorkerTok,
     workerName: derivedWorkerName || null,
-    comment: `ZxStudio auto KV sync (${dep.id})`,
+    comment: `ZxStudio auto custom domain sync (${dep.id})`,
     excludeDeploymentId: dep.id,
     skipPurposeCheck: true,
   });
@@ -3252,7 +3365,9 @@ async function syncDeploymentFromGithubOrFallback(
   const syncMsg =
     subRes.routing_mode === 'router_kv'
       ? `Synced to ROUTES_KV${httpTag}: ${targetSubdomainFqdn} -> ${nextWorkersDevUrl}`
-      : `Synced ${targetSubdomainFqdn} -> ${nextWorkersDevUrl} (${subRes.routing_mode ?? 'dns'})`;
+      : subRes.routing_mode === 'worker_custom_domain'
+        ? `Attached native Cloudflare Workers Custom Domain: ${targetSubdomainFqdn} -> Worker ${derivedWorkerName || nextWorkersDevUrl}`
+        : `Synced ${targetSubdomainFqdn} -> ${nextWorkersDevUrl || derivedWorkerName} (${subRes.routing_mode ?? 'dns'})`;
 
   const safeLiveUrl = `https://${targetSubdomainFqdn}`;
   const nextStatus = ['provisioning', 'updating', 'awaiting_ns', 'failed'].includes(dep.status)
@@ -8202,44 +8317,57 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
         subdomainDnsStatus = 'propagating';
         subdomainDnsError = null;
       }
-    } else if (
-      !brandedSubdomain ||
-      !managedDomainId ||
-      Boolean(existingDemo?.custom_domain) ||
-      Boolean(customPrefix) ||
-      (requestedManagedDomainId === '__native_jahid_host__' &&
-        !isNativeCustomDomainHost(brandedSubdomain)) ||
-      Boolean(requestedManagedDomainId && requestedManagedDomainId !== existingDemo?.managed_domain_id)
-    ) {
-      const reserved = await reserveBrandedSubdomainPlan(c.env, {
-        purpose: 'demo',
-        managedDomainId: requestedManagedDomainId,
-        prefix: customPrefix ? undefined : `demo-${safeSlug}`,
-        exactSubdomainLabel: customPrefix || undefined,
-      });
-      if (reserved.configured) {
-        if (reserved.ok && reserved.fqdn) {
-          if (cfDnsRecordId && brandedSubdomain && brandedSubdomain !== reserved.fqdn) {
-            await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId, managedDomainId, brandedSubdomain);
-            cfDnsRecordId = null;
+    } else {
+      const existingHostIsNative = Boolean(
+        brandedSubdomain && isNativeCustomDomainHost(brandedSubdomain)
+      );
+      const wantsDifferentPoolDomain = Boolean(
+        requestedManagedDomainId &&
+          (requestedManagedDomainId === '__native_jahid_host__'
+            ? !existingHostIsNative
+            : requestedManagedDomainId !== existingDemo?.managed_domain_id)
+      );
+
+      if (!brandedSubdomain || Boolean(customPrefix) || wantsDifferentPoolDomain) {
+        const reserved = await reserveBrandedSubdomainPlan(c.env, {
+          purpose: 'demo',
+          managedDomainId: requestedManagedDomainId,
+          prefix: customPrefix ? undefined : `demo-${safeSlug}`,
+          exactSubdomainLabel: customPrefix || undefined,
+        });
+        if (reserved.configured) {
+          if (reserved.ok && reserved.fqdn) {
+            if (cfDnsRecordId && brandedSubdomain && brandedSubdomain !== reserved.fqdn) {
+              await cleanupAutomatedSubdomainDnsRecord(c.env, cfDnsRecordId, managedDomainId, brandedSubdomain);
+              cfDnsRecordId = null;
+            }
+            brandedSubdomain = reserved.fqdn;
+            managedDomainId = reserved.managed_domain_id;
+            customDomainValue = null;
+            subdomainDnsStatus = 'propagating';
+            subdomainDnsError = null;
+          } else {
+            if (reserved.error === ROOT_DOMAIN_BLOCKED_ERROR) {
+              return c.json({ ok: false, error: ROOT_DOMAIN_BLOCKED_ERROR }, 400);
+            }
+            subdomainDnsStatus = 'dns_error';
+            subdomainDnsError = reserved.error ?? 'Failed to reserve branded demo subdomain.';
           }
-          brandedSubdomain = reserved.fqdn;
-          managedDomainId = reserved.managed_domain_id;
-          customDomainValue = null;
-          subdomainDnsStatus = 'propagating';
-          subdomainDnsError = null;
-        } else {
-          if (reserved.error === ROOT_DOMAIN_BLOCKED_ERROR) {
-            return c.json({ ok: false, error: ROOT_DOMAIN_BLOCKED_ERROR }, 400);
-          }
-          subdomainDnsStatus = 'dns_error';
-          subdomainDnsError = reserved.error ?? 'Failed to reserve branded demo subdomain.';
+        } else if (requestedManagedDomainId) {
+          return c.json(
+            { ok: false, error: reserved.error ?? 'Selected managed domain is unavailable for demo builds.' },
+            400
+          );
         }
-      } else if (requestedManagedDomainId) {
-        return c.json(
-          { ok: false, error: reserved.error ?? 'Selected managed domain is unavailable for demo builds.' },
-          400
-        );
+      } else if (brandedSubdomain && isNativeCustomDomainHost(brandedSubdomain)) {
+        const nativeZone = await resolveNativeJahidHostZone(
+          c.env,
+          rawCfToken,
+          cleanDemoCfAccountId
+        ).catch(() => null);
+        if (nativeZone?.managedDomainId && !managedDomainId) {
+          managedDomainId = nativeZone.managedDomainId;
+        }
       }
     }
 
@@ -8398,6 +8526,60 @@ app.post('/api/admin/projects/:id/deploy-demo', verifyAdminAuth, async (c: AppCo
           `[demo-dispatch] ${demoJobId} (${project.github_repo}/${workflowFile}): GitHub Actions returned 422; stripped unexpected workflow_dispatch inputs [${strippedInputs.join(', ')}] and retried successfully.`
         );
       }
+
+      // If refreshing an existing *.jahid.host demo whose Worker script already exists on Cloudflare,
+      // pre-attach the native Workers Custom Domain immediately so DNS resolves right away too.
+      if (existingDemo && brandedSubdomain && isNativeCustomDomainHost(brandedSubdomain)) {
+        const existingWorkersHost = await resolveWorkerOutputHostnameFromCloudflare(
+          rawCfToken,
+          cleanDemoCfAccountId,
+          workerName,
+          {
+            fallbackAccountSubdomain: verify.subdomain ?? demoAccount.account_subdomain,
+            allowSubdomainFallbackOnSuccess: false,
+          }
+        ).catch(() => null);
+        if (existingWorkersHost) {
+          const preAttach = await provisionAutomatedBrandedSubdomain(c.env, {
+            purpose: 'demo',
+            exactFqdn: brandedSubdomain,
+            managedDomainId,
+            targetUrlOrHost: existingWorkersHost,
+            requireLiveOutputTarget: false,
+            existingRecordId: cfDnsRecordId,
+            workerAccountId: cleanDemoCfAccountId,
+            workerApiToken: rawCfToken,
+            workerName,
+            comment: `ZxStudio pre-attach demo Custom Domain (${project.id})`,
+            skipPurposeCheck: true,
+          }).catch(() => null);
+          if (preAttach?.ok && preAttach.record_id) {
+            cfDnsRecordId = preAttach.record_id;
+            subdomainDnsStatus = preAttach.dns_status;
+            await c.env.MASTER_DB.prepare(
+              `UPDATE demo_deployments
+               SET workers_dev_url = ?1,
+                   cf_dns_record_id = ?2,
+                   managed_domain_id = COALESCE(?3, managed_domain_id),
+                   subdomain_dns_status = ?4,
+                   subdomain_dns_error = NULL,
+                   updated_at = ?5
+               WHERE id = ?6`
+            )
+              .bind(
+                `https://${existingWorkersHost}`,
+                preAttach.record_id,
+                preAttach.managed_domain_id,
+                preAttach.dns_status,
+                nowIso(),
+                demoJobId
+              )
+              .run()
+              .catch(() => {});
+          }
+        }
+      }
+
       try {
         c.executionCtx?.waitUntil(
           syncDemoDeploymentFromGithubOrFallback(c.env, demoJobId, {
@@ -13819,23 +14001,28 @@ async function handleDeployComplete(c: AppContext) {
           normalizeKvSubdomainKey(demoJob.custom_domain) === targetDemoSubdomain
       );
 
+      const isNativeDemoCallback = Boolean(
+        targetDemoSubdomain && isNativeCustomDomainHost(targetDemoSubdomain)
+      );
       if (targetDemoSubdomain && !isExternalCustomDemo) {
-        if (!capturedOutputHost) {
+        const derivedWorkerName =
+          candidateWorkerName ||
+          (capturedOutputHost && capturedOutputHost.endsWith('.workers.dev')
+            ? capturedOutputHost.split('.')[0]
+            : '');
+        if (!capturedOutputHost && !(isNativeDemoCallback && derivedWorkerName)) {
           nextDemoDnsStatus = 'dns_error';
           nextDemoDnsError =
             'Build succeeded, but no valid live output URL/hostname was returned by the workflow or Cloudflare Workers API; skipped subdomain route sync.';
           demoRouteStatusMessage = nextDemoDnsError;
           console.warn(`[deploy-complete] ${demoJob.id}: ${nextDemoDnsError}`);
         } else {
-          const derivedWorkerName =
-            candidateWorkerName ||
-            (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : '');
           const subResult = await provisionAutomatedBrandedSubdomain(c.env, {
             purpose: 'demo',
             exactFqdn: targetDemoSubdomain,
             managedDomainId: demoJob.managed_domain_id,
             targetUrlOrHost: capturedOutputHost,
-            requireLiveOutputTarget: true,
+            requireLiveOutputTarget: !isNativeDemoCallback,
             existingRecordId: demoJob.cf_dns_record_id,
             workerAccountId: cfAccountIdRaw,
             workerApiToken: rawWorkerTok,
@@ -13856,7 +14043,9 @@ async function handleDeployComplete(c: AppContext) {
             demoRouteStatusMessage =
               subResult.routing_mode === 'router_kv'
                 ? `Synced to ROUTES_KV${httpTag}: ${targetDemoSubdomain} -> https://${capturedOutputHost}`
-                : `Subdomain ${targetDemoSubdomain} pointed to ${capturedOutputHost} (${subResult.routing_mode ?? 'dns'})`;
+                : subResult.routing_mode === 'worker_custom_domain'
+                  ? `Attached native Cloudflare Workers Custom Domain: ${targetDemoSubdomain} -> Worker ${derivedWorkerName}`
+                  : `Subdomain ${targetDemoSubdomain} pointed to ${capturedOutputHost ?? derivedWorkerName} (${subResult.routing_mode ?? 'dns'})`;
             console.log(`[deploy-complete] ${demoJob.id}: ${demoRouteStatusMessage}`);
           } else {
             nextDemoDnsStatus = 'dns_error';
@@ -14089,8 +14278,16 @@ async function handleDeployComplete(c: AppContext) {
     let depKvHttpStatus: number | null = null;
     let depKvSynced = false;
 
+    const isNativeDepCallback = Boolean(
+      targetSubdomainFqdn && isNativeCustomDomainHost(targetSubdomainFqdn)
+    );
     if (targetSubdomainFqdn) {
-      if (!capturedOutputHost) {
+      const derivedWorkerName =
+        candidateWorkerName ||
+        (capturedOutputHost && capturedOutputHost.endsWith('.workers.dev')
+          ? capturedOutputHost.split('.')[0]
+          : '');
+      if (!capturedOutputHost && !(isNativeDepCallback && derivedWorkerName)) {
         nextDepDnsStatus = 'dns_error';
         nextDepDnsError =
           'Build succeeded, but no valid live output URL/hostname was returned by GitHub Actions or Cloudflare Workers API; skipped subdomain route sync.';
@@ -14098,15 +14295,12 @@ async function handleDeployComplete(c: AppContext) {
         depRouteStatusMessage = nextDepDnsError;
         await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError);
       } else {
-        const derivedWorkerName =
-          candidateWorkerName ||
-          (capturedOutputHost.endsWith('.workers.dev') ? capturedOutputHost.split('.')[0] : '');
         const subRes = await provisionAutomatedBrandedSubdomain(c.env, {
           purpose: 'reseller',
           exactFqdn: targetSubdomainFqdn,
           managedDomainId: dep.managed_domain_id,
           targetUrlOrHost: capturedOutputHost,
-          requireLiveOutputTarget: true,
+          requireLiveOutputTarget: !isNativeDepCallback,
           existingRecordId: dep.cf_dns_record_id,
           workerAccountId: cfAccountIdRaw,
           workerApiToken: rawWorkerTok,
@@ -14128,9 +14322,11 @@ async function handleDeployComplete(c: AppContext) {
           depRouteStatusMessage =
             subRes.routing_mode === 'router_kv'
               ? `Synced to ROUTES_KV${httpTag}: ${targetSubdomainFqdn} -> https://${capturedOutputHost}`
-              : subRes.warning
-                ? `Subdomain ${targetSubdomainFqdn} pointed to live build output ${capturedOutputHost} (record ${subRes.record_id}). Warning: ${subRes.warning}`
-                : `Subdomain ${targetSubdomainFqdn} synced to live build output ${capturedOutputHost} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}).`;
+              : subRes.routing_mode === 'worker_custom_domain'
+                ? `Attached native Cloudflare Workers Custom Domain: ${targetSubdomainFqdn} -> Worker ${derivedWorkerName}`
+                : subRes.warning
+                  ? `Subdomain ${targetSubdomainFqdn} pointed to live build output ${capturedOutputHost ?? derivedWorkerName} (record ${subRes.record_id}). Warning: ${subRes.warning}`
+                  : `Subdomain ${targetSubdomainFqdn} synced to live build output ${capturedOutputHost ?? derivedWorkerName} (record ${subRes.record_id}, mode=${subRes.routing_mode ?? 'dns'}).`;
           nextDepSslDetail = depRouteStatusMessage;
           console.log(`[deploy-complete] ${dep.id}: ${depRouteStatusMessage}`);
           await writeLog(

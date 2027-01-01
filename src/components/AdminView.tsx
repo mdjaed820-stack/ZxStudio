@@ -1861,15 +1861,12 @@ export function AdminView({
                                       (!dep.branded_subdomain &&
                                         dep.domain_mode === 'free_subdomain' &&
                                         isNativeCustomDomainHost(activeManagedRoot));
-                                    const isLegacyKvRoute =
-                                      !isNativeJahidHostRoute &&
-                                      (routeTargetHost.endsWith('.jahid.one') ||
-                                        Boolean(
-                                          dep.cf_dns_record_id &&
-                                            !dep.cf_dns_record_id.startsWith('wdom:')
-                                        ) ||
-                                        Boolean(dep.branded_subdomain));
-                                    if (!isLegacyKvRoute || !onForceSyncKv) return null;
+                                    const canSyncRoute =
+                                      isNativeJahidHostRoute ||
+                                      routeTargetHost.endsWith('.jahid.one') ||
+                                      Boolean(dep.cf_dns_record_id) ||
+                                      Boolean(dep.branded_subdomain);
+                                    if (!canSyncRoute || !onForceSyncKv) return null;
                                     return (
                                       <button
                                         type="button"
@@ -1889,7 +1886,11 @@ export function AdminView({
                                               )
                                             );
                                         }}
-                                        title="Sync legacy *.jahid.one route to ROUTES_KV using the deployed Worker URL"
+                                        title={
+                                          isNativeJahidHostRoute
+                                            ? 'Attach native Cloudflare Worker Custom Domain & DNS for *.jahid.host'
+                                            : 'Sync legacy *.jahid.one route to ROUTES_KV using the deployed Worker URL'
+                                        }
                                         aria-label={`Sync Route for ${dep.branded_subdomain ?? dep.domain}`}
                                         className="h-7 px-2 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-60"
                                       >
@@ -2191,12 +2192,13 @@ export function AdminView({
                                     )
                                       .trim()
                                       .toLowerCase();
-                                    const needsLegacyDemoRouteSync =
+                                    const isNativeDemoRoute = isNativeCustomDomainHost(demoHostForSync);
+                                    const canSyncDemoRoute =
                                       Boolean(p.demo_branded_subdomain || demoHref) &&
-                                      !isNativeCustomDomainHost(demoHostForSync) &&
-                                      (demoHostForSync.includes('.jahid.one') ||
+                                      (isNativeDemoRoute ||
+                                        demoHostForSync.includes('.jahid.one') ||
                                         Boolean(p.demo_branded_subdomain));
-                                    if (!needsLegacyDemoRouteSync || !onForceSyncProjectDemoKv) {
+                                    if (!canSyncDemoRoute || !onForceSyncProjectDemoKv) {
                                       return null;
                                     }
                                     return (
@@ -2218,7 +2220,11 @@ export function AdminView({
                                               )
                                             );
                                         }}
-                                        title="Sync legacy *.jahid.one demo route to ROUTES_KV using the deployed Worker URL"
+                                        title={
+                                          isNativeDemoRoute
+                                            ? 'Attach native Cloudflare Worker Custom Domain & DNS for *.jahid.host demo'
+                                            : 'Sync legacy *.jahid.one demo route to ROUTES_KV using the deployed Worker URL'
+                                        }
                                         className="h-8 px-2.5 rounded-md border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500/22 text-xs font-medium text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-60"
                                       >
                                         <RefreshCw
