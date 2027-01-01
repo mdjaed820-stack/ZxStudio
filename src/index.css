@@ -295,6 +295,84 @@
 .awd-delay-7 { animation-delay: 490ms; }
 .awd-delay-8 { animation-delay: 560ms; }
 
+/* Sleek Dark Obsidian Shimmer Skeleton Sweep (GPU-compositor transform only) */
+@keyframes awdShimmerSweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.awd-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.awd-shimmer-indigo {
+  background-color: rgba(99, 102, 241, 0.16);
+}
+
+.awd-shimmer-emerald {
+  background-color: rgba(16, 185, 129, 0.14);
+}
+
+.awd-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-100%, 0, 0);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(199, 210, 254, 0.06) 34%,
+    rgba(255, 255, 255, 0.13) 50%,
+    rgba(199, 210, 254, 0.06) 66%,
+    transparent 100%
+  );
+  animation: awdShimmerSweep 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+  pointer-events: none;
+}
+
+.awd-shimmer-surface {
+  background: linear-gradient(180deg, rgba(17, 21, 34, 0.88) 0%, rgba(9, 12, 20, 0.96) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 20px 44px -26px rgba(0, 0, 0, 0.9);
+}
+
+/* 9:16 Neon Tech Promotional Poster Frame */
+.zx-poster-frame {
+  background:
+    radial-gradient(ellipse 85% 42% at 50% 0%, rgba(34, 211, 238, 0.16) 0%, transparent 65%),
+    radial-gradient(ellipse 75% 48% at 85% 92%, rgba(124, 58, 237, 0.16) 0%, transparent 70%),
+    linear-gradient(165deg, #050712 0%, #080d1f 52%, #04050c 100%);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(165, 243, 252, 0.22),
+    0 0 36px -14px rgba(34, 211, 238, 0.28),
+    0 28px 54px -26px rgba(0, 0, 0, 0.95);
+}
+
+.zx-poster-grid {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.065) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.065) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+.zx-poster-cta-glow {
+  background: linear-gradient(100deg, #06b6d4 0%, #4f46e5 52%, #7c3aed 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 0 32px -6px rgba(34, 211, 238, 0.55),
+    0 14px 30px -12px rgba(79, 70, 229, 0.72);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .awd-bg-grid,
   .awd-orb-a,
@@ -302,6 +380,12 @@
   .awd-top-beam,
   .awd-fade-in-up {
     animation: none !important;
+  }
+
+  .awd-shimmer::after {
+    animation: none !important;
+    transform: none !important;
+    opacity: 0;
   }
 
   .awd-reveal {

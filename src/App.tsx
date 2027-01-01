@@ -14,7 +14,9 @@ import { DashboardView } from './components/DashboardView';
 import { LoginView } from './components/LoginView';
 import { LogsDrawer } from './components/LogsDrawer';
 import { OrderModal } from './components/OrderModal';
+import { PosterGalleryView } from './components/PosterGalleryView';
 import { ReleasesView } from './components/ReleasesView';
+import { AdminPortalSkeletonShell, OrderPortalSkeletonShell } from './components/ShimmerSkeleton';
 import { SupportWidgetModal } from './components/SupportWidgetModal';
 import { useControlStore } from './lib/controlStore';
 import { useI18n } from './lib/i18n';
@@ -24,6 +26,7 @@ function readRouteFromPath(): RoutePath {
   if (path.startsWith('/orders')) return '/orders';
   if (path.startsWith('/dashboard')) return '/dashboard';
   if (path.startsWith('/releases')) return '/releases';
+  if (path.startsWith('/posters')) return '/posters';
   if (path.startsWith('/login')) return '/login';
   if (path.startsWith('/signup')) return '/signup';
   if (path.startsWith('/admin/docs')) return '/admin/docs';
@@ -217,9 +220,7 @@ export default function App() {
 
       {(route === '/orders' || route === '/dashboard') &&
         (!store.authChecked ? (
-          <div className="max-w-md mx-auto my-14 awd-surface rounded-2xl p-8 text-center text-xs text-slate-400">
-            {t('auth.checkingSession', 'Checking your session…')}
-          </div>
+          <OrderPortalSkeletonShell label={t('auth.checkingSession', 'Checking your session…')} />
         ) : store.currentUser ? (
           <DashboardView
             currentUser={store.currentUser}
@@ -304,6 +305,13 @@ export default function App() {
         />
       )}
 
+      {route === '/posters' && (
+        <PosterGalleryView
+          onTryLiveDemo={() => navigate('/')}
+          onNotify={store.showNotice}
+        />
+      )}
+
       {(route === '/login' || route === '/signup') && (
         <LoginView
           initialMode={route === '/signup' ? 'signup' : 'login'}
@@ -363,6 +371,7 @@ export default function App() {
             key={route}
             initialModule={adminInitialModule}
             onModuleChange={handleAdminModuleChange}
+            adminLoading={store.adminLoading}
             projects={store.projects}
             trackedReleases={store.trackedReleases}
             accounts={store.accounts}
@@ -444,9 +453,9 @@ export default function App() {
             onReturnStore={() => navigate('/')}
           />
         ) : (
-          <div className="max-w-md mx-auto my-14 awd-surface rounded-2xl p-8 text-center text-xs text-slate-400">
-            {t('auth.checkingAdminSession', 'Checking admin session…')}
-          </div>
+          <AdminPortalSkeletonShell
+            label={t('auth.checkingAdminSession', 'Checking admin session…')}
+          />
         ))}
 
       {orderModalOpen && (
@@ -472,7 +481,7 @@ export default function App() {
 
       <SupportWidgetModal
         open={supportModalOpen}
-        showFloatingButton={!isAdminRoute}
+        showFloatingButton={!isAdminRoute && route !== '/posters'}
         settings={store.settings}
         onOpen={() => setSupportModalOpen(true)}
         onClose={() => setSupportModalOpen(false)}

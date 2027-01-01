@@ -47,6 +47,7 @@ import {
 import type { ActionResult, ForceSyncKvActionResult } from '../lib/controlStore';
 import { formatRelativeDateForLocale, toBanglaDigits } from '../lib/banglaTranslator';
 import { useI18n } from '../lib/i18n';
+import { shouldShowOrdersSkeleton } from '../lib/skeletonConfig';
 import {
   AnimatedCounter,
   EmptyStateIllustration,
@@ -55,6 +56,7 @@ import {
 } from './MotionPrimitives';
 import { ProjectDetailsModal } from './ProjectDetailsModal';
 import { ScrollReveal } from './ScrollReveal';
+import { OrderCardSkeletonList, ShimmerBlock } from './ShimmerSkeleton';
 import { DeploymentStatusText, formatBdt } from './StatusText';
 
 interface DashboardViewProps {
@@ -426,46 +428,64 @@ export function DashboardView({
         </div>
       </ScrollReveal>
 
-      {/* Buyer Summary Stat Strip with Animated Counters */}
-      {buyerOrders.length > 0 && (
-        <ScrollReveal immediate delayMs={40}>
-          <div className="grid grid-cols-3 gap-3 sm:gap-4">
-            <div className="awd-surface rounded-2xl p-4 sm:p-5">
-              <div className="text-[11px] sm:text-xs text-slate-400">
-                {t('dash.totalOrders', 'Total Orders')}
+      {/* Buyer Summary Stat Strip with Animated Counters or Shimmer Skeleton */}
+      {shouldShowOrdersSkeleton(loading, buyerOrders.length) ? (
+        <div
+          aria-hidden="true"
+          data-testid="orders-kpi-skeleton"
+          className="grid grid-cols-3 gap-3 sm:gap-4"
+        >
+          {[0, 1, 2].map((idx) => (
+            <div key={idx} className="awd-shimmer-surface rounded-2xl p-4 sm:p-5 space-y-2">
+              <ShimmerBlock className="h-3 w-20 rounded-md" />
+              <ShimmerBlock
+                tone={idx === 1 ? 'emerald' : 'neutral'}
+                className="h-7 w-12 rounded-lg"
+              />
+            </div>
+          ))}
+        </div>
+      ) : (
+        buyerOrders.length > 0 && (
+          <ScrollReveal immediate delayMs={40}>
+            <div className="grid grid-cols-3 gap-3 sm:gap-4">
+              <div className="awd-surface rounded-2xl p-4 sm:p-5">
+                <div className="text-[11px] sm:text-xs text-slate-400">
+                  {t('dash.totalOrders', 'Total Orders')}
+                </div>
+                <div className="mt-1 text-xl sm:text-2xl font-bold font-display text-white">
+                  <AnimatedCounter value={buyerOrders.length} />
+                </div>
               </div>
-              <div className="mt-1 text-xl sm:text-2xl font-bold font-display text-white">
-                <AnimatedCounter value={buyerOrders.length} />
+              <div className="awd-surface rounded-2xl p-4 sm:p-5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] sm:text-xs text-slate-400">
+                    {t('dash.liveOnline', 'Live & Online')}
+                  </span>
+                  <span
+                    className="awd-pulse-dot h-2 w-2 rounded-full bg-emerald-400 text-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                </div>
+                <div className="mt-1 text-xl sm:text-2xl font-bold font-display text-emerald-400">
+                  <AnimatedCounter value={liveCount} />
+                </div>
+              </div>
+              <div className="awd-surface rounded-2xl p-4 sm:p-5">
+                <div className="text-[11px] sm:text-xs text-slate-400">
+                  {t('dash.needsAction', 'Needs Action')}
+                </div>
+                <div
+                  className={`mt-1 text-xl sm:text-2xl font-bold font-display ${
+                    attentionCount > 0 ? 'text-amber-300' : 'text-slate-300'
+                  }`}
+                >
+                  <AnimatedCounter value={attentionCount} />
+                </div>
               </div>
             </div>
-            <div className="awd-surface rounded-2xl p-4 sm:p-5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] sm:text-xs text-slate-400">
-                  {t('dash.liveOnline', 'Live & Online')}
-                </span>
-                <span
-                  className="awd-pulse-dot h-2 w-2 rounded-full bg-emerald-400 text-emerald-400 shrink-0"
-                  aria-hidden="true"
-                />
-              </div>
-              <div className="mt-1 text-xl sm:text-2xl font-bold font-display text-emerald-400">
-                <AnimatedCounter value={liveCount} />
-              </div>
-            </div>
-            <div className="awd-surface rounded-2xl p-4 sm:p-5">
-              <div className="text-[11px] sm:text-xs text-slate-400">
-                {t('dash.needsAction', 'Needs Action')}
-              </div>
-              <div
-                className={`mt-1 text-xl sm:text-2xl font-bold font-display ${
-                  attentionCount > 0 ? 'text-amber-300' : 'text-slate-300'
-                }`}
-              >
-                <AnimatedCounter value={attentionCount} />
-              </div>
-            </div>
-          </div>
-        </ScrollReveal>
+          </ScrollReveal>
+        )
       )}
 
       {/* Quick Search & Filter Jump Toolbar */}
@@ -553,10 +573,8 @@ export function DashboardView({
         </div>
       )}
 
-      {loading && buyerOrders.length === 0 ? (
-        <div className="awd-surface rounded-2xl p-10 text-center text-sm text-slate-400">
-          {t('dash.loadingOrders', 'Loading your orders…')}
-        </div>
+      {shouldShowOrdersSkeleton(loading, buyerOrders.length) ? (
+        <OrderCardSkeletonList label={t('dash.loadingOrders', 'Loading your orders…')} />
       ) : buyerOrders.length === 0 ? (
         <EmptyStateIllustration
           title={t('dash.noOrdersTitle', 'No orders yet')}

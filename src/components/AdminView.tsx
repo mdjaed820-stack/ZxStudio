@@ -103,7 +103,16 @@ import { PackagePreview } from './PackagePreview';
 import { ProjectDetailsModal } from './ProjectDetailsModal';
 import { ReleasesView } from './ReleasesView';
 import { ScrollReveal } from './ScrollReveal';
+import {
+  AdminOrderTableSkeletonRows,
+  AdminPackageTableSkeletonRows,
+  AdminPendingTrxSkeletonList,
+} from './ShimmerSkeleton';
 import { AccountStatusText, DeploymentStatusText, formatBdt, formatRelativeDate } from './StatusText';
+import {
+  shouldShowAdminOrdersSkeleton,
+  shouldShowAdminPackagesSkeleton,
+} from '../lib/skeletonConfig';
 
 export type AdminModule =
   | 'overview'
@@ -119,6 +128,7 @@ export type AdminModule =
 interface AdminViewProps {
   initialModule?: AdminModule;
   onModuleChange?: (mod: AdminModule) => void;
+  adminLoading?: boolean;
   projects: CatalogProject[];
   trackedReleases: TrackedReleaseRecord[];
   accounts: CfAccountRecord[];
@@ -351,6 +361,7 @@ const MODULE_META: Record<AdminModule, { label: string; title: string; subtitle:
 export function AdminView({
   initialModule = 'overview',
   onModuleChange,
+  adminLoading = false,
   projects,
   trackedReleases,
   accounts,
@@ -1350,7 +1361,9 @@ export function AdminView({
                       </button>
                     </div>
 
-                    {pendingApprovalList.length === 0 ? (
+                    {adminLoading && deployments.length === 0 ? (
+                      <AdminPendingTrxSkeletonList />
+                    ) : pendingApprovalList.length === 0 ? (
                       <p className="py-8 text-center text-xs text-slate-400">
                         No pending TrxID submissions right now. All submitted payments are verified.
                       </p>
@@ -1542,7 +1555,9 @@ export function AdminView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.06] text-sm">
-                      {visibleDeployments.length === 0 ? (
+                      {shouldShowAdminOrdersSkeleton(adminLoading, deployments.length) ? (
+                        <AdminOrderTableSkeletonRows />
+                      ) : visibleDeployments.length === 0 ? (
                         <tr>
                           <td colSpan={5} className="py-8 px-4 text-center text-sm text-slate-400">
                             No deployments match your search or status filter.
@@ -2041,7 +2056,9 @@ export function AdminView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.06] text-sm">
-                      {projects.length === 0 ? (
+                      {shouldShowAdminPackagesSkeleton(adminLoading, projects.length) ? (
+                        <AdminPackageTableSkeletonRows />
+                      ) : projects.length === 0 ? (
                         <tr>
                           <td colSpan={7} className="py-10 px-4 text-center space-y-2.5">
                             <p className="text-sm text-slate-400">

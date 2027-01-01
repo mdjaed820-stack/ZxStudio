@@ -17,10 +17,12 @@ import {
   toBanglaDigits,
 } from '../lib/banglaTranslator';
 import { useI18n } from '../lib/i18n';
+import { shouldShowCatalogSkeleton } from '../lib/skeletonConfig';
 import { MicroBadge } from './MotionPrimitives';
 import { PackagePreview } from './PackagePreview';
 import { ProjectDetailsModal } from './ProjectDetailsModal';
 import { ScrollReveal } from './ScrollReveal';
+import { CatalogCardSkeletonGrid, ShimmerBlock } from './ShimmerSkeleton';
 import { formatBdt } from './StatusText';
 
 interface CatalogViewProps {
@@ -171,10 +173,7 @@ export function CatalogView({
                   </div>
                   <div className="mt-1 text-xl font-bold text-white font-display tabular-nums">
                     {isLoading ? (
-                      <span
-                        aria-label="Loading app count"
-                        className="inline-block h-6 w-8 rounded bg-white/[0.08] animate-pulse align-middle"
-                      />
+                      <ShimmerBlock className="inline-block h-6 w-10 rounded-md align-middle" />
                     ) : locale === 'bn' ? (
                       toBanglaDigits(activeProjects.length)
                     ) : (
@@ -187,7 +186,16 @@ export function CatalogView({
                     {t('catalog.liveSites', 'Live Sites')}
                   </div>
                   <div className="mt-1 text-xl font-bold text-emerald-400 font-display tabular-nums">
-                    {locale === 'bn' ? toBanglaDigits(liveSitesCount) : liveSitesCount}
+                    {isLoading ? (
+                      <ShimmerBlock
+                        tone="emerald"
+                        className="inline-block h-6 w-10 rounded-md align-middle"
+                      />
+                    ) : locale === 'bn' ? (
+                      toBanglaDigits(liveSitesCount)
+                    ) : (
+                      liveSitesCount
+                    )}
                   </div>
                 </div>
                 <div>
@@ -351,38 +359,8 @@ export function CatalogView({
       </div>
 
       {/* Ready Apps Grid (Clean, Zero Jargon) */}
-      {isLoading ? (
-        <div
-          aria-busy="true"
-          aria-label="Loading ready apps"
-          className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch"
-        >
-          {[0, 1].map((skeletonIdx) => (
-            <div
-              key={skeletonIdx}
-              className="rounded-2xl overflow-hidden border border-white/[0.08] bg-[#0b0c12] flex flex-col justify-between animate-pulse"
-            >
-              <div>
-                <div className="aspect-video w-full bg-white/[0.05] border-b border-white/[0.07]" />
-                <div className="p-6 pb-0 space-y-3">
-                  <div className="h-3.5 w-36 rounded bg-indigo-500/20" />
-                  <div className="h-6 w-3/5 rounded bg-white/[0.1]" />
-                  <div className="h-4 w-5/6 rounded bg-white/[0.07]" />
-                </div>
-              </div>
-              <div className="p-6 mt-6 pt-5 border-t border-white/[0.08] flex items-end justify-between gap-4">
-                <div className="space-y-2">
-                  <div className="h-7 w-28 rounded bg-white/[0.1]" />
-                  <div className="h-3 w-40 rounded bg-white/[0.06]" />
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <div className="h-11 w-24 rounded-lg bg-white/[0.06]" />
-                  <div className="h-11 w-24 rounded-lg bg-indigo-500/25" />
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
+      {shouldShowCatalogSkeleton(isLoading) ? (
+        <CatalogCardSkeletonGrid label={t('catalog.loadingApps', 'Loading ready apps…')} />
       ) : filtered.length === 0 ? (
         <div className="awd-surface rounded-2xl p-10 text-center">
           <p className="text-sm text-slate-400">

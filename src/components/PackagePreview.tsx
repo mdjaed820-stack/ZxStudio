@@ -50,9 +50,9 @@ export function PackagePreview({
           {!loaded && (
             <div
               aria-hidden="true"
-              className="absolute inset-0 bg-[#0b0c12] animate-pulse"
+              className="absolute inset-0 bg-[#0b0c12] awd-shimmer"
             >
-              <div className="h-full w-full bg-gradient-to-br from-indigo-500/[0.08] via-white/[0.03] to-transparent" />
+              <div className="h-full w-full bg-gradient-to-br from-indigo-500/[0.08] via-transparent to-transparent" />
             </div>
           )}
           <img

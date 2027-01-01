@@ -300,6 +300,7 @@ export function useControlStore() {
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [catalogLoading, setCatalogLoading] = useState<boolean>(true);
   const [ordersLoading, setOrdersLoading] = useState<boolean>(false);
+  const [adminLoading, setAdminLoading] = useState<boolean>(false);
   const [resellerUsage, setResellerUsage] = useState<Record<string, ResellerDeploymentUsage>>({});
   const [usageLoading, setUsageLoading] = useState<boolean>(false);
   const [centralPushResults, setCentralPushResults] = useState<CentralUpdateHostResult[]>([]);
@@ -518,6 +519,7 @@ export function useControlStore() {
   }, []);
 
   const refreshAdminData = useCallback(async () => {
+    setAdminLoading(true);
     try {
       const [projRes, relRes, acctRes, depRes, buyerRes, logRes, setRes, domRes] = await Promise.all([
         fetch('/api/admin/projects', { credentials: 'include' }),
@@ -606,6 +608,8 @@ export function useControlStore() {
       });
     } catch {
       // Keep empty real D1 state on network failure (never seed fake records)
+    } finally {
+      setAdminLoading(false);
     }
   }, []);
 
@@ -5495,6 +5499,7 @@ export function useControlStore() {
     authChecked,
     catalogLoading,
     ordersLoading,
+    adminLoading,
     resellerUsage,
     usageLoading,
     refreshResellerUsage,

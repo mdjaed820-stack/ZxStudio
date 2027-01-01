@@ -5,6 +5,7 @@ import {
   LogIn,
   LogOut,
   ShieldCheck,
+  Sparkles,
   Store,
   User,
   X,
@@ -19,6 +20,7 @@ export type RoutePath =
   | '/orders'
   | '/dashboard'
   | '/releases'
+  | '/posters'
   | '/login'
   | '/signup'
   | '/admin'
@@ -50,6 +52,7 @@ const PUBLIC_NAV_ITEMS: Array<{
   { path: '/', labelKey: 'nav.catalog', label: 'Catalog', mobileLabel: 'Catalog', icon: Store },
   { path: '/orders', labelKey: 'nav.orders', label: 'Orders', mobileLabel: 'Orders', icon: LayoutDashboard },
   { path: '/releases', labelKey: 'nav.releases', label: 'Releases', mobileLabel: 'Releases', icon: GitBranch },
+  { path: '/posters', labelKey: 'nav.posters', label: 'Posters', mobileLabel: 'Posters', icon: Sparkles },
 ];
 
 const ADMIN_NAV_ITEM = {
@@ -360,7 +363,7 @@ export function AppShell({
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#06080F]/92 backdrop-blur-xl border-t border-white/[0.08]"
       >
-        <div className={`grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} h-14`}>
+        <div className={`grid ${isAdmin ? 'grid-cols-5' : 'grid-cols-4'} h-14`}>
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = isNavActive(route, item.path);

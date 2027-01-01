@@ -13,6 +13,7 @@ export const EN_TO_BN_DICT = {
   'nav.catalog': 'ক্যাটালগ',
   'nav.orders': 'অর্ডার',
   'nav.releases': 'রিলিজ',
+  'nav.posters': 'পোস্টার',
   'nav.admin': 'অ্যাডমিন',
   'nav.support': 'সাপোর্ট',
   'nav.signIn': 'সাইন ইন',
