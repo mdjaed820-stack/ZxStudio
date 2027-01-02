@@ -8,7 +8,7 @@
 
 @layer base {
   html {
-    background-color: #09090b;
+    background-color: transparent;
     color: #f1f5f9;
     font-family: var(--font-sans);
     scroll-behavior: smooth;
@@ -18,7 +18,7 @@
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: #09090b;
+    background-color: transparent;
     color: #f1f5f9;
     overflow-x: hidden;
     letter-spacing: 0.004em;
@@ -47,47 +47,48 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Studio-grade Obsidian Surface & Specular Edge System */
+/* Crisp Translucent Obsidian Surface System (lets Live3DBackground & ZxStudio marks shine through cleanly) */
 .awd-surface {
-  background: linear-gradient(180deg, rgba(17, 21, 34, 0.9) 0%, rgba(9, 12, 20, 0.96) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.085);
+  background: rgba(12, 15, 29, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.15);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 20px 44px -26px rgba(0, 0, 0, 0.9);
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 18px 40px -26px rgba(0, 0, 0, 0.9);
 }
 
 .awd-surface-interactive {
-  background: linear-gradient(180deg, rgba(17, 21, 34, 0.9) 0%, rgba(9, 12, 20, 0.96) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.085);
+  background: rgba(12, 15, 29, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.15);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 22px 48px -28px rgba(0, 0, 0, 0.92);
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 20px 44px -26px rgba(0, 0, 0, 0.92);
   transition:
-    transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 240ms cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1);
+    transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .awd-surface-interactive:hover {
   transform: translate3d(0, -2px, 0);
-  border-color: rgba(129, 140, 248, 0.42);
+  border-color: rgba(129, 140, 248, 0.45);
   box-shadow:
     inset 0 1px 0 rgba(199, 210, 254, 0.24),
-    0 28px 58px -26px rgba(15, 23, 42, 0.96);
+    0 26px 52px -24px rgba(15, 23, 42, 0.96);
 }
 
-/* Catalog Product Card: subtle luminous border rim & smooth entrance hover lift */
+/* Catalog Product Card: translucent glass + luminous rim & smooth entrance hover lift */
 .awd-catalog-card {
   position: relative;
-  border-color: rgba(148, 163, 184, 0.14);
+  background: rgba(12, 15, 29, 0.6);
+  border-color: rgba(255, 255, 255, 0.15);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 0 0 1px rgba(99, 102, 241, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    0 0 0 1px rgba(99, 102, 241, 0.08),
     0 20px 44px -26px rgba(0, 0, 0, 0.92);
   transition:
-    transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 240ms cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 260ms cubic-bezier(0.16, 1, 0.3, 1);
+    transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .awd-catalog-card::before {
@@ -167,42 +168,107 @@
   transform: scale(0.985);
 }
 
-/* Lightweight GPU-compositor-only ambient background animations */
-@keyframes awdOrbDriftA {
-  0%, 100% {
-    transform: translate3d(-5%, -2%, 0) scale(1);
-    opacity: 0.62;
-  }
-  50% {
-    transform: translate3d(6%, 4%, 0) scale(1.08);
-    opacity: 0.88;
-  }
-}
+/* ========================================================================== */
+/* Live3DBackground — Real GPU CSS 3D Cyber Floor, Orbital Rings & 6-Face Cubes */
+/* ========================================================================== */
 
-@keyframes awdOrbDriftB {
-  0%, 100% {
-    transform: translate3d(4%, 2%, 0) scale(1.04);
-    opacity: 0.5;
-  }
-  50% {
-    transform: translate3d(-6%, -4%, 0) scale(0.95);
-    opacity: 0.78;
-  }
-}
-
-@keyframes awdGridFloat {
+@keyframes zxGridFloorDrift {
   0% {
     transform: translate3d(0, 0, 0);
   }
   100% {
-    transform: translate3d(56px, 56px, 0);
+    transform: translate3d(0, 56px, 0);
+  }
+}
+
+@keyframes zxCubeSpin1 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg);
+  }
+  50% {
+    transform: translate3d(10px, -18px, 0) rotateX(180deg) rotateY(180deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(360deg) rotateY(360deg);
+  }
+}
+
+@keyframes zxCubeSpin2 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(25deg) rotateY(0deg);
+  }
+  50% {
+    transform: translate3d(-14px, 16px, 0) rotateX(205deg) rotateY(-180deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(385deg) rotateY(-360deg);
+  }
+}
+
+@keyframes zxCubeSpin3 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(-15deg) rotateY(40deg);
+  }
+  50% {
+    transform: translate3d(12px, 14px, 0) rotateX(165deg) rotateY(220deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(345deg) rotateY(400deg);
+  }
+}
+
+@keyframes zxCubeSpin4 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(10deg) rotateY(90deg);
+  }
+  50% {
+    transform: translate3d(-10px, -20px, 0) rotateX(-170deg) rotateY(270deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(-350deg) rotateY(450deg);
+  }
+}
+
+@keyframes zxCubeSpin5 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(35deg) rotateY(-20deg);
+  }
+  50% {
+    transform: translate3d(14px, -14px, 0) rotateX(215deg) rotateY(160deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(395deg) rotateY(340deg);
+  }
+}
+
+@keyframes zxOrbitSpinPrimary {
+  0% {
+    transform: rotateX(68deg) rotateY(-18deg) rotateZ(0deg);
+  }
+  50% {
+    transform: rotateX(60deg) rotateY(18deg) rotateZ(180deg);
+  }
+  100% {
+    transform: rotateX(68deg) rotateY(-18deg) rotateZ(360deg);
+  }
+}
+
+@keyframes zxOrbitSpinSecondary {
+  0% {
+    transform: rotateX(72deg) rotateY(24deg) rotateZ(360deg);
+  }
+  50% {
+    transform: rotateX(58deg) rotateY(-22deg) rotateZ(180deg);
+  }
+  100% {
+    transform: rotateX(72deg) rotateY(24deg) rotateZ(0deg);
   }
 }
 
 @keyframes awdBeamSweep {
   0%, 100% {
     transform: translate3d(-18%, 0, 0);
-    opacity: 0.35;
+    opacity: 0.38;
   }
   50% {
     transform: translate3d(18%, 0, 0);
@@ -210,48 +276,287 @@
   }
 }
 
-.awd-dome-light {
-  background: radial-gradient(
-    ellipse 78% 48% at 50% -8%,
-    rgba(99, 102, 241, 0.24) 0%,
-    rgba(124, 58, 237, 0.08) 42%,
-    transparent 74%
-  );
+.zx-3d-horizon-glow {
+  background:
+    radial-gradient(ellipse 80% 42% at 50% -2%, rgba(99, 102, 241, 0.28) 0%, rgba(124, 58, 237, 0.1) 44%, transparent 74%),
+    radial-gradient(ellipse 72% 34% at 50% 44%, rgba(56, 189, 248, 0.16) 0%, rgba(99, 102, 241, 0.08) 46%, transparent 76%);
 }
 
-.awd-bg-grid {
-  background-image:
-    linear-gradient(to right, rgba(148, 163, 184, 0.07) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(148, 163, 184, 0.07) 1px, transparent 1px);
-  background-size: 56px 56px;
-  mask-image: radial-gradient(ellipse 85% 68% at 50% 15%, #000 32%, transparent 100%);
-  -webkit-mask-image: radial-gradient(ellipse 85% 68% at 50% 15%, #000 32%, transparent 100%);
-  animation: awdGridFloat 32s linear infinite;
+.zx-3d-horizon-line {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(56, 189, 248, 0.32) 26%,
+    rgba(129, 140, 248, 0.48) 50%,
+    rgba(168, 85, 247, 0.3) 74%,
+    transparent 100%
+  );
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+}
+
+/* 2 Floating 3D Tilted Orbital Rings */
+.zx-orbit-stage {
+  perspective: 900px;
+  transform-style: preserve-3d;
+}
+
+.zx-orbit-ring {
+  position: absolute;
+  border-radius: 9999px;
+  transform-style: preserve-3d;
   will-change: transform;
 }
 
-.awd-orb-a {
-  background: radial-gradient(circle, rgba(99, 102, 241, 0.28) 0%, rgba(99, 102, 241, 0.06) 44%, transparent 72%);
-  animation: awdOrbDriftA 18s ease-in-out infinite;
-  will-change: transform, opacity;
+.zx-orbit-ring-primary {
+  inset: 0;
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  box-shadow:
+    0 0 22px rgba(56, 189, 248, 0.22),
+    inset 0 0 18px rgba(99, 102, 241, 0.14);
+  animation: zxOrbitSpinPrimary 22s linear infinite;
 }
 
-.awd-orb-b {
-  background: radial-gradient(circle, rgba(139, 92, 246, 0.22) 0%, rgba(139, 92, 246, 0.05) 46%, transparent 72%);
-  animation: awdOrbDriftB 24s ease-in-out infinite;
-  will-change: transform, opacity;
+.zx-orbit-ring-secondary {
+  inset: 16%;
+  border: 1px solid rgba(168, 85, 247, 0.36);
+  box-shadow:
+    0 0 18px rgba(168, 85, 247, 0.2),
+    inset 0 0 14px rgba(56, 189, 248, 0.12);
+  animation: zxOrbitSpinSecondary 28s linear infinite;
+}
+
+.zx-orbit-node {
+  position: absolute;
+  top: -3px;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  margin-left: -3px;
+  border-radius: 9999px;
+}
+
+.zx-orbit-node-cyan {
+  background: #38bdf8;
+  box-shadow: 0 0 12px 2px rgba(56, 189, 248, 0.85);
+}
+
+.zx-orbit-node-purple {
+  background: #a855f7;
+  box-shadow: 0 0 12px 2px rgba(168, 85, 247, 0.85);
+}
+
+/* 3D Perspective Moving Cyber Grid Floor (Lower Half) */
+.zx-3d-floor-viewport {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 58vh;
+  overflow: hidden;
+  perspective: 750px;
+  perspective-origin: 50% 0%;
+  mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.65) 22%, rgba(0, 0, 0, 0.96) 58%, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.65) 22%, rgba(0, 0, 0, 0.96) 58%, #000 100%);
+}
+
+.zx-3d-floor-plane {
+  position: absolute;
+  left: -55%;
+  right: -55%;
+  top: -12%;
+  height: 185%;
+  transform-origin: 50% 0%;
+  transform: rotateX(68deg) translateZ(0);
+  transform-style: preserve-3d;
+  overflow: hidden;
+}
+
+.zx-3d-floor-grid {
+  position: absolute;
+  inset: -56px 0 0 0;
+  background-image:
+    linear-gradient(to right, rgba(56, 189, 248, 0.36) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(99, 102, 241, 0.42) 1px, transparent 1px);
+  background-size: 56px 56px;
+  animation: zxGridFloorDrift 8s linear infinite;
+  will-change: transform;
+}
+
+/* Real 6-Face CSS preserve-3d Rotating Cubes */
+.zx-cube-scene {
+  perspective: 750px;
+}
+
+.zx-cube {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.zx-cube-spin-1 {
+  animation: zxCubeSpin1 16s linear infinite;
+}
+
+.zx-cube-spin-2 {
+  animation: zxCubeSpin2 22s linear infinite;
+}
+
+.zx-cube-spin-3 {
+  animation: zxCubeSpin3 14s linear infinite;
+}
+
+.zx-cube-spin-4 {
+  animation: zxCubeSpin4 26s linear infinite;
+}
+
+.zx-cube-spin-5 {
+  animation: zxCubeSpin5 19s linear infinite;
+}
+
+.zx-cube-face {
+  position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  backface-visibility: visible;
+  border-radius: 3px;
+}
+
+.zx-face-cyan {
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(99, 102, 241, 0.08);
+  box-shadow:
+    0 0 12px rgba(99, 102, 241, 0.3),
+    inset 0 0 8px rgba(56, 189, 248, 0.14);
+}
+
+.zx-face-purple {
+  border: 1px solid rgba(168, 85, 247, 0.5);
+  background: rgba(99, 102, 241, 0.08);
+  box-shadow:
+    0 0 12px rgba(99, 102, 241, 0.3),
+    inset 0 0 8px rgba(168, 85, 247, 0.14);
+}
+
+/* Floating 3D Holographic Wireframe ZxStudio Branding Marks (Styles 02, 05, 06, 08, 10) */
+@keyframes zxMarkFloat1 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(14deg) rotateY(-24deg) rotateZ(-4deg);
+  }
+  50% {
+    transform: translate3d(-10px, -16px, 0) rotateX(-16deg) rotateY(28deg) rotateZ(5deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(14deg) rotateY(-24deg) rotateZ(-4deg);
+  }
+}
+
+@keyframes zxMarkFloat2 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(-12deg) rotateY(20deg) rotateZ(3deg);
+  }
+  50% {
+    transform: translate3d(14px, 12px, 0) rotateX(16deg) rotateY(-26deg) rotateZ(-5deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(-12deg) rotateY(20deg) rotateZ(3deg);
+  }
+}
+
+@keyframes zxMarkFloat3 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(18deg) rotateY(0deg);
+  }
+  50% {
+    transform: translate3d(-12px, 16px, 0) rotateX(-14deg) rotateY(180deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(18deg) rotateY(360deg);
+  }
+}
+
+@keyframes zxMarkFloat4 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(-18deg) rotateY(-22deg) rotateZ(0deg);
+  }
+  50% {
+    transform: translate3d(12px, -18px, 0) rotateX(18deg) rotateY(26deg) rotateZ(12deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(-18deg) rotateY(-22deg) rotateZ(0deg);
+  }
+}
+
+@keyframes zxMarkFloat5 {
+  0% {
+    transform: translate3d(0, 0, 0) rotateX(16deg) rotateY(26deg) rotateZ(-3deg);
+  }
+  50% {
+    transform: translate3d(-14px, -12px, 0) rotateX(-18deg) rotateY(-28deg) rotateZ(6deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotateX(16deg) rotateY(26deg) rotateZ(-3deg);
+  }
+}
+
+.zx-mark-scene {
+  perspective: 820px;
+}
+
+.zx-mark-3d {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.zx-mark-plane {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  backface-visibility: visible;
+}
+
+.zx-mark-plane-back {
+  transform: translateZ(-10px);
+}
+
+.zx-mark-plane-mid {
+  transform: translateZ(0px);
+}
+
+.zx-mark-plane-front {
+  transform: translateZ(10px);
+}
+
+.zx-mark-float-1 {
+  animation: zxMarkFloat1 22s ease-in-out infinite;
+}
+
+.zx-mark-float-2 {
+  animation: zxMarkFloat2 26s ease-in-out infinite;
+}
+
+.zx-mark-float-3 {
+  animation: zxMarkFloat3 30s linear infinite;
+}
+
+.zx-mark-float-4 {
+  animation: zxMarkFloat4 24s ease-in-out infinite;
+}
+
+.zx-mark-float-5 {
+  animation: zxMarkFloat5 28s ease-in-out infinite;
 }
 
 .awd-top-beam {
-  background: linear-gradient(90deg, transparent 0%, rgba(165, 180, 252, 0.7) 50%, transparent 100%);
+  background: linear-gradient(90deg, transparent 0%, rgba(165, 180, 252, 0.65) 50%, transparent 100%);
   animation: awdBeamSweep 12s ease-in-out infinite;
   will-change: transform, opacity;
-}
-
-/* Fine metallic grain overlay to eliminate gradient banding */
-.awd-grain {
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
-  opacity: 0.032;
 }
 
 /* Scroll-reveal transition strictly on compositor properties */
@@ -374,12 +679,35 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .awd-bg-grid,
-  .awd-orb-a,
-  .awd-orb-b,
+  .zx-3d-floor-grid,
+  .zx-cube-spin-1,
+  .zx-cube-spin-2,
+  .zx-cube-spin-3,
+  .zx-cube-spin-4,
+  .zx-cube-spin-5,
+  .zx-mark-float-1,
+  .zx-mark-float-2,
+  .zx-mark-float-3,
+  .zx-mark-float-4,
+  .zx-mark-float-5,
+  .zx-orbit-ring-primary,
+  .zx-orbit-ring-secondary,
   .awd-top-beam,
   .awd-fade-in-up {
     animation: none !important;
+  }
+
+  .zx-cube,
+  .zx-mark-3d {
+    transform: rotateX(20deg) rotateY(26deg) !important;
+  }
+
+  .zx-orbit-ring-primary {
+    transform: rotateX(68deg) rotateY(-18deg) !important;
+  }
+
+  .zx-orbit-ring-secondary {
+    transform: rotateX(72deg) rotateY(24deg) !important;
   }
 
   .awd-shimmer::after {

@@ -34,16 +34,17 @@ export function SupportWidgetModal({
 
   return (
     <>
-      {/* Subtle floating Support button (bottom-right, clears mobile bottom tab bar) */}
+      {/* Ultra-compact floating Support pill (icon-only on mobile, clears Dock & hero buttons) */}
       {showFloatingButton && (
         <button
           type="button"
           onClick={onOpen}
           aria-label={t('nav.support', 'Support')}
-          className="fixed bottom-18 right-4 md:bottom-6 md:right-6 z-40 h-11 px-4 rounded-full bg-[#0B0F1C]/95 hover:bg-indigo-600/95 border border-indigo-400/35 text-slate-100 hover:text-white shadow-[0_10px_30px_rgba(0,0,0,0.55),0_0_20px_rgba(99,102,241,0.22)] backdrop-blur-xl inline-flex items-center gap-2 text-xs font-medium transition-all duration-200 hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+          title={t('nav.support', 'Support')}
+          className="fixed bottom-24 right-4 mb-[env(safe-area-inset-bottom)] md:bottom-6 md:right-6 md:mb-0 z-40 p-2.5 sm:h-10 sm:px-3.5 sm:py-0 rounded-full bg-[#0f1324]/85 hover:bg-indigo-600/95 border border-indigo-400/35 text-slate-100 hover:text-white shadow-[0_10px_28px_rgba(0,0,0,0.55),0_0_16px_rgba(99,102,241,0.22)] backdrop-blur-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-all duration-200 hover:-translate-y-0.5 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
         >
           <Headphones className="h-4 w-4 text-indigo-300 shrink-0" aria-hidden="true" />
-          <span>{t('nav.support', 'Support')}</span>
+          <span className="hidden sm:inline">{t('nav.support', 'Support')}</span>
         </button>
       )}
 

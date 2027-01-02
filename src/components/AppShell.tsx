@@ -14,6 +14,7 @@ import type { ReactNode } from 'react';
 import { isSafeBrandAssetUrl, type Buyer, type SystemSettings } from '../../lib/types';
 import type { TranslationKey } from '../lib/banglaTranslator';
 import { useI18n } from '../lib/i18n';
+import { Live3DBackground } from './Live3DBackground';
 
 export type RoutePath =
   | '/'
@@ -95,40 +96,40 @@ export function AppShell({
   const safeLogo = isSafeBrandAssetUrl(settings.logo_url) ? settings.logo_url : null;
 
   return (
-    <div className="relative min-h-screen bg-[#040508] text-slate-100 flex flex-col isolate">
-      {/* Multi-layered Obsidian Atmospheric Background (GPU compositor-only) */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 -z-10 overflow-hidden bg-[#040508]"
-      >
-        <div className="awd-dome-light absolute inset-0" />
-        <div className="awd-bg-grid absolute -inset-16 opacity-90" />
-        <div className="awd-orb-a absolute -top-44 -left-36 h-[560px] w-[560px] rounded-full blur-3xl" />
-        <div className="awd-orb-b absolute top-[35%] -right-44 h-[540px] w-[540px] rounded-full blur-3xl" />
-        <div className="awd-grain absolute inset-0" />
-        <div className="awd-top-beam absolute top-0 left-1/4 h-px w-1/2" />
-      </div>
+    <div className="relative min-h-screen bg-transparent text-slate-100 flex flex-col isolate">
+      {/* Real Pure-CSS GPU 3D Perspective Grid Floor, Orbital Rings & Multi-Face Wireframe Cubes */}
+      <Live3DBackground />
 
-      {/* Strict 3-zone Top Bar (static on mobile so fixed height stays under 15% cap) */}
-      <header className="bg-[#06080F]/85 backdrop-blur-xl border-b border-white/[0.08] shadow-[inset_0_-1px_0_rgba(255,255,255,0.03)] md:sticky md:top-0 md:z-30">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-15 flex items-center justify-between gap-2 sm:gap-6">
-          <div className="flex items-center gap-2 shrink-1 min-w-0">
+      {/* Strict 3-zone Top Bar (clean & spacious on mobile, zero brand truncation) */}
+      <header className="relative z-20 bg-[#070912]/88 backdrop-blur-md border-b border-white/[0.09] shadow-[inset_0_-1px_0_rgba(255,255,255,0.03)] md:sticky md:top-0 md:z-30">
+        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 h-14 sm:h-15 flex items-center justify-between gap-2 sm:gap-6">
+          <div className="flex items-center gap-2 shrink-0 min-w-0">
             <a
               href="/"
               onClick={(e) => {
                 e.preventDefault();
                 onNavigate('/');
               }}
-              className="inline-flex items-center gap-2 font-display text-sm sm:text-[17px] font-bold tracking-tight text-white whitespace-nowrap min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded"
+              className="inline-flex items-center gap-2 font-display text-[15px] sm:text-[17px] font-bold tracking-tight text-white whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded"
             >
-              {safeLogo && (
+              {safeLogo ? (
                 <img
                   src={safeLogo}
                   alt={brandName}
                   className="h-6 sm:h-7 max-w-[96px] sm:max-w-[120px] object-contain shrink-0"
                 />
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-cyan-400/35 bg-gradient-to-br from-indigo-500/30 via-violet-500/20 to-cyan-500/25 font-mono text-[11px] font-extrabold tracking-tighter text-cyan-200 shadow-[0_0_12px_rgba(99,102,241,0.3)] shrink-0"
+                >
+                  ZX
+                </span>
               )}
-              <span className="truncate">{brandName}</span>
+              <span className="sm:hidden">
+                {brandName.length > 12 ? 'ZxStudio' : brandName}
+              </span>
+              <span className="hidden sm:inline">{brandName}</span>
             </a>
             <span className="hidden lg:inline-flex items-center rounded-md border border-indigo-400/20 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-indigo-300/90 whitespace-nowrap shrink-0">
               {t('nav.byStudio', 'by ZxStudio')}
@@ -167,12 +168,22 @@ export function AppShell({
             </button>
           </nav>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* Compact 1-Click Bangla / English Translator Switcher */}
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Compact 1-tap EN/BN pill on mobile to prevent header crowding */}
+            <button
+              type="button"
+              onClick={() => setLocale(locale === 'en' ? 'bn' : 'en')}
+              aria-label={t('nav.langSwitchLabel', 'Switch language (English / বাংলা)')}
+              className="sm:hidden inline-flex items-center justify-center h-8 px-2.5 rounded-lg border border-white/[0.14] bg-white/[0.05] text-[11px] font-semibold text-slate-200 hover:bg-white/[0.1] transition-colors whitespace-nowrap"
+            >
+              {locale === 'en' ? 'EN · বাং' : 'বাংলা · EN'}
+            </button>
+
+            {/* Full 2-button Bangla / English Switcher on sm+ */}
             <div
               role="group"
               aria-label={t('nav.langSwitchLabel', 'Switch language (English / বাংলা)')}
-              className="inline-flex items-center rounded-lg border border-white/[0.12] bg-white/[0.04] p-0.5 shrink-0"
+              className="hidden sm:inline-flex items-center rounded-lg border border-white/[0.12] bg-white/[0.04] p-0.5 shrink-0"
             >
               <button
                 type="button"
@@ -201,9 +212,9 @@ export function AppShell({
             </div>
 
             {currentUser ? (
-              <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] pl-2 pr-1 py-1 text-xs text-slate-200">
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-white/[0.05] pl-2.5 pr-1 py-1 text-xs text-slate-200">
                 <User className="h-3.5 w-3.5 text-indigo-300 shrink-0" aria-hidden="true" />
-                <span className="hidden sm:inline max-w-[110px] truncate font-medium">
+                <span className="max-w-[84px] sm:max-w-[110px] truncate font-medium">
                   {currentUser.full_name}
                 </span>
                 <button
@@ -224,10 +235,10 @@ export function AppShell({
                   onNavigate('/login');
                 }}
                 aria-current={route === '/login' || route === '/signup' ? 'page' : undefined}
-                className={`px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs sm:text-sm font-medium rounded-lg border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`h-8 sm:h-auto px-3 py-1.5 sm:py-2 text-xs sm:text-sm font-medium rounded-lg border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   route === '/login' || route === '/signup'
                     ? 'border-indigo-400/50 bg-indigo-500/15 text-indigo-200'
-                    : 'border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-slate-200'
+                    : 'border-white/[0.14] bg-white/[0.05] hover:bg-white/[0.1] text-slate-100'
                 }`}
               >
                 <LogIn className="h-3.5 w-3.5 hidden sm:inline" aria-hidden="true" />
@@ -235,10 +246,13 @@ export function AppShell({
               </a>
             )}
 
+            {/* Hide redundant New Order CTA on public mobile hero (Launch an App is directly below) */}
             <button
               type="button"
               onClick={onPrimaryAction}
-              className="awd-btn-primary px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm font-medium text-white rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#06080F]"
+              className={`${
+                route === '/' ? 'hidden md:inline-flex' : 'inline-flex'
+              } awd-btn-primary items-center justify-center px-3 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm font-medium text-white rounded-lg whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#06080F]`}
             >
               {t('nav.newOrder', 'New Order')}
             </button>
@@ -248,16 +262,16 @@ export function AppShell({
 
       {/* Non-blocking status notification */}
       {notice && (
-        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4">
+        <div className="relative z-10 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4">
           <div
             role="status"
             aria-live="polite"
-            className={`flex items-start justify-between gap-3 px-4 py-3 rounded-xl border text-sm backdrop-blur-md ${
+            className={`flex items-start justify-between gap-3 px-4 py-3 rounded-xl border text-sm ${
               notice.kind === 'success'
-                ? 'bg-emerald-950/65 border-emerald-500/30 text-emerald-200'
+                ? 'bg-emerald-950/90 border-emerald-500/30 text-emerald-200'
                 : notice.kind === 'error'
-                  ? 'bg-rose-950/65 border-rose-500/30 text-rose-200'
-                  : 'bg-indigo-950/65 border-indigo-500/30 text-indigo-200'
+                  ? 'bg-rose-950/90 border-rose-500/30 text-rose-200'
+                  : 'bg-indigo-950/90 border-indigo-500/30 text-indigo-200'
             }`}
           >
             <p className="leading-snug">{notice.text}</p>
@@ -274,7 +288,7 @@ export function AppShell({
       )}
 
       {/* Main content viewport */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 md:py-10 md:pb-16">
+      <main className="relative z-10 flex-1 bg-transparent max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-28 sm:py-6 md:py-10 md:pb-20">
         {children}
 
         {/* Subtle mobile footer above bottom nav with discreet Admin login link */}
@@ -316,7 +330,7 @@ export function AppShell({
       </main>
 
       {/* Quiet desktop footer */}
-      <footer className="hidden md:block border-t border-white/[0.08] bg-[#06080F]/75 backdrop-blur-md">
+      <footer className="relative z-10 hidden md:block border-t border-white/[0.08] bg-[#070912]/90">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 flex items-center justify-between gap-4 text-xs text-slate-400">
           <div className="flex items-center gap-2.5 min-w-0">
             {safeLogo && (
@@ -358,12 +372,12 @@ export function AppShell({
         </div>
       </footer>
 
-      {/* Mobile thumb-zone bottom tab bar (56px height = 6.6% of 844px mobile viewport) */}
+      {/* Floating macOS-style Bottom Dock */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#06080F]/92 backdrop-blur-xl border-t border-white/[0.08]"
+        className="md:hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-40 mb-[env(safe-area-inset-bottom)] max-w-[calc(100vw-1.25rem)] rounded-2xl bg-[#0f1324]/75 border border-white/15 shadow-[0_12px_32px_rgba(0,0,0,0.55),0_0_16px_rgba(99,102,241,0.18)] backdrop-blur-md px-2 py-1.5"
       >
-        <div className={`grid ${isAdmin ? 'grid-cols-5' : 'grid-cols-4'} h-14`}>
+        <div className="flex items-center justify-center gap-1 sm:gap-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = isNavActive(route, item.path);
@@ -373,12 +387,31 @@ export function AppShell({
                 type="button"
                 onClick={() => onNavigate(item.path)}
                 aria-current={active ? 'page' : undefined}
-                className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-400 ${
-                  active ? 'text-indigo-300' : 'text-slate-400 hover:text-white'
+                className={`group relative flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-medium whitespace-nowrap transition-transform duration-200 ease-out hover:-translate-y-1 hover:scale-110 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 ${
+                  isAdmin ? 'min-w-[52px] px-2 py-1.5' : 'min-w-[60px] px-2.5 py-1.5'
+                } ${
+                  active
+                    ? 'bg-indigo-500/20 text-indigo-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_0_14px_rgba(99,102,241,0.28)]'
+                    : 'text-slate-400 hover:bg-white/[0.06] hover:text-white'
                 }`}
               >
-                <Icon className="h-4 w-4" aria-hidden="true" />
-                <span>{t(item.labelKey, item.mobileLabel)}</span>
+                <Icon
+                  className={`h-[18px] w-[18px] transition-colors duration-200 ${
+                    active ? 'text-indigo-300' : 'text-slate-400 group-hover:text-white'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="leading-none tracking-tight">
+                  {t(item.labelKey, item.mobileLabel)}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`mt-0.5 h-1 w-1 rounded-full transition-all duration-200 ${
+                    active
+                      ? 'bg-indigo-400 opacity-100 shadow-[0_0_8px_rgba(129,140,248,0.95)]'
+                      : 'bg-transparent opacity-0 scale-0'
+                  }`}
+                />
               </button>
             );
           })}

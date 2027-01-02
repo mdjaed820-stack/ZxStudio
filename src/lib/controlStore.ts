@@ -62,6 +62,15 @@ import {
   type TrackedReleaseRecord,
 } from '../../lib/types';
 import { DEFAULT_CATALOG_PROJECTS, DEFAULT_SYSTEM_SETTINGS } from '../data/seed';
+import {
+  invalidatePublicSwrCache,
+  mergeCachedBrandingIntoSettings,
+  readPublicSwrCache,
+  writePublicSwrCache,
+  type CachedBrandingPayload,
+  type CachedCatalogPayload,
+  type CachedManagedDomainsPayload,
+} from './publicSwrCache';
 
 const LEGACY_DEMO_STORAGE_KEY = 'awd_control_panel_state_v8';
 const CLIENT_PREVIEW_KEY_LABEL = 'awd-client-session-aes256-label';
@@ -98,14 +107,21 @@ function makeNameservers(seed: string): [string, string] {
 }
 
 function createCleanInitialState(): ControlPanelState {
+  const cachedCatalog = readPublicSwrCache<CachedCatalogPayload>('catalog');
+  const cachedBranding = readPublicSwrCache<CachedBrandingPayload>('branding');
+  const initialProjects =
+    cachedCatalog && Array.isArray(cachedCatalog.data?.projects) && cachedCatalog.data.projects.length > 0
+      ? cachedCatalog.data.projects
+      : DEFAULT_CATALOG_PROJECTS;
+
   return {
-    projects: DEFAULT_CATALOG_PROJECTS,
+    projects: initialProjects,
     trackedReleases: [],
     accounts: [],
     buyers: [],
     deployments: [],
     logs: [],
-    settings: DEFAULT_SYSTEM_SETTINGS,
+    settings: mergeCachedBrandingIntoSettings(DEFAULT_SYSTEM_SETTINGS, cachedBranding?.data),
     cronHistory: [],
     tickets: [],
   };
@@ -302,7 +318,11 @@ export function useControlStore() {
   // Keep authenticated user strictly in memory, verified via HttpOnly cookie (/api/auth/me)
   const [currentUser, setCurrentUser] = useState<Buyer | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
-  const [catalogLoading, setCatalogLoading] = useState<boolean>(true);
+  // Instant zero-lag render when SWR cache already holds catalog products; show sleek skeletons only on cold miss
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(() => {
+    const cached = readPublicSwrCache<CachedCatalogPayload>('catalog');
+    return !(cached && Array.isArray(cached.data?.projects) && cached.data.projects.length > 0);
+  });
   const [ordersLoading, setOrdersLoading] = useState<boolean>(false);
   const [adminLoading, setAdminLoading] = useState<boolean>(false);
   const [resellerUsage, setResellerUsage] = useState<Record<string, ResellerDeploymentUsage>>({});
@@ -310,12 +330,19 @@ export function useControlStore() {
   const [centralPushResults, setCentralPushResults] = useState<CentralUpdateHostResult[]>([]);
   const [isCentralPushing, setIsCentralPushing] = useState<boolean>(false);
   const [managedDomains, setManagedDomains] = useState<ManagedDomainRecord[]>([]);
-  const [publicManagedDomains, setPublicManagedDomains] = useState<PublicManagedDomainOption[]>([]);
-  const [protectedRootDomains, setProtectedRootDomains] = useState<string[]>([
-    ...PROTECTED_ROOT_DOMAINS,
-  ]);
+  const [publicManagedDomains, setPublicManagedDomains] = useState<PublicManagedDomainOption[]>(() => {
+    const cached = readPublicSwrCache<CachedManagedDomainsPayload>('managed_domains');
+    return cached && Array.isArray(cached.data?.domains) ? cached.data.domains : [];
+  });
+  const [protectedRootDomains, setProtectedRootDomains] = useState<string[]>(() => {
+    const cached = readPublicSwrCache<CachedManagedDomainsPayload>('managed_domains');
+    if (cached && Array.isArray(cached.data?.protected_roots) && cached.data.protected_roots.length > 0) {
+      return cached.data.protected_roots;
+    }
+    return [...PROTECTED_ROOT_DOMAINS];
+  });
 
-  // Purge any legacy browser-cached demo/mock state on startup and hydrate live public branding, catalog & session
+  // Purge legacy demo storage and run parallel stale-while-revalidate background sync for catalog, branding, domains & auth
   useEffect(() => {
     try {
       localStorage.removeItem(LEGACY_DEMO_STORAGE_KEY);
@@ -325,64 +352,60 @@ export function useControlStore() {
 
     let active = true;
 
-    fetch('/api/public/branding', { credentials: 'include' })
-      .then(async (res) => {
-        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
-        if (!res.ok || !ct.includes('application/json')) return null;
-        return (await res.json()) as Partial<SystemSettings> & { origin?: string };
-      })
-      .then((data) => {
-        if (!active || !data) return;
-        setState((prev) => ({
-          ...prev,
-          settings: {
-            ...prev.settings,
-            site_name: data.site_name || prev.settings.site_name,
-            site_tagline: data.site_tagline ?? prev.settings.site_tagline,
-            bot_id: data.bot_id ?? prev.settings.bot_id,
-            bot_name: data.bot_name ?? prev.settings.bot_name,
-            bot_tagline: data.bot_tagline ?? prev.settings.bot_tagline,
-            logo_url: data.logo_url ?? prev.settings.logo_url,
-            favicon_url: data.favicon_url ?? prev.settings.favicon_url,
-            google_login_enabled:
-              typeof data.google_login_enabled === 'boolean'
-                ? data.google_login_enabled
-                : prev.settings.google_login_enabled,
-            support_telegram: data.support_telegram ?? prev.settings.support_telegram,
-            support_whatsapp: data.support_whatsapp ?? prev.settings.support_whatsapp,
-            support_email: data.support_email ?? prev.settings.support_email,
-            takapulse_enabled:
-              typeof data.takapulse_enabled === 'boolean'
-                ? data.takapulse_enabled
-                : prev.settings.takapulse_enabled,
-          },
-        }));
-      })
-      .catch(() => {});
+    const cachedBranding = readPublicSwrCache<CachedBrandingPayload>('branding');
+    const cachedCatalog = readPublicSwrCache<CachedCatalogPayload>('catalog');
+    const cachedDomains = readPublicSwrCache<CachedManagedDomainsPayload>('managed_domains');
 
-    fetch('/api/catalog', { credentials: 'include' })
-      .then(async (res) => {
-        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
-        if (!res.ok || !ct.includes('application/json')) return null;
-        return (await res.json()) as { projects?: CatalogProject[] };
-      })
-      .then((data) => {
-        if (!active || !data || !Array.isArray(data.projects)) return;
-        setState((prev) => ({
-          ...prev,
-          projects: data.projects!.map((p) => ({
+    // Public branding & settings (SWR: serve cached instantly, revalidate quietly in background)
+    if (!cachedBranding?.isFresh) {
+      fetch('/api/public/branding')
+        .then(async (res) => {
+          const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+          if (!res.ok || !ct.includes('application/json')) return null;
+          return (await res.json()) as CachedBrandingPayload;
+        })
+        .then((data) => {
+          if (!active || !data) return;
+          writePublicSwrCache('branding', data);
+          setState((prev) => ({
+            ...prev,
+            settings: mergeCachedBrandingIntoSettings(prev.settings, data),
+          }));
+        })
+        .catch(() => {});
+    }
+
+    // Public catalog (SWR: instant render from localStorage/memory cache, silent background refresh)
+    if (!cachedCatalog?.isFresh) {
+      fetch('/api/catalog')
+        .then(async (res) => {
+          const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+          if (!res.ok || !ct.includes('application/json')) return null;
+          return (await res.json()) as { projects?: CatalogProject[] };
+        })
+        .then((data) => {
+          if (!active || !data || !Array.isArray(data.projects)) return;
+          const normalizedProjects = data.projects.map((p) => ({
             ...p,
             features: Array.isArray(p.features) ? p.features : [],
             releases: Array.isArray(p.releases) ? p.releases : [],
             product_releases: Array.isArray(p.product_releases) ? p.product_releases : [],
-          })),
-        }));
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setCatalogLoading(false);
-      });
+          }));
+          writePublicSwrCache<CachedCatalogPayload>('catalog', { projects: normalizedProjects });
+          setState((prev) => ({
+            ...prev,
+            projects: normalizedProjects,
+          }));
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setCatalogLoading(false);
+        });
+    } else {
+      setCatalogLoading(false);
+    }
 
+    // Never cache auth session — always verify live via HttpOnly cookie
     fetch('/api/auth/me', { credentials: 'include' })
       .then(async (res) => {
         const ct = (res.headers.get('content-type') ?? '').toLowerCase();
@@ -400,34 +423,41 @@ export function useControlStore() {
         if (active) setAuthChecked(true);
       });
 
-    fetch('/api/managed-domains/public', { credentials: 'include' })
-      .then(async (res) => {
-        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
-        if (!res.ok || !ct.includes('application/json')) return null;
-        return (await res.json()) as {
-          domains?: PublicManagedDomainOption[];
-          protected_roots?: string[];
-        };
-      })
-      .then((data) => {
-        if (!active || !data) return;
-        if (Array.isArray(data.domains)) {
-          setPublicManagedDomains(data.domains);
-        }
-        const roots = new Set<string>(PROTECTED_ROOT_DOMAINS);
-        if (Array.isArray(data.protected_roots)) {
-          for (const r of data.protected_roots) {
-            if (typeof r === 'string' && r.trim()) roots.add(r.trim().toLowerCase());
+    // Public managed domains (SWR: instant render + quiet background sync)
+    if (!cachedDomains?.isFresh) {
+      fetch('/api/managed-domains/public')
+        .then(async (res) => {
+          const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+          if (!res.ok || !ct.includes('application/json')) return null;
+          return (await res.json()) as {
+            domains?: PublicManagedDomainOption[];
+            protected_roots?: string[];
+          };
+        })
+        .then((data) => {
+          if (!active || !data) return;
+          const domains = Array.isArray(data.domains) ? data.domains : [];
+          if (Array.isArray(data.domains)) {
+            setPublicManagedDomains(domains);
           }
-        }
-        if (Array.isArray(data.domains)) {
-          for (const d of data.domains) {
+          const roots = new Set<string>(PROTECTED_ROOT_DOMAINS);
+          if (Array.isArray(data.protected_roots)) {
+            for (const r of data.protected_roots) {
+              if (typeof r === 'string' && r.trim()) roots.add(r.trim().toLowerCase());
+            }
+          }
+          for (const d of domains) {
             if (d?.domain_name) roots.add(d.domain_name.trim().toLowerCase());
           }
-        }
-        setProtectedRootDomains(Array.from(roots));
-      })
-      .catch(() => {});
+          const rootList = Array.from(roots);
+          setProtectedRootDomains(rootList);
+          writePublicSwrCache<CachedManagedDomainsPayload>('managed_domains', {
+            domains,
+            protected_roots: rootList,
+          });
+        })
+        .catch(() => {});
+    }
 
     return () => {
       active = false;
@@ -2707,6 +2737,7 @@ export function useControlStore() {
               : p
           ),
         }));
+        invalidatePublicSwrCache(['catalog', 'categories']);
         showNotice('success', `Updated ${input.name.trim()}.`);
         return { ok: true, message: 'Project updated.' };
       }
@@ -2825,6 +2856,7 @@ export function useControlStore() {
         ...prev,
         projects: [project, ...prev.projects],
       }));
+      invalidatePublicSwrCache(['catalog', 'categories']);
       showNotice('success', `Added ${project.name} (${project.capacity_weight} weight, ${project.domain_mode}).`);
       return { ok: true, message: 'Project added.' };
     },
@@ -3538,6 +3570,7 @@ export function useControlStore() {
         },
         body: JSON.stringify({ is_active: nextActive }),
       }).catch(() => {});
+      invalidatePublicSwrCache(['catalog', 'categories']);
       showNotice(
         'info',
         `${target.name} ${target.is_active ? 'hidden from' : 'published to'} Store Catalog.`
@@ -3579,6 +3612,7 @@ export function useControlStore() {
         projects: prev.projects.filter((p) => p.id !== projectId),
         trackedReleases: prev.trackedReleases.filter((r) => r.project_id !== projectId),
       }));
+      invalidatePublicSwrCache(['catalog', 'categories']);
       showNotice('info', `Deleted package ${target.name}.`);
       return { ok: true, message: 'Package deleted.' };
     },
@@ -4402,6 +4436,7 @@ export function useControlStore() {
         // Offline / local Vite preview fallback
       }
 
+      invalidatePublicSwrCache(['branding']);
       setState((prev) => ({
         ...prev,
         settings: {
@@ -5103,6 +5138,7 @@ export function useControlStore() {
             syncProtectedRootsFromPool(next);
             return next;
           });
+          invalidatePublicSwrCache(['managed_domains']);
           showNotice('success', `Added ${data.domain.domain_name} to Managed Domains Pool.`);
           return {
             ok: true,
@@ -5141,6 +5177,7 @@ export function useControlStore() {
         syncProtectedRootsFromPool(next);
         return next;
       });
+      invalidatePublicSwrCache(['managed_domains']);
       showNotice('success', `Added ${localRecord.domain_name} to Managed Domains Pool.`);
       return {
         ok: true,
@@ -5181,6 +5218,7 @@ export function useControlStore() {
             syncProtectedRootsFromPool(next);
             return next;
           });
+          invalidatePublicSwrCache(['managed_domains']);
           showNotice('success', `Updated ${data.domain.domain_name}.`);
           return { ok: true, message: `Updated ${data.domain.domain_name}.`, domain: data.domain };
         }
@@ -5218,6 +5256,7 @@ export function useControlStore() {
         syncProtectedRootsFromPool(next);
         return next;
       });
+      invalidatePublicSwrCache(['managed_domains']);
       return { ok: true, message: 'Managed domain updated.', domain: updated };
     },
     [showNotice, syncProtectedRootsFromPool]
@@ -5250,6 +5289,7 @@ export function useControlStore() {
         syncProtectedRootsFromPool(next);
         return next;
       });
+      invalidatePublicSwrCache(['managed_domains']);
       showNotice('info', 'Domain removed from Managed Domains Pool.');
       return { ok: true, message: 'Domain removed from Managed Domains Pool.' };
     },

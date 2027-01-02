@@ -126,6 +126,9 @@ const app = new Hono<HonoAppEnv>();
 // Utility & Logging Helpers
 // ---------------------------------------------------------------------------
 
+const PUBLIC_EDGE_CACHE_CONTROL =
+  'public, max-age=60, s-maxage=300, stale-while-revalidate=600';
+
 function newId(prefix: string): string {
   const rand = crypto.getRandomValues(new Uint8Array(8));
   const hex = Array.from(rand, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -902,6 +905,9 @@ async function ensureSchema(
       `CREATE INDEX IF NOT EXISTS idx_demo_deployments_project ON demo_deployments (project_id, updated_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_demo_deployments_expires ON demo_deployments (expires_at, status)`,
       `CREATE INDEX IF NOT EXISTS idx_demo_deployments_managed_domain ON demo_deployments (managed_domain_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_catalog_projects_active_sort ON catalog_projects (is_active, capacity_weight DESC, price_bdt DESC, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_catalog_projects_tier_active ON catalog_projects (is_active, tier_name, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_product_releases_active_lookup ON product_releases (is_active, product_id, is_latest DESC, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_managed_domains_active_flags ON managed_domains (is_active, allow_for_demo, allow_for_reseller)`,
       `CREATE INDEX IF NOT EXISTS idx_reseller_usage_dep_period ON reseller_usage_metrics (deployment_id, period_type, period_key)`,
       `CREATE INDEX IF NOT EXISTS idx_bot_intro_configs_updated ON bot_intro_configs (updated_at DESC)`,
@@ -1600,7 +1606,11 @@ async function listManagedDomains(env: HonoAppEnv['Bindings']): Promise<ManagedD
   await ensureManagedDomainsRouterColumns(env.MASTER_DB);
   await ensureLegacyMasterDomainMigrated(env);
   const rows = await env.MASTER_DB.prepare(
-    `SELECT * FROM managed_domains ORDER BY is_active DESC, created_at ASC`
+    `SELECT id, domain_name, zone_id, dns_api_token_enc, dns_api_token_hint,
+            router_account_id, router_kv_namespace_id, router_api_token_enc, router_api_token_hint,
+            default_cname_target, allow_for_demo, allow_for_reseller, is_active, created_at, updated_at
+     FROM managed_domains
+     ORDER BY is_active DESC, created_at ASC`
   ).all<ManagedDomainDbRow>();
   return rows.results.map(serializeManagedDomainRow);
 }
@@ -4951,16 +4961,18 @@ app.post('/api/admin/logout', async (c: AppContext) => {
 // PUBLIC BRANDING, MEDIA & GOOGLE OAUTH 2.0 AUTH APIs
 // ===========================================================================
 
-// GET /api/public/branding — Public white-label site branding, support links & auto-detected runtime origin
-app.get('/api/public/branding', async (c: AppContext) => {
-  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
-  const botIntro = await getCachedBotIntro(c.env.MASTER_DB, c.env, 'default');
-  const tp = await resolveTakaPulseRuntimeConfig(c.env);
+// GET /api/public/branding & /api/settings — Public white-label site branding, support links & runtime origin (edge-cached)
+async function handlePublicBrandingSettings(c: AppContext) {
+  const [settingsMap, botIntro, tp] = await Promise.all([
+    readSettingsMap(c.env.MASTER_DB),
+    getCachedBotIntro(c.env.MASTER_DB, c.env, 'default'),
+    resolveTakaPulseRuntimeConfig(c.env),
+  ]);
   const origin = await resolveRequestOrigin(c, settingsMap);
   const logoUrl = isSafeBrandAssetUrl(settingsMap.logo_url) ? settingsMap.logo_url : null;
   const faviconUrl = isSafeBrandAssetUrl(settingsMap.favicon_url) ? settingsMap.favicon_url : null;
 
-  c.header('Cache-Control', 'no-store');
+  c.header('Cache-Control', PUBLIC_EDGE_CACHE_CONTROL);
   return c.json({
     site_name: settingsMap.site_name || 'Auto Web Delivery',
     site_tagline: settingsMap.site_tagline || 'Managed Web Apps & Instant Custom Domains',
@@ -4976,7 +4988,10 @@ app.get('/api/public/branding', async (c: AppContext) => {
     support_email: settingsMap.support_email || '',
     origin,
   });
-});
+}
+
+app.get('/api/public/branding', handlePublicBrandingSettings);
+app.get('/api/settings', handlePublicBrandingSettings);
 
 // GET /api/public/media/:filename — Serves uploaded branding images stored in Master R2
 app.get('/api/public/media/:filename', async (c: AppContext) => {
@@ -5442,24 +5457,24 @@ app.post('/api/auth/logout', async (c: AppContext) => {
 // PUBLIC & BUYER APIs
 // ===========================================================================
 
-// GET /api/catalog — List active catalog projects (zero internal weights or repo paths exposed)
-app.get('/api/catalog', async (c: AppContext) => {
+// GET /api/catalog & /api/products — Fast edge-cached active catalog list (explicit columns, zero waterfalls, zero heavy unused blobs)
+async function handlePublicCatalogList(c: AppContext) {
   try {
     await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
-    const [rows, releasesMap, productReleasesMap] = await Promise.all([
+    const [rows, releasesMap, productReleasesMap, activeResellerDomain] = await Promise.all([
       c.env.MASTER_DB.prepare(
         `SELECT id, slug, name, tagline, description, tier_name,
                 price_bdt, renewal_bdt, billing_days, demo_url, release_feed_url, thumbnail_url, bundle_version,
-                domain_mode, features_json, release_notes_json, is_active, created_at, updated_at
+                domain_mode, features_json, is_active, created_at, updated_at
          FROM catalog_projects
          WHERE is_active = 1
-         ORDER BY capacity_weight DESC, price_bdt DESC`
+         ORDER BY capacity_weight DESC, price_bdt DESC, created_at DESC`
       ).all<Record<string, unknown>>(),
       loadReleasesByProjectMap(c.env.MASTER_DB),
       loadProductReleasesByProjectMap(c.env.MASTER_DB, true),
+      pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null),
     ]);
 
-    const activeResellerDomain = await pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null);
     const activeRoot = activeResellerDomain?.domain_name || DEFAULT_MANAGED_ROOT_DOMAIN;
 
     const projects = rows.results.map((r: Record<string, unknown>) => {
@@ -5480,25 +5495,70 @@ app.get('/api/catalog', async (c: AppContext) => {
         activeRoot
       );
       return {
-        ...r,
+        id: pid,
+        slug: String(r.slug ?? ''),
+        name: String(r.name ?? ''),
         tagline: resolved.tagline,
         description: resolved.description,
+        tier_name: r.tier_name,
+        price_bdt: r.price_bdt,
+        renewal_bdt: r.renewal_bdt,
+        billing_days: r.billing_days,
+        demo_url: r.demo_url ?? null,
         release_feed_url:
           typeof r.release_feed_url === 'string' ? safeHttpsUrl(r.release_feed_url) : null,
         thumbnail_url:
           typeof r.thumbnail_url === 'string' && isSafeBrandAssetUrl(r.thumbnail_url)
             ? r.thumbnail_url
             : null,
+        bundle_version: String(r.bundle_version ?? '1.0.0'),
+        domain_mode: r.domain_mode === 'free_subdomain' ? 'free_subdomain' : 'custom_domain',
         is_active: r.is_active === 1,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
         features: resolved.features,
         releases: rels,
         product_releases: prodRels,
       };
     });
 
+    c.header('Cache-Control', PUBLIC_EDGE_CACHE_CONTROL);
     return c.json({ projects });
   } catch {
     return c.json({ projects: [] });
+  }
+}
+
+app.get('/api/catalog', handlePublicCatalogList);
+app.get('/api/products', handlePublicCatalogList);
+
+// GET /api/categories — Fast edge-cached active product plan categories & counts
+app.get('/api/categories', async (c: AppContext) => {
+  try {
+    await ensureCatalogThumbnailColumn(c.env.MASTER_DB);
+    const rows = await c.env.MASTER_DB.prepare(
+      `SELECT tier_name, COUNT(*) AS product_count
+       FROM catalog_projects
+       WHERE is_active = 1
+       GROUP BY tier_name`
+    ).all<{ tier_name: string; product_count: number }>();
+
+    const labels: Record<string, string> = {
+      dedicated: 'Dedicated Plan',
+      shared_medium: 'Standard Plan',
+      shared_light: 'Starter Plan',
+    };
+
+    const categories = (rows.results ?? []).map((row) => ({
+      id: row.tier_name,
+      name: labels[row.tier_name] ?? row.tier_name,
+      count: Number(row.product_count) || 0,
+    }));
+
+    c.header('Cache-Control', PUBLIC_EDGE_CACHE_CONTROL);
+    return c.json({ categories });
+  } catch {
+    return c.json({ categories: [] });
   }
 });
 
@@ -9502,10 +9562,12 @@ app.post('/api/admin/master-domain/test', verifyAdminAuth, async (c: AppContext)
   });
 });
 
-// GET /api/managed-domains/public — Public-safe list of active Managed Domains Pool entries & protected roots (ZERO secrets)
+// GET /api/managed-domains/public — Public-safe list of active Managed Domains Pool entries & protected roots (edge-cached, ZERO secrets)
 app.get('/api/managed-domains/public', async (c: AppContext) => {
-  const all = await listManagedDomains(c.env);
-  const protectedRoots = await getProtectedManagedRootNames(c.env);
+  const [all, protectedRoots] = await Promise.all([
+    listManagedDomains(c.env),
+    getProtectedManagedRootNames(c.env),
+  ]);
   const domains: PublicManagedDomainOption[] = all
     .filter((d) => d.is_active)
     .map((d) => ({
@@ -9515,7 +9577,7 @@ app.get('/api/managed-domains/public', async (c: AppContext) => {
       allow_for_reseller: d.allow_for_reseller,
       is_active: d.is_active,
     }));
-  c.header('Cache-Control', 'no-store');
+  c.header('Cache-Control', PUBLIC_EDGE_CACHE_CONTROL);
   return c.json({ ok: true, domains, protected_roots: protectedRoots });
 });
 

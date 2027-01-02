@@ -1,4 +1,4 @@
-import { ArrowRight, Check, ExternalLink, Globe, Info, Loader2, Lock, ShieldCheck, Tag } from 'lucide-react';
+import { ArrowRight, Check, ExternalLink, Globe, Info, Lock, ShieldCheck, Tag } from 'lucide-react';
 import { useState } from 'react';
 import {
   getActiveProductReleases,
@@ -61,18 +61,18 @@ export function CatalogView({
   const liveSitesCount = deployments.filter((d) => d.status === 'live').length;
 
   return (
-    <div className="space-y-8 sm:space-y-10">
+    <div className="space-y-6 sm:space-y-10">
       {/* Friendly Hero */}
       <ScrollReveal immediate>
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch pb-7 sm:pb-9 border-b border-white/[0.08]">
-          <div className="lg:col-span-7 flex flex-col justify-between gap-6">
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-stretch pb-6 sm:pb-9 border-b border-white/[0.08]">
+          <div className="lg:col-span-7 flex flex-col justify-between gap-4 sm:gap-6">
             <div>
-              <p className="font-mono text-xs uppercase tracking-[0.14em] text-indigo-300/90 awd-fade-in-up">
+              <p className="font-mono text-[11px] sm:text-xs uppercase tracking-[0.14em] text-indigo-300/90 awd-fade-in-up">
                 {t('catalog.eyebrow', 'Ready Websites · Online Shops · Telegram Bots')}
               </p>
               <h1
-                className={`mt-3 text-3xl sm:text-5xl font-extrabold tracking-tight ${
-                  locale === 'bn' ? 'leading-[1.22]' : 'leading-[1.1]'
+                className={`mt-2 sm:mt-3 text-[2.1rem] sm:text-4xl lg:text-5xl font-extrabold tracking-tight ${
+                  locale === 'bn' ? 'leading-[1.22]' : 'leading-tight'
                 } [text-wrap:balance] bg-gradient-to-b from-white via-slate-100 to-slate-400 bg-clip-text text-transparent awd-fade-in-up awd-delay-1`}
               >
                 {t(
@@ -80,7 +80,7 @@ export function CatalogView({
                   'Launch Your Own Website, Shop, or Telegram Bot in 2 Minutes — No Coding Needed.'
                 )}
               </h1>
-              <p className="mt-4 text-sm sm:text-base text-slate-300/90 leading-relaxed max-w-xl awd-fade-in-up awd-delay-2">
+              <p className="mt-2.5 sm:mt-4 text-sm sm:text-base text-slate-300/90 leading-relaxed max-w-xl awd-fade-in-up awd-delay-2">
                 {locale === 'bn' ? (
                   t(
                     'catalog.heroSubtitle',
@@ -97,7 +97,7 @@ export function CatalogView({
               </p>
             </div>
 
-            <div className="space-y-4 awd-fade-in-up awd-delay-3">
+            <div className="space-y-3 sm:space-y-4 awd-fade-in-up awd-delay-3">
               <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3">
                 <button
                   type="button"
@@ -266,7 +266,7 @@ export function CatalogView({
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
-            <div className="rounded-xl bg-[#070910] border border-white/[0.07] p-4 flex items-start gap-3">
+            <div className="rounded-xl bg-[#0b0e1c]/55 border border-white/[0.12] p-4 flex items-start gap-3">
               <span className="h-7 w-7 rounded-lg bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 font-mono text-xs font-bold flex items-center justify-center shrink-0">
                 {locale === 'bn' ? toBanglaDigits(1) : '1'}
               </span>
@@ -279,7 +279,7 @@ export function CatalogView({
                 </p>
               </div>
             </div>
-            <div className="rounded-xl bg-[#070910] border border-white/[0.07] p-4 flex items-start gap-3">
+            <div className="rounded-xl bg-[#0b0e1c]/55 border border-white/[0.12] p-4 flex items-start gap-3">
               <span className="h-7 w-7 rounded-lg bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 font-mono text-xs font-bold flex items-center justify-center shrink-0">
                 {locale === 'bn' ? toBanglaDigits(2) : '2'}
               </span>
@@ -294,7 +294,7 @@ export function CatalogView({
                 </p>
               </div>
             </div>
-            <div className="rounded-xl bg-[#070910] border border-white/[0.07] p-4 flex items-start gap-3">
+            <div className="rounded-xl bg-[#0b0e1c]/55 border border-white/[0.12] p-4 flex items-start gap-3">
               <span className="h-7 w-7 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 font-mono text-xs font-bold flex items-center justify-center shrink-0">
                 {locale === 'bn' ? toBanglaDigits(3) : '3'}
               </span>
@@ -345,10 +345,9 @@ export function CatalogView({
         </div>
 
         {isLoading ? (
-          <p className="text-xs text-slate-400 inline-flex items-center gap-2">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400 shrink-0" aria-hidden="true" />
-            {t('catalog.loadingApps', 'Loading ready apps…')}
-          </p>
+          <div className="inline-flex items-center gap-2" aria-label={t('catalog.loadingApps', 'Loading ready apps…')}>
+            <ShimmerBlock tone="indigo" className="h-3.5 w-36 rounded-md" />
+          </div>
         ) : (
           <p className="text-xs text-slate-400 tabular-nums">
             {locale === 'bn'
@@ -440,7 +439,7 @@ export function CatalogView({
                       </p>
 
                       {activeVersions.length > 1 && selectedVersion && (
-                        <div className="mt-4 rounded-xl bg-[#06080f] border border-indigo-500/20 p-3 space-y-2">
+                        <div className="mt-4 rounded-xl bg-[#0b0e1c]/55 border border-indigo-500/25 p-3 space-y-2">
                           <div className="flex items-center justify-between gap-2">
                             <label
                               htmlFor={`catalog-ver-${project.id}`}
