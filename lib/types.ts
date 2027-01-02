@@ -1949,12 +1949,15 @@ export type ExternalOrderActionType =
   | 'resume'
   | 'renew'
   | 'delete'
-  | 'update_domain';
+  | 'update_domain'
+  | 'redeploy';
 
 export interface ExternalOrderActionRequest {
   action: ExternalOrderActionType;
   days?: number;
   custom_domain?: string;
+  ref?: string;
+  release_tag?: string;
 }
 
 export interface ExternalOrderSummary {

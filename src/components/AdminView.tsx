@@ -465,6 +465,7 @@ export function AdminView({
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [orderSearch, setOrderSearch] = useState('');
   const [checkingSubdomainId, setCheckingSubdomainId] = useState<string | null>(null);
+  const [redeployingId, setRedeployingId] = useState<string | null>(null);
   const [forceSyncingKvId, setForceSyncingKvId] = useState<string | null>(null);
   const [forceSyncingDemoProjectId, setForceSyncingDemoProjectId] = useState<string | null>(null);
 
@@ -1811,10 +1812,38 @@ export function AdminView({
                                       </button>
                                       <button
                                         type="button"
-                                        onClick={() => onVerifyNsAndProvision(dep.id, 'Manual re-deploy')}
-                                        className="h-7 px-2 rounded-md border border-white/[0.12] bg-white/[0.04] hover:bg-white/[0.09] text-xs font-medium text-slate-200 whitespace-nowrap"
+                                        disabled={redeployingId === dep.id}
+                                        onClick={() => {
+                                          setRedeployingId(dep.id);
+                                          void onVerifyNsAndProvision(dep.id, 'Manual re-deploy')
+                                            .then((res) => {
+                                              showInlineToast(
+                                                res.ok ? 'success' : 'error',
+                                                res.message
+                                              );
+                                            })
+                                            .finally(() =>
+                                              setRedeployingId((cur) => (cur === dep.id ? null : cur))
+                                            );
+                                        }}
+                                        title="Trigger asynchronous Worker redeploy without wiping the client D1 database"
+                                        aria-label={`Redeploy ${dep.domain}`}
+                                        className="h-7 px-2.5 rounded-md border border-cyan-500/35 bg-cyan-500/12 hover:bg-cyan-500/22 text-xs font-medium text-cyan-200 inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-60"
                                       >
-                                        Re-deploy
+                                        {redeployingId === dep.id ? (
+                                          <>
+                                            <RefreshCw
+                                              className="h-3 w-3 animate-spin"
+                                              aria-hidden={true}
+                                            />
+                                            <span>Redeploying…</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <span aria-hidden={true}>♻️</span>
+                                            <span>Redeploy</span>
+                                          </>
+                                        )}
                                       </button>
                                       <button
                                         type="button"

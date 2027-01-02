@@ -497,11 +497,14 @@ curl -s -X POST "$BASE/orders/purchase-for-user" -H "X-Admin-API-Key: $KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"user_id":"USER_ID","product_id":"PRODUCT_ID","subdomain":"shop1","billing_mode":"mark_paid","auto_deploy":true}'
 
-# 5. Live Orders List & Lifecycle Actions (suspend | resume | renew | update_domain | delete)
+# 5. Live Orders List & Lifecycle Actions (suspend | resume | renew | redeploy | update_domain | delete)
 curl -s "$BASE/orders?status=live&limit=50" -H "X-Admin-API-Key: $KEY"
 curl -s -X POST "$BASE/orders/ORDER_ID/action" -H "X-Admin-API-Key: $KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"action":"renew","days":30}'
+curl -s -X POST "$BASE/orders/ORDER_ID/action" -H "X-Admin-API-Key: $KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"action":"redeploy"}'
 
 # 6. Pricing, Maintenance Mode & Promo Codes
 curl -s -X PATCH "$BASE/products/PRODUCT_ID" -H "X-Admin-API-Key: $KEY" \\

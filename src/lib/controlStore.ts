@@ -1800,13 +1800,14 @@ export function useControlStore() {
       const d1Id = target.client_d1_id ?? `d1_${makeId('').slice(1)}7a2e`;
       const setupToken = generateJobToken(12);
 
+      const isRedeployMode = reason === 'Manual re-deploy';
       setState((prev) => ({
         ...prev,
         deployments: prev.deployments.map((d) =>
           d.id === deploymentId
             ? {
                 ...d,
-                status: 'provisioning',
+                status: isRedeployMode ? 'updating' : 'provisioning',
                 ns_verified_at: d.ns_verified_at ?? now,
                 job_token_hash: jobTokenHash,
                 job_token_expires: new Date(Date.now() + 3600 * 1000).toISOString(),
@@ -1825,10 +1826,13 @@ export function useControlStore() {
         ),
       }));
 
-      showNotice('info', `${reason === 'Release upgrade' ? 'Upgrading' : 'Provisioning'} ${target.domain} to v${targetVersion}…`);
+      const noticeText = isRedeployMode
+        ? `Redeploy queued for ${target.domain} (D1 database preserved).`
+        : `${reason === 'Release upgrade' ? 'Upgrading' : 'Provisioning'} ${target.domain} to v${targetVersion}…`;
+      showNotice('info', noticeText);
 
       if (backendHandled) {
-        return { ok: true, message: 'Provisioning workflow dispatched.' };
+        return { ok: true, message: noticeText };
       }
 
       window.setTimeout(() => {

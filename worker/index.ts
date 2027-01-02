@@ -13895,6 +13895,8 @@ async function dispatchDeploymentJob(
     targetStatus?: 'provisioning' | 'updating';
     d1DatabaseId?: string | null;
     releaseTag?: string | null;
+    ref?: string | null;
+    callbackOriginOverride?: string | null;
   }
 ) {
   const row = await c.env.MASTER_DB.prepare(
@@ -14030,7 +14032,9 @@ async function dispatchDeploymentJob(
     (row.github_workflow && row.github_workflow.trim()) ||
     settingsMap.github_default_workflow ||
     'provision.yml';
-  const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
+  const callbackOrigin =
+    options?.callbackOriginOverride?.trim() || (await resolveRequestOrigin(c, settingsMap));
+  const selectedRef = (options?.ref ?? row.github_ref ?? '').trim() || 'main';
   const dispatchStartedMs = Date.now();
 
   const dispatchCustomDomain = normalizeKvSubdomainKey(
@@ -14052,7 +14056,7 @@ async function dispatchDeploymentJob(
       githubToken,
       repo: row.github_repo,
       workflowFile,
-      ref: row.github_ref || 'main',
+      ref: selectedRef,
       deploymentId,
       jobToken,
       callbackUrl: callbackOrigin,
@@ -14111,6 +14115,203 @@ async function dispatchDeploymentJob(
   return { ok: true, status: targetStatus, release_tag: selectedReleaseTag, stripped_inputs: strippedInputs };
 }
 
+type QueueOrderRedeployResult =
+  | {
+      ok: true;
+      order_id: string;
+      worker_name: string;
+      github_repo: string;
+      d1_database_id: string | null;
+      status: 'redeploying';
+      job_id: string;
+      ref: string;
+      release_tag: string | null;
+    }
+  | { ok: false; statusCode: 400 | 404 | 409; error: string };
+
+async function queueDeploymentRedeploy(
+  c: AppContext,
+  orderId: string,
+  options: {
+    actor: string;
+    reason?: string;
+    ref?: string | null;
+    releaseTag?: string | null;
+    auditAction?: string;
+  }
+): Promise<QueueOrderRedeployResult> {
+  const row = await c.env.MASTER_DB.prepare(
+    `SELECT d.id, d.domain, d.domain_normalized, d.status, d.cf_account_id,
+            d.client_worker_name, d.client_d1_id, d.release_tag, d.deployed_version,
+            p.name AS project_name, p.github_repo, p.github_ref, p.bundle_version,
+            a.id AS cf_row_id, a.cf_account_id AS cloudflare_account_id,
+            a.api_token_enc AS cloudflare_api_token_enc, a.label AS cf_account_label
+     FROM deployments d
+     INNER JOIN catalog_projects p ON p.id = d.project_id
+     LEFT JOIN cf_accounts a ON (a.id = d.cf_account_id OR a.cf_account_id = d.cf_account_id)
+     WHERE d.id = ?1
+     LIMIT 1`
+  )
+    .bind(orderId)
+    .first<{
+      id: string;
+      domain: string;
+      domain_normalized: string;
+      status: DeploymentStatus;
+      cf_account_id: string | null;
+      client_worker_name: string | null;
+      client_d1_id: string | null;
+      release_tag: string | null;
+      deployed_version: string | null;
+      project_name: string;
+      github_repo: string;
+      github_ref: string;
+      bundle_version: string;
+      cf_row_id: string | null;
+      cloudflare_account_id: string | null;
+      cloudflare_api_token_enc: string | null;
+      cf_account_label: string | null;
+    }>();
+
+  if (!row) {
+    return { ok: false, statusCode: 404, error: 'Order not found.' };
+  }
+  if (row.status === 'cancelled_ns_expired') {
+    return { ok: false, statusCode: 409, error: 'Cancelled orders cannot be redeployed.' };
+  }
+  const cleanRepo = (row.github_repo ?? '').trim();
+  if (!cleanRepo) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Product has no GitHub repository configured for deployment.',
+    };
+  }
+  if (
+    !row.cf_account_id ||
+    !row.cf_row_id ||
+    !row.cloudflare_account_id?.trim() ||
+    !row.cloudflare_api_token_enc?.trim()
+  ) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error:
+        'Order has no allocated Cloudflare account with valid credentials yet. Approve or allocate the order first.',
+    };
+  }
+
+  const rawRef = typeof options.ref === 'string' && options.ref.trim() ? options.ref.trim() : null;
+  if (rawRef && !/^[a-zA-Z0-9._/-]{1,80}$/.test(rawRef)) {
+    return { ok: false, statusCode: 400, error: 'Invalid git ref/branch format.' };
+  }
+  const rawReleaseTag =
+    typeof options.releaseTag === 'string' && options.releaseTag.trim()
+      ? options.releaseTag.trim()
+      : null;
+  if (rawReleaseTag && !/^[a-zA-Z0-9._/-]{1,80}$/.test(rawReleaseTag)) {
+    return { ok: false, statusCode: 400, error: 'Invalid release_tag format.' };
+  }
+
+  const settingsMap = await readSettingsMap(c.env.MASTER_DB);
+  const githubToken = await resolveGithubDispatchToken(c.env, settingsMap);
+  if (!githubToken) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'GitHub Dispatch Token is not configured in Admin Settings.',
+    };
+  }
+
+  const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
+  const safeSlug = row.id.replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const workerName = (row.client_worker_name ?? '').trim() || `site-${safeSlug}`;
+  const preservedD1Id = row.client_d1_id?.trim() || null;
+  const selectedRef = rawRef || row.github_ref?.trim() || 'main';
+  const selectedReleaseTag = rawReleaseTag || row.release_tag?.trim() || null;
+  const jobId = `job_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const previousStatus = row.status;
+  const ts = nowIso();
+  const dispatchReason =
+    options.reason?.trim() ||
+    `Async redeploy ${jobId} (${row.deployed_version ?? 'current'} -> v${row.bundle_version})`;
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE deployments
+     SET status = 'updating',
+         last_error = NULL,
+         updated_at = ?1
+     WHERE id = ?2`
+  )
+    .bind(ts, row.id)
+    .run();
+
+  await Promise.all([
+    writeLog(
+      c,
+      row.id,
+      'info',
+      'dispatch',
+      `Queued non-blocking redeploy (${jobId}) for worker "${workerName}" on ${cleanRepo}@${selectedRef}${preservedD1Id ? ` (preserving D1 ${preservedD1Id})` : ' (D1 preserved)'}.`
+    ),
+    writeAdminAuditLog(c, {
+      actor: options.actor,
+      action: options.auditAction ?? 'order_redeploy',
+      targetType: 'deployment',
+      targetId: row.id,
+      targetLabel: row.domain,
+      level: 'info',
+      message: `Queued async redeploy (${jobId}) for ${row.domain} (${workerName}) preserving existing D1 database.`,
+      meta: {
+        job_id: jobId,
+        worker_name: workerName,
+        d1_database_id: preservedD1Id,
+        ref: selectedRef,
+        release_tag: selectedReleaseTag,
+      },
+    }),
+  ]);
+
+  const bgTask = (async () => {
+    try {
+      await dispatchDeploymentJob(c, row.id, dispatchReason, {
+        targetStatus: 'updating',
+        d1DatabaseId: preservedD1Id,
+        releaseTag: selectedReleaseTag,
+        ref: selectedRef,
+        callbackOriginOverride: callbackOrigin,
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Async redeploy dispatch failed.';
+      const fallbackStatus: DeploymentStatus = previousStatus === 'live' ? 'live' : 'failed';
+      await c.env.MASTER_DB.prepare(
+        `UPDATE deployments SET status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4`
+      )
+        .bind(fallbackStatus, errMsg.slice(0, 500), nowIso(), row.id)
+        .run()
+        .catch(() => {});
+    }
+  })();
+
+  try {
+    c.executionCtx?.waitUntil(bgTask);
+  } catch {
+    void bgTask;
+  }
+
+  return {
+    ok: true,
+    order_id: row.id,
+    worker_name: workerName,
+    github_repo: cleanRepo,
+    d1_database_id: preservedD1Id,
+    status: 'redeploying',
+    job_id: jobId,
+    ref: selectedRef,
+    release_tag: selectedReleaseTag,
+  };
+}
+
 // POST /api/admin/deployments/:id/verify-ns — Check NS active & dispatch GitHub Action
 app.post('/api/admin/deployments/:id/verify-ns', verifyAdminAuth, async (c: AppContext) => {
   const deploymentId = c.req.param('id') ?? '';
@@ -14150,17 +14351,31 @@ app.post('/api/admin/deployments/:id/verify-ns', verifyAdminAuth, async (c: AppC
   }
 });
 
-// POST /api/admin/deployments/:id/redeploy
+// POST /api/admin/deployments/:id/redeploy — Non-blocking redeploy preserving client D1 database
 app.post('/api/admin/deployments/:id/redeploy', verifyAdminAuth, async (c: AppContext) => {
-  const deploymentId = c.req.param('id') ?? '';
-  if (!deploymentId) return c.json({ error: 'Deployment ID is required.' }, 400);
-  try {
-    const result = await dispatchDeploymentJob(c, deploymentId, 'Manual re-deploy');
-    return c.json(result);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Provisioning dispatch aborted.';
-    return c.json({ ok: false, error: message }, 400);
+  const deploymentId = (c.req.param('id') ?? '').trim();
+  if (!deploymentId) return c.json({ ok: false, error: 'Deployment ID is required.' }, 400);
+  const adminUser = c.get('adminUser');
+  const actor = adminUser?.email ? `admin:${adminUser.email}` : 'admin:session';
+  const res = await queueDeploymentRedeploy(c, deploymentId, {
+    actor,
+    reason: 'Admin manual re-deploy (D1 preserved)',
+    auditAction: 'admin_order_redeploy',
+  });
+  if (!res.ok) {
+    return c.json({ ok: false, error: res.error }, res.statusCode);
   }
+  return c.json(
+    {
+      ok: true,
+      order_id: res.order_id,
+      status: res.status,
+      job_id: res.job_id,
+      worker_name: res.worker_name,
+      d1_database_id: res.d1_database_id,
+    },
+    202
+  );
 });
 
 // POST /api/admin/deployments/:id/suspend
@@ -18653,7 +18868,7 @@ app.get('/api/v1/admin/orders', async (c: AppContext) => {
   });
 });
 
-// POST /api/v1/admin/orders/:id/action — suspend | resume | renew | delete | update_domain
+// POST /api/v1/admin/orders/:id/action — suspend | resume | renew | delete | update_domain | redeploy
 app.post('/api/v1/admin/orders/:id/action', async (c: AppContext) => {
   const auth = await authenticateExternalApiKey(c, 'orders:write');
   if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
@@ -18663,6 +18878,9 @@ app.post('/api/v1/admin/orders/:id/action', async (c: AppContext) => {
     action?: unknown;
     days?: unknown;
     custom_domain?: unknown;
+    ref?: unknown;
+    branch?: unknown;
+    release_tag?: unknown;
   };
 
   const action: ExternalOrderActionType | null =
@@ -18670,7 +18888,8 @@ app.post('/api/v1/admin/orders/:id/action', async (c: AppContext) => {
     body.action === 'resume' ||
     body.action === 'renew' ||
     body.action === 'delete' ||
-    body.action === 'update_domain'
+    body.action === 'update_domain' ||
+    body.action === 'redeploy'
       ? body.action
       : null;
 
@@ -18678,9 +18897,54 @@ app.post('/api/v1/admin/orders/:id/action', async (c: AppContext) => {
     return c.json(
       {
         ok: false,
-        error: 'action must be one of "suspend", "resume", "renew", "delete", or "update_domain".',
+        error:
+          'action must be one of "suspend", "resume", "renew", "delete", "update_domain", or "redeploy".',
       },
       400
+    );
+  }
+
+  const actor = `api_key:${auth.key.id}`;
+
+  if (action === 'redeploy') {
+    const refInput =
+      typeof body.ref === 'string' && body.ref.trim()
+        ? body.ref.trim()
+        : typeof body.branch === 'string' && body.branch.trim()
+          ? body.branch.trim()
+          : null;
+    const releaseTagInput =
+      typeof body.release_tag === 'string' && body.release_tag.trim()
+        ? body.release_tag.trim()
+        : null;
+
+    const redeployRes = await queueDeploymentRedeploy(c, orderId, {
+      actor,
+      reason: 'Async redeploy via External Admin API (D1 preserved)',
+      ref: refInput,
+      releaseTag: releaseTagInput,
+      auditAction: 'api_order_redeploy',
+    });
+
+    if (!redeployRes.ok) {
+      return c.json({ ok: false, error: redeployRes.error }, redeployRes.statusCode);
+    }
+
+    return c.json(
+      {
+        ok: true,
+        order_id: redeployRes.order_id,
+        id: redeployRes.order_id,
+        action,
+        deployment_id: redeployRes.order_id,
+        worker_name: redeployRes.worker_name,
+        github_repo: redeployRes.github_repo,
+        d1_database_id: redeployRes.d1_database_id,
+        status: redeployRes.status,
+        job_id: redeployRes.job_id,
+        ref: redeployRes.ref,
+      },
+      202
     );
   }
 
@@ -18713,7 +18977,6 @@ app.post('/api/v1/admin/orders/:id/action', async (c: AppContext) => {
   }
 
   const ts = nowIso();
-  const actor = `api_key:${auth.key.id}`;
 
   if (action === 'suspend') {
     await c.env.MASTER_DB.prepare(
