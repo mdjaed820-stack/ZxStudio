@@ -17587,56 +17587,74 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
   const rawSubdomain = typeof body.subdomain === 'string' ? body.subdomain.trim() : '';
   const rawCustomDomain = typeof body.custom_domain === 'string' ? body.custom_domain.trim() : '';
 
-  const [targetUser, product, protectedRoots, resellerPool, demoPool] = await Promise.all([
-    c.env.MASTER_DB.prepare(
-      `SELECT id, email, full_name, is_active, account_mode, allow_production_build,
-              COALESCE(wallet_balance, 0) AS wallet_balance
-       FROM buyers
-       WHERE id = ?1
-       LIMIT 1`
-    )
-      .bind(userId)
-      .first<{
-        id: string;
-        email: string;
-        full_name: string;
-        is_active: number;
-        account_mode: string | null;
-        allow_production_build: number | null;
-        wallet_balance: number;
-      }>(),
-    c.env.MASTER_DB.prepare(
-      `SELECT id, slug, name, capacity_weight, domain_mode, price_bdt, billing_days,
-              bundle_version, github_repo, github_workflow, github_ref, is_active
-       FROM catalog_projects
-       WHERE id = ?1 OR slug = ?1
-       LIMIT 1`
-    )
-      .bind(productId)
-      .first<{
-        id: string;
-        slug: string;
-        name: string;
-        capacity_weight: CapacityWeight;
-        domain_mode: DomainMode;
-        price_bdt: number;
-        billing_days: number;
-        bundle_version: string;
-        github_repo: string;
-        github_workflow: string;
-        github_ref: string;
-        is_active: number;
-      }>(),
-    getProtectedManagedRootNames(c.env),
-    pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null),
-    pickActiveManagedDomainForPurpose(c.env, 'demo').catch(() => null),
-  ]);
+  const [targetUser, product, protectedRoots, resellerPool, demoPool, anyCfAccount] =
+    await Promise.all([
+      c.env.MASTER_DB.prepare(
+        `SELECT id, email, full_name, is_active, account_mode, allow_production_build,
+                COALESCE(wallet_balance, 0) AS wallet_balance
+         FROM buyers
+         WHERE id = ?1
+         LIMIT 1`
+      )
+        .bind(userId)
+        .first<{
+          id: string;
+          email: string;
+          full_name: string;
+          is_active: number;
+          account_mode: string | null;
+          allow_production_build: number | null;
+          wallet_balance: number;
+        }>(),
+      c.env.MASTER_DB.prepare(
+        `SELECT id, slug, name, capacity_weight, domain_mode, price_bdt, billing_days,
+                bundle_version, github_repo, github_workflow, github_ref, is_active
+         FROM catalog_projects
+         WHERE id = ?1 OR slug = ?1
+         LIMIT 1`
+      )
+        .bind(productId)
+        .first<{
+          id: string;
+          slug: string;
+          name: string;
+          capacity_weight: CapacityWeight;
+          domain_mode: DomainMode;
+          price_bdt: number;
+          billing_days: number;
+          bundle_version: string;
+          github_repo: string;
+          github_workflow: string;
+          github_ref: string;
+          is_active: number;
+        }>(),
+      getProtectedManagedRootNames(c.env),
+      pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null),
+      pickActiveManagedDomainForPurpose(c.env, 'demo').catch(() => null),
+      autoDeploy
+        ? c.env.MASTER_DB.prepare(
+            `SELECT id FROM cf_accounts WHERE status IN ('active', 'full') LIMIT 1`
+          )
+            .first<{ id: string }>()
+            .catch(() => null)
+        : Promise.resolve({ id: 'skipped' }),
+    ]);
 
   if (!targetUser) {
     return c.json({ ok: false, error: 'Target user_id not found.' }, 404);
   }
   if (!product) {
     return c.json({ ok: false, error: 'Target product_id not found.' }, 404);
+  }
+  if (autoDeploy && !anyCfAccount) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          'No active or Demo/Super Cloudflare account is available in CF Pool Manager. Add or activate an account first.',
+      },
+      503
+    );
   }
 
   const targetAccountMode = normalizeAccountMode(targetUser.account_mode);
@@ -17761,18 +17779,43 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
       .run();
   }
 
-  const refundWalletOnRollback = async () => {
+  const refundWalletOnRollback = async (refundReason?: string) => {
     if (!walletDeducted || priceBdt <= 0) return;
+    const refundTs = nowIso();
     await c.env.MASTER_DB.prepare(
       `UPDATE buyers
        SET wallet_balance = ROUND(COALESCE(wallet_balance, 0) + ?1, 2),
            updated_at = ?2
        WHERE id = ?3`
     )
-      .bind(priceBdt, nowIso(), targetUser.id)
+      .bind(priceBdt, refundTs, targetUser.id)
       .run()
       .catch(() => {});
-    if (walletTxId) {
+
+    if (refundReason) {
+      const refundedRow = await c.env.MASTER_DB.prepare(
+        `SELECT COALESCE(wallet_balance, 0) AS wallet_balance FROM buyers WHERE id = ?1 LIMIT 1`
+      )
+        .bind(targetUser.id)
+        .first<{ wallet_balance: number }>()
+        .catch(() => null);
+      const refundBal = Number(refundedRow?.wallet_balance ?? walletBalanceAfter + priceBdt);
+      await c.env.MASTER_DB.prepare(
+        `INSERT INTO wallet_transactions (id, user_id, type, amount, balance_after, reason, actor, created_at)
+         VALUES (?1, ?2, 'credit', ?3, ?4, ?5, ?6, ?7)`
+      )
+        .bind(
+          newId('wtx'),
+          targetUser.id,
+          priceBdt,
+          refundBal,
+          refundReason.slice(0, 280),
+          actor,
+          refundTs
+        )
+        .run()
+        .catch(() => {});
+    } else if (walletTxId) {
       await c.env.MASTER_DB.prepare(`DELETE FROM wallet_transactions WHERE id = ?1`)
         .bind(walletTxId)
         .run()
@@ -17817,141 +17860,165 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
   }
 
   if (autoDeploy) {
-    const alloc = await allocateBestFitAndCreateZone(
-      c,
-      {
-        id: orderId,
-        domain_normalized: assignedDomain,
-        domain_mode: resolvedDomainMode,
-        capacity_weight: product.capacity_weight,
-        payment_trx_id: syntheticTrxId,
-        billing_days: Math.max(7, Number(product.billing_days) || 30),
-        bundle_version: product.bundle_version || '1.0.0',
-      },
-      actor,
-      `External API Auto-Deploy (${billingMode})`,
-      {
-        allowDemoPool: true,
-        preferDemoPool: preferDemoSuperPool,
-        bypassQuota: true,
-        strictDispatch: true,
-        skipManagedDomainPurposeCheck: true,
-        exactSubdomainFqdn: rawSubdomain ? assignedDomain : null,
+    const provisionTask = (async () => {
+      try {
+        await writeLog(
+          c,
+          orderId,
+          'success',
+          'order',
+          `Order queued via External Admin API (${billingMode}) for ${targetUser.email} on ${assignedDomain}.${note ? ` Note: ${note}` : ''}`,
+          {
+            billing_mode: billingMode,
+            amount_bdt: billedAmountBdt,
+            wallet_tx_id: walletTxId,
+            auto_deploy: true,
+            api_key: auth.key.key_prefix,
+            note: note || undefined,
+          }
+        );
+
+        const alloc = await allocateBestFitAndCreateZone(
+          c,
+          {
+            id: orderId,
+            domain_normalized: assignedDomain,
+            domain_mode: resolvedDomainMode,
+            capacity_weight: product.capacity_weight,
+            payment_trx_id: syntheticTrxId,
+            billing_days: Math.max(7, Number(product.billing_days) || 30),
+            bundle_version: product.bundle_version || '1.0.0',
+          },
+          actor,
+          `External API Auto-Deploy (${billingMode})`,
+          {
+            allowDemoPool: true,
+            preferDemoPool: preferDemoSuperPool,
+            bypassQuota: true,
+            strictDispatch: true,
+            skipManagedDomainPurposeCheck: true,
+            exactSubdomainFqdn: rawSubdomain ? assignedDomain : null,
+          }
+        );
+
+        if (!alloc.ok) {
+          await c.env.MASTER_DB.prepare(
+            `UPDATE deployments
+             SET status = 'failed',
+                 last_error = ?1,
+                 updated_at = ?2
+             WHERE id = ?3`
+          )
+            .bind(alloc.error.slice(0, 500), nowIso(), orderId)
+            .run()
+            .catch(() => {});
+
+          await refundWalletOnRollback(
+            `Auto-refund for failed provisioning (${orderId}): ${alloc.error}`
+          );
+
+          await writeLog(c, orderId, 'error', 'allocation', alloc.error).catch(() => {});
+
+          await writeAdminAuditLog(c, {
+            actor,
+            action: 'api_purchase_for_user_failed',
+            targetType: 'deployment',
+            targetId: orderId,
+            targetLabel: `${assignedDomain} (${targetUser.email})`,
+            level: 'error',
+            message: `Background auto-deploy failed for "${product.name}": ${alloc.error}`,
+            meta: {
+              user_id: targetUser.id,
+              product_id: product.id,
+              assigned_domain: assignedDomain,
+              billing_mode: billingMode,
+              wallet_refunded: walletDeducted,
+            },
+          });
+
+          dispatchOutgoingAdminAlert(c, {
+            event: 'order.failed',
+            title: 'API Order Provisioning Failed',
+            message: `Order ${orderId} (${assignedDomain}) failed: ${alloc.error}`,
+            details: {
+              order_id: orderId,
+              user_id: targetUser.id,
+              product_id: product.id,
+              domain: assignedDomain,
+              billing_mode: billingMode,
+              error: alloc.error,
+            },
+          });
+          return;
+        }
+
+        await writeAdminAuditLog(c, {
+          actor,
+          action: 'api_purchase_for_user',
+          targetType: 'deployment',
+          targetId: orderId,
+          targetLabel: `${assignedDomain} (${targetUser.email})`,
+          level: 'success',
+          message: `Provisioned "${product.name}" for ${targetUser.email} on ${alloc.cf_account_label} [${alloc.cf_account_purpose}] (${billingMode}, auto_deploy=true).`,
+          meta: {
+            user_id: targetUser.id,
+            product_id: product.id,
+            assigned_domain: assignedDomain,
+            cf_account_label: alloc.cf_account_label,
+            cf_account_purpose: alloc.cf_account_purpose,
+            billing_mode: billingMode,
+            amount_charged: billedAmountBdt,
+            note: note || null,
+          },
+        });
+
+        dispatchOutgoingAdminAlert(c, {
+          event: 'order.created',
+          title: 'API Order Provisioned',
+          message: `Order ${orderId} created for ${targetUser.email} — ${product.name} (${assignedDomain}) [${billingMode}, ${billedAmountBdt} BDT].`,
+          details: {
+            order_id: orderId,
+            user_id: targetUser.id,
+            product_id: product.id,
+            domain: assignedDomain,
+            cf_account_label: alloc.cf_account_label,
+            billing_mode: billingMode,
+            amount_bdt: billedAmountBdt,
+          },
+        });
+      } catch (bgErr) {
+        const bgMsg = bgErr instanceof Error ? bgErr.message : 'Background provisioning error.';
+        await c.env.MASTER_DB.prepare(
+          `UPDATE deployments SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3`
+        )
+          .bind(bgMsg.slice(0, 500), nowIso(), orderId)
+          .run()
+          .catch(() => {});
+        await refundWalletOnRollback(`Auto-refund for failed provisioning (${orderId}): ${bgMsg}`);
+        console.warn(`[api-purchase-auto-deploy] ${orderId} async provisioning error:`, bgMsg);
       }
-    );
+    })();
 
-    if (!alloc.ok) {
-      await refundWalletOnRollback();
-      await c.env.MASTER_DB.batch([
-        c.env.MASTER_DB.prepare(`DELETE FROM deployment_logs WHERE deployment_id = ?1`).bind(orderId),
-        c.env.MASTER_DB.prepare(`DELETE FROM deployments WHERE id = ?1`).bind(orderId),
-      ]).catch(() => {});
-
-      await writeAdminAuditLog(c, {
-        actor,
-        action: 'api_purchase_for_user_failed',
-        targetType: 'deployment',
-        targetId: orderId,
-        targetLabel: `${assignedDomain} (${targetUser.email})`,
-        level: 'error',
-        message: `Auto-deploy provisioning failed for "${product.name}": ${alloc.error}`,
-        meta: {
-          user_id: targetUser.id,
-          product_id: product.id,
-          assigned_domain: assignedDomain,
-          billing_mode: billingMode,
-          wallet_refunded: walletDeducted,
-        },
-      });
-
-      return c.json(
-        {
-          ok: false,
-          error: alloc.error,
-          billing_mode: billingMode,
-          wallet_refunded: walletDeducted,
-        },
-        alloc.status
-      );
+    try {
+      c.executionCtx?.waitUntil(provisionTask);
+    } catch {
+      void provisionTask;
     }
-
-    await writeLog(
-      c,
-      orderId,
-      'success',
-      'order',
-      `Order created via External Admin API (${billingMode}) for ${targetUser.email} on ${assignedDomain}.${note ? ` Note: ${note}` : ''}`,
-      {
-        billing_mode: billingMode,
-        amount_bdt: billedAmountBdt,
-        wallet_tx_id: walletTxId,
-        auto_deploy: true,
-        cf_account_label: alloc.cf_account_label,
-        cf_account_purpose: alloc.cf_account_purpose,
-        api_key: auth.key.key_prefix,
-        note: note || undefined,
-      }
-    );
-
-    await writeAdminAuditLog(c, {
-      actor,
-      action: 'api_purchase_for_user',
-      targetType: 'deployment',
-      targetId: orderId,
-      targetLabel: `${assignedDomain} (${targetUser.email})`,
-      level: 'success',
-      message: `Provisioned "${product.name}" for ${targetUser.email} on ${alloc.cf_account_label} [${alloc.cf_account_purpose}] (${billingMode}, auto_deploy=true).`,
-      meta: {
-        user_id: targetUser.id,
-        product_id: product.id,
-        assigned_domain: assignedDomain,
-        cf_account_label: alloc.cf_account_label,
-        cf_account_purpose: alloc.cf_account_purpose,
-        billing_mode: billingMode,
-        amount_charged: billedAmountBdt,
-        note: note || null,
-      },
-    });
-
-    dispatchOutgoingAdminAlert(c, {
-      event: 'order.created',
-      title: 'API Order Provisioned',
-      message: `Order ${orderId} created for ${targetUser.email} — ${product.name} (${assignedDomain}) [${billingMode}, ${billedAmountBdt} BDT].`,
-      details: {
-        order_id: orderId,
-        user_id: targetUser.id,
-        product_id: product.id,
-        domain: assignedDomain,
-        cf_account_label: alloc.cf_account_label,
-        billing_mode: billingMode,
-        amount_bdt: billedAmountBdt,
-      },
-    });
 
     return c.json(
       {
         ok: true,
         order_id: orderId,
         deployment_job_id: orderId,
-        status: alloc.status === 'awaiting_ns' ? 'awaiting_ns' : 'queued',
-        provisioning_status: alloc.status === 'awaiting_ns' ? 'awaiting_ns' : 'provisioning',
+        status: 'queued',
         assigned_domain: assignedDomain,
-        live_url: alloc.live_url,
-        cf_account_label: alloc.cf_account_label,
-        cf_account_purpose: alloc.cf_account_purpose,
-        cf_zone_id: alloc.cf_zone_id,
-        nameservers: alloc.nameservers,
-        ns_deadline_at: alloc.ns_deadline_at,
         domain_mode: resolvedDomainMode,
         billing_mode: billingMode,
         amount_charged: billedAmountBdt,
         wallet_transaction_id: walletTxId,
         wallet_balance_after: walletBalanceAfter,
         auto_deploy: true,
-        message:
-          alloc.status === 'awaiting_ns'
-            ? `Order ${orderId} provisioned on ${assignedDomain} (awaiting nameserver delegation).`
-            : `Order ${orderId} created and dispatched for automated provisioning on ${assignedDomain}.`,
+        message: `Order ${orderId} created and queued for automated provisioning on ${assignedDomain}.`,
       },
       202
     );
