@@ -6,6 +6,11 @@ name = "zxstudio"
 main = "worker/index.ts"
 compatibility_date = "2025-12-01"
 compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+# Deploy on *.workers.dev without zone-route permissions in the API token:
+# routes = [{ pattern = "your-domain.com/*", zone_name = "your-domain.com" }]
 
 # Vite SPA static assets served alongside the Hono API Worker
 [assets]

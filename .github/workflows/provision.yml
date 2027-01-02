@@ -276,36 +276,19 @@ jobs:
               out = out.split(k).join(v);
             }
 
-            if (isNativeCustom && targetHost && targetHost !== "jahid.host") {
-              const nativeRouteBlock = `# Native Cloudflare Workers Custom Domain (${targetHost})\nroutes = [{ pattern = "${targetHost}", custom_domain = true }]`;
-              if (/^routes\s*=.*$/m.test(out)) {
-                out = out.replace(/^routes\s*=.*$/m, nativeRouteBlock);
-              } else {
-                const workersDevLine = /^workers_dev\s*=.*$/m.test(out) ? "" : "workers_dev = true\n";
-                out = `${out.trimEnd()}\n\n${workersDevLine}${nativeRouteBlock}\n`;
-              }
-              if (!/^workers_dev\s*=.*$/m.test(out)) {
-                out = `${out.trimEnd()}\nworkers_dev = true\n`;
-              }
-            } else if (
-              process.env.IS_DEMO === "true" ||
-              process.env.USE_WORKERS_DEV === "true" ||
-              !targetHost ||
-              targetHost.endsWith(".workers.dev")
-            ) {
-              if (/^routes\s*=.*$/m.test(out)) {
-                out = out.replace(/^routes\s*=.*$/m, "# Managed/demo subdomain routed via workers.dev\nworkers_dev = true");
-              } else if (!/^workers_dev\s*=.*$/m.test(out)) {
-                out = `${out.trimEnd()}\nworkers_dev = true\n`;
-              }
-            } else if (targetHost) {
-              // Avoid 10084 Could not find zone when custom domain is a subdomain
-              const customRouteLine = `routes = [{ pattern = "${targetHost}", custom_domain = true }]`;
-              if (/^routes\s*=.*$/m.test(out)) {
-                out = out.replace(/^routes\s*=.*$/m, customRouteLine);
-              } else {
-                out = `${out.trimEnd()}\n\n${customRouteLine}\n`;
-              }
+            // Keep routes commented out so `wrangler deploy` deploys cleanly on *.workers.dev
+            // without requiring Zone -> Workers Routes permissions in the API token.
+            out = out.replace(
+              /^routes\s*=.*$/gm,
+              targetHost
+                ? `# routes = [{ pattern = "${targetHost}", custom_domain = true }]`
+                : "# routes disabled — routed via *.workers.dev"
+            );
+            if (!/^workers_dev\s*=.*$/m.test(out)) {
+              out = `${out.trimEnd()}\nworkers_dev = true\n`;
+            }
+            if (!/^preview_urls\s*=.*$/m.test(out)) {
+              out = `${out.trimEnd()}\npreview_urls = false\n`;
             }
             fs.writeFileSync("wrangler.toml", out, "utf8");
           ' \
