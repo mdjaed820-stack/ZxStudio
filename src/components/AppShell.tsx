@@ -287,8 +287,8 @@ export function AppShell({
         </div>
       )}
 
-      {/* Main content viewport */}
-      <main className="relative z-10 flex-1 bg-transparent max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-28 sm:py-6 md:py-10 md:pb-20">
+      {/* Main content viewport (no z-index stacking trap so fixed z-[100] modals render above the Dock) */}
+      <main className="relative flex-1 bg-transparent max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-28 sm:py-6 md:py-10 md:pb-20">
         {children}
 
         {/* Subtle mobile footer above bottom nav with discreet Admin login link */}
@@ -375,7 +375,7 @@ export function AppShell({
       {/* Floating macOS-style Bottom Dock */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-40 mb-[env(safe-area-inset-bottom)] max-w-[calc(100vw-1.25rem)] rounded-2xl bg-[#0f1324]/75 border border-white/15 shadow-[0_12px_32px_rgba(0,0,0,0.55),0_0_16px_rgba(99,102,241,0.18)] backdrop-blur-md px-2 py-1.5"
+        className="zx-floating-dock md:hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-40 mb-[env(safe-area-inset-bottom)] max-w-[calc(100vw-1.25rem)] rounded-2xl bg-[#0f1324]/75 border border-white/15 shadow-[0_12px_32px_rgba(0,0,0,0.55),0_0_16px_rgba(99,102,241,0.18)] backdrop-blur-md px-2 py-1.5 transition-opacity duration-150"
       >
         <div className="flex items-center justify-center gap-1 sm:gap-1.5">
           {navItems.map((item) => {

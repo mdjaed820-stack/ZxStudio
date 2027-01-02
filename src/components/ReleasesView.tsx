@@ -1098,7 +1098,7 @@ export function ReleasesView({
       {/* Admin-Only Modal: Publish New Release */}
       {embedded && showPublishModal && (
         <div
-          className="awd-backdrop-enter fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="awd-backdrop-enter fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="publish-release-title"
@@ -1234,7 +1234,7 @@ export function ReleasesView({
       {/* Admin-Only Modal: Edit Release */}
       {embedded && editingRelease && (
         <div
-          className="awd-backdrop-enter fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="awd-backdrop-enter fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="edit-release-title"
@@ -1358,7 +1358,7 @@ export function ReleasesView({
       {/* Admin-Only Modal: Delete Release Confirmation */}
       {embedded && deleteReleaseTarget && (
         <div
-          className="awd-backdrop-enter fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="awd-backdrop-enter fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-release-title"

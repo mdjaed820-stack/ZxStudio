@@ -41,7 +41,7 @@ export function SupportWidgetModal({
           onClick={onOpen}
           aria-label={t('nav.support', 'Support')}
           title={t('nav.support', 'Support')}
-          className="fixed bottom-24 right-4 mb-[env(safe-area-inset-bottom)] md:bottom-6 md:right-6 md:mb-0 z-40 p-2.5 sm:h-10 sm:px-3.5 sm:py-0 rounded-full bg-[#0f1324]/85 hover:bg-indigo-600/95 border border-indigo-400/35 text-slate-100 hover:text-white shadow-[0_10px_28px_rgba(0,0,0,0.55),0_0_16px_rgba(99,102,241,0.22)] backdrop-blur-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-all duration-200 hover:-translate-y-0.5 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+          className="zx-floating-support fixed bottom-24 right-4 mb-[env(safe-area-inset-bottom)] md:bottom-6 md:right-6 md:mb-0 z-40 p-2.5 sm:h-10 sm:px-3.5 sm:py-0 rounded-full bg-[#0f1324]/85 hover:bg-indigo-600/95 border border-indigo-400/35 text-slate-100 hover:text-white shadow-[0_10px_28px_rgba(0,0,0,0.55),0_0_16px_rgba(99,102,241,0.22)] backdrop-blur-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-all duration-200 hover:-translate-y-0.5 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
         >
           <Headphones className="h-4 w-4 text-indigo-300 shrink-0" aria-hidden="true" />
           <span className="hidden sm:inline">{t('nav.support', 'Support')}</span>
@@ -51,7 +51,7 @@ export function SupportWidgetModal({
       {/* Support Channels Modal */}
       {open && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="support-modal-title"
@@ -59,7 +59,7 @@ export function SupportWidgetModal({
             if (e.target === e.currentTarget) onClose();
           }}
         >
-          <div className="w-full sm:max-w-md awd-surface rounded-t-2xl sm:rounded-2xl overflow-hidden">
+          <div className="relative z-[110] w-full sm:max-w-md awd-surface rounded-t-2xl sm:rounded-2xl overflow-hidden max-h-[90dvh] flex flex-col">
             <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="h-9 w-9 rounded-xl bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center text-indigo-300 shrink-0">

@@ -62,6 +62,18 @@ import {
   type TakaPulseWebhookPayload,
 } from '../lib/takapulse-api';
 import {
+  fetchAndValidateRemoteManifest,
+  generateExternalApiKey,
+  hasAnyRequiredApiScope,
+  hasRequiredApiScope,
+  mapExternalDemoStatus,
+  normalizeAdminApiScopes,
+  normalizeCouponCode,
+  parseStoredApiScopes,
+  validateOutgoingWebhookUrl,
+  validateTelegramChatId,
+} from '../lib/external-admin-api';
+import {
   buildAutoProductDetails,
   buildWorkersDevUrl,
   DEFAULT_MANAGED_ROOT_DOMAIN,
@@ -116,6 +128,18 @@ import {
   type PublicManagedDomainOption,
   type SubdomainDnsStatus,
   type TierName,
+  type AdminApiKeyRecord,
+  type AdminApiScope,
+  type CouponDiscountType,
+  type CouponRecord,
+  type DeploymentStatus,
+  type ExternalOrderActionType,
+  type ExternalUserRole,
+  type ExternalUserStatus,
+  type InstalledPluginRecord,
+  type OutgoingWebhookConfig,
+  type PluginManifestSchema,
+  type PurchaseForUserBillingMode,
 } from '../lib/types';
 
 type AppContext = Context<HonoAppEnv>;
@@ -560,6 +584,7 @@ async function ensureSchema(
            allow_production_build INTEGER NOT NULL DEFAULT 0 CHECK (allow_production_build IN (0, 1)),
            allow_custom_domain    INTEGER NOT NULL DEFAULT 0 CHECK (allow_custom_domain IN (0, 1)),
            allow_live_api         INTEGER NOT NULL DEFAULT 0 CHECK (allow_live_api IN (0, 1)),
+           wallet_balance         REAL NOT NULL DEFAULT 0,
            created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
            updated_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          )`
@@ -770,6 +795,68 @@ async function ensureSchema(
       )
       .run();
 
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS api_keys (
+           id           TEXT PRIMARY KEY,
+           name         TEXT NOT NULL,
+           key_hash     TEXT NOT NULL UNIQUE,
+           key_prefix   TEXT NOT NULL,
+           scopes       TEXT NOT NULL DEFAULT '["users:read","users:write","products:read","products:write","orders:read","orders:write","stats:read","coupons:read","coupons:write","demos:read","demos:write","plugins:read","plugins:write"]',
+           is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+           last_used_at TEXT,
+           created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS wallet_transactions (
+           id            TEXT PRIMARY KEY,
+           user_id       TEXT NOT NULL,
+           type          TEXT NOT NULL CHECK (type IN ('credit', 'debit')),
+           amount        REAL NOT NULL CHECK (amount > 0),
+           balance_after REAL NOT NULL,
+           reason        TEXT NOT NULL,
+           actor         TEXT NOT NULL DEFAULT 'admin_api',
+           created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           FOREIGN KEY (user_id) REFERENCES buyers(id) ON DELETE CASCADE
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS installed_plugins (
+           id            TEXT PRIMARY KEY,
+           name          TEXT NOT NULL,
+           version       TEXT NOT NULL,
+           source_url    TEXT NOT NULL UNIQUE,
+           manifest_json TEXT NOT NULL,
+           is_enabled    INTEGER NOT NULL DEFAULT 1 CHECK (is_enabled IN (0, 1)),
+           installed_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS coupons (
+           id             TEXT PRIMARY KEY,
+           code           TEXT NOT NULL UNIQUE,
+           discount_type  TEXT NOT NULL CHECK (discount_type IN ('percent', 'fixed')),
+           discount_value REAL NOT NULL CHECK (discount_value > 0),
+           max_uses       INTEGER,
+           used_count     INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+           is_active      INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+           expires_at     TEXT,
+           created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
     // 2. Safely add any missing columns to pre-existing tables (never drops or overwrites data)
     const alterStatements = [
       // cf_accounts
@@ -790,6 +877,7 @@ async function ensureSchema(
       `ALTER TABLE catalog_projects ADD COLUMN features_json TEXT NOT NULL DEFAULT '[]'`,
       `ALTER TABLE catalog_projects ADD COLUMN release_notes_json TEXT NOT NULL DEFAULT '[]'`,
       `ALTER TABLE catalog_projects ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE catalog_projects ADD COLUMN maintenance_mode INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE catalog_projects ADD COLUMN updated_at TEXT`,
       // releases
       `ALTER TABLE releases ADD COLUMN title TEXT NOT NULL DEFAULT ''`,
@@ -809,6 +897,8 @@ async function ensureSchema(
       `ALTER TABLE buyers ADD COLUMN allow_production_build INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE buyers ADD COLUMN allow_custom_domain INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE buyers ADD COLUMN allow_live_api INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE buyers ADD COLUMN wallet_balance REAL NOT NULL DEFAULT 0`,
+      `ALTER TABLE buyers ADD COLUMN api_role TEXT NOT NULL DEFAULT 'user'`,
       `ALTER TABLE buyers ADD COLUMN updated_at TEXT`,
       // deployments
       `ALTER TABLE deployments ADD COLUMN domain_mode TEXT NOT NULL DEFAULT 'custom_domain'`,
@@ -911,6 +1001,11 @@ async function ensureSchema(
       `CREATE INDEX IF NOT EXISTS idx_managed_domains_active_flags ON managed_domains (is_active, allow_for_demo, allow_for_reseller)`,
       `CREATE INDEX IF NOT EXISTS idx_reseller_usage_dep_period ON reseller_usage_metrics (deployment_id, period_type, period_key)`,
       `CREATE INDEX IF NOT EXISTS idx_bot_intro_configs_updated ON bot_intro_configs (updated_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_api_keys_active_hash ON api_keys (is_active, key_hash)`,
+      `CREATE INDEX IF NOT EXISTS idx_wallet_tx_user_created ON wallet_transactions (user_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_installed_plugins_enabled ON installed_plugins (is_enabled, installed_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_coupons_code_active ON coupons (code, is_active)`,
+      `CREATE INDEX IF NOT EXISTS idx_coupons_expires ON coupons (is_active, expires_at)`,
     ];
 
     for (const sql of indexStatements) {
@@ -6211,6 +6306,19 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
       demo_prod_grant: isProdEnabledDemoGrant,
     }
   );
+
+  dispatchOutgoingAdminAlert(c, {
+    event: 'order.created',
+    title: 'New Order Placed',
+    message: `Order ${deploymentId} created for ${project.name} (${targetDomain}) — ${billedAmountBdt} BDT by ${user.email}.`,
+    details: {
+      order_id: deploymentId,
+      user_email: user.email,
+      product: project.name,
+      domain: targetDomain,
+      amount_bdt: billedAmountBdt,
+    },
+  });
 
   let finalStatus: string = 'awaiting_payment';
   let liveUrl: string | null = null;
@@ -13085,6 +13193,19 @@ app.post('/api/webhooks/takapulse', async (c: AppContext) => {
     return c.json({ error: alloc.error }, alloc.status);
   }
 
+  dispatchOutgoingAdminAlert(c, {
+    event: 'payment.verified',
+    title: 'Payment Verified (TakaPulse)',
+    message: `Order ${deployment.id} (${deployment.domain_normalized}) verified via ${method.toUpperCase()} (${trxId || invoiceId}). Status: ${alloc.status}.`,
+    details: {
+      order_id: deployment.id,
+      domain: deployment.domain_normalized,
+      method,
+      trx_id: trxId || invoiceId,
+      status: alloc.status,
+    },
+  });
+
   return c.json({
     ok: true,
     status: alloc.status,
@@ -13133,6 +13254,18 @@ app.post('/api/admin/deployments/:id/approve', verifyAdminAuth, async (c: AppCon
   if (!alloc.ok) {
     return c.json({ error: alloc.error }, alloc.status);
   }
+
+  dispatchOutgoingAdminAlert(c, {
+    event: 'payment.verified',
+    title: 'Payment Approved (Admin)',
+    message: `Order ${deployment.id} (${deployment.domain_normalized}) approved by ${admin.id}. Status: ${alloc.status}.`,
+    details: {
+      order_id: deployment.id,
+      domain: deployment.domain_normalized,
+      trx_id: deployment.payment_trx_id ?? '',
+      status: alloc.status,
+    },
+  });
 
   return c.json({
     ok: true,
@@ -14806,6 +14939,18 @@ async function handleDeployComplete(c: AppContext) {
         await writeLog(c, dep.id, 'error', 'dns', skipMsg);
       }
 
+      dispatchOutgoingAdminAlert(c, {
+        event: 'deployment.failed',
+        title: 'Deployment Failed',
+        message: `Deployment ${dep.id} (${dep.domain_normalized}) failed: ${resolvedError.slice(0, 220)}`,
+        details: {
+          order_id: dep.id,
+          domain: dep.domain_normalized,
+          error: resolvedError.slice(0, 240),
+          run_url: resolvedRunUrl ?? '',
+        },
+      });
+
       return c.json({ ok: true, status: 'failed', live_url: null, error: resolvedError });
     }
 
@@ -15672,6 +15817,2625 @@ async function runMaintenanceCron(env: HonoAppEnv['Bindings']): Promise<{
 
   return { cleanedZones, suspendedExpired, checkedSslCount, cleanedSubdomainRecords };
 }
+
+// ===========================================================================
+// EXTERNAL ADMIN & AUTOMATION API (/api/v1/admin/*) + ADMIN API KEYS & PLUGINS
+// ===========================================================================
+
+interface VerifiedExternalApiKey {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: AdminApiScope[];
+}
+
+async function authenticateExternalApiKey(
+  c: AppContext,
+  requiredScope?: AdminApiScope | readonly AdminApiScope[]
+): Promise<
+  | { ok: true; key: VerifiedExternalApiKey }
+  | { ok: false; status: 401 | 403; error: string }
+> {
+  c.header('Cache-Control', 'no-store');
+  const xKey = (c.req.header('X-Admin-API-Key') ?? '').trim();
+  const authHeader = (c.req.header('Authorization') ?? '').trim();
+  const bearerKey = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const rawKey = xKey || bearerKey;
+
+  if (!rawKey) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Unauthorized: provide X-Admin-API-Key or Authorization: Bearer <key>.',
+    };
+  }
+
+  await ensureSchema(c.env.MASTER_DB);
+  const providedHash = await sha256Hex(rawKey);
+  const row = await c.env.MASTER_DB.prepare(
+    `SELECT id, name, key_hash, key_prefix, scopes, is_active
+     FROM api_keys
+     WHERE key_hash = ?1
+     LIMIT 1`
+  )
+    .bind(providedHash)
+    .first<{
+      id: string;
+      name: string;
+      key_hash: string;
+      key_prefix: string;
+      scopes: string;
+      is_active: number;
+    }>();
+
+  if (!row || !timingSafeEqual(row.key_hash, providedHash)) {
+    return { ok: false, status: 401, error: 'Unauthorized: invalid API key.' };
+  }
+
+  if (row.is_active !== 1) {
+    return { ok: false, status: 403, error: 'Forbidden: API key has been revoked.' };
+  }
+
+  const scopes = parseStoredApiScopes(row.scopes);
+  if (requiredScope) {
+    const allowed = Array.isArray(requiredScope)
+      ? hasAnyRequiredApiScope(scopes, requiredScope)
+      : hasRequiredApiScope(scopes, requiredScope as AdminApiScope);
+    if (!allowed) {
+      const label = Array.isArray(requiredScope) ? requiredScope[0] : requiredScope;
+      return {
+        ok: false,
+        status: 403,
+        error: `Forbidden: API key is missing required scope "${label}".`,
+      };
+    }
+  }
+
+  // Update last_used_at non-blockingly
+  const touchPromise = c.env.MASTER_DB.prepare(
+    `UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2`
+  )
+    .bind(nowIso(), row.id)
+    .run()
+    .catch(() => {});
+  try {
+    c.executionCtx?.waitUntil(touchPromise);
+  } catch {
+    void touchPromise;
+  }
+
+  return {
+    ok: true,
+    key: {
+      id: row.id,
+      name: row.name,
+      key_prefix: row.key_prefix,
+      scopes,
+    },
+  };
+}
+
+function mapApiKeyRow(r: {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string;
+  is_active: number;
+  last_used_at: string | null;
+  created_at: string;
+}): AdminApiKeyRecord {
+  return {
+    id: r.id,
+    name: r.name,
+    key_prefix: r.key_prefix,
+    scopes: parseStoredApiScopes(r.scopes),
+    is_active: r.is_active === 1,
+    last_used_at: r.last_used_at ?? null,
+    created_at: r.created_at,
+  };
+}
+
+function mapPluginRow(r: {
+  id: string;
+  name: string;
+  version: string;
+  source_url: string;
+  manifest_json: string;
+  is_enabled: number;
+  installed_at: string;
+}): InstalledPluginRecord {
+  let manifest: PluginManifestSchema = { name: r.name, version: r.version };
+  try {
+    const parsed = JSON.parse(r.manifest_json) as PluginManifestSchema;
+    if (parsed && typeof parsed === 'object' && typeof parsed.name === 'string') {
+      manifest = parsed;
+    }
+  } catch {
+    // fallback to minimal safe summary
+  }
+  return {
+    id: r.id,
+    name: r.name,
+    version: r.version,
+    source_url: r.source_url,
+    manifest,
+    is_enabled: r.is_enabled === 1,
+    installed_at: r.installed_at,
+  };
+}
+
+async function installRemotePluginHelper(
+  c: AppContext,
+  rawUrl: string,
+  actor: string
+): Promise<
+  | { ok: true; plugin: InstalledPluginRecord; created: boolean }
+  | { ok: false; status: 400 | 422 | 502; error: string }
+> {
+  const fetched = await fetchAndValidateRemoteManifest(rawUrl);
+  if (!fetched.ok || !fetched.sourceUrl || !fetched.manifest) {
+    return {
+      ok: false,
+      status: fetched.error?.startsWith('Manifest fetch failed') ? 502 : 400,
+      error: fetched.error ?? 'Invalid plugin manifest URL.',
+    };
+  }
+
+  await ensureSchema(c.env.MASTER_DB);
+  const ts = nowIso();
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id FROM installed_plugins WHERE source_url = ?1 LIMIT 1`
+  )
+    .bind(fetched.sourceUrl)
+    .first<{ id: string }>();
+
+  const pluginId = existing?.id ?? newId('plg');
+  const manifestJson = JSON.stringify(fetched.manifest);
+
+  if (existing) {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE installed_plugins
+       SET name = ?1, version = ?2, manifest_json = ?3, is_enabled = 1, installed_at = ?4
+       WHERE id = ?5`
+    )
+      .bind(fetched.manifest.name, fetched.manifest.version, manifestJson, ts, pluginId)
+      .run();
+  } else {
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO installed_plugins (id, name, version, source_url, manifest_json, is_enabled, installed_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)`
+    )
+      .bind(pluginId, fetched.manifest.name, fetched.manifest.version, fetched.sourceUrl, manifestJson, ts)
+      .run();
+  }
+
+  await writeAdminAuditLog(c, {
+    actor,
+    action: existing ? 'plugin_updated' : 'plugin_installed',
+    targetType: 'plugin',
+    targetId: pluginId,
+    targetLabel: `${fetched.manifest.name}@${fetched.manifest.version}`,
+    level: 'success',
+    message: `${existing ? 'Updated' : 'Installed'} remote plugin/template "${fetched.manifest.name}" v${fetched.manifest.version} from ${fetched.sourceUrl}.`,
+    meta: { source_url: fetched.sourceUrl, version: fetched.manifest.version },
+  });
+
+  return {
+    ok: true,
+    created: !existing,
+    plugin: {
+      id: pluginId,
+      name: fetched.manifest.name,
+      version: fetched.manifest.version,
+      source_url: fetched.sourceUrl,
+      manifest: fetched.manifest,
+      is_enabled: true,
+      installed_at: ts,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Admin Panel Management Routes (Session-Protected: /api/admin/api-keys* & /api/admin/plugins*)
+// ---------------------------------------------------------------------------
+
+app.get('/api/admin/api-keys', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT id, name, key_prefix, scopes, is_active, last_used_at, created_at
+     FROM api_keys
+     ORDER BY is_active DESC, created_at DESC`
+  ).all<{
+    id: string;
+    name: string;
+    key_prefix: string;
+    scopes: string;
+    is_active: number;
+    last_used_at: string | null;
+    created_at: string;
+  }>();
+  return c.json({ ok: true, api_keys: rows.results.map(mapApiKeyRow) });
+});
+
+app.post('/api/admin/api-keys', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    name?: string;
+    scopes?: unknown;
+  };
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+  if (name.length < 2) {
+    return c.json({ error: 'Provide an API key name (2–80 characters).' }, 400);
+  }
+  const scopes = normalizeAdminApiScopes(body.scopes);
+  const { rawKey, keyPrefix } = generateExternalApiKey();
+  const keyHash = await sha256Hex(rawKey);
+  const id = newId('ak');
+  const ts = nowIso();
+
+  await c.env.MASTER_DB.prepare(
+    `INSERT INTO api_keys (id, name, key_hash, key_prefix, scopes, is_active, last_used_at, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL, ?6)`
+  )
+    .bind(id, name, keyHash, keyPrefix, JSON.stringify(scopes), ts)
+    .run();
+
+  await writeAdminAuditLog(c, {
+    actor: 'admin',
+    action: 'api_key_created',
+    targetType: 'api_key',
+    targetId: id,
+    targetLabel: `${name} (${keyPrefix})`,
+    level: 'success',
+    message: `Created External Admin API key "${name}" (${keyPrefix}) with scopes: ${scopes.join(', ')}.`,
+    meta: { scopes },
+  });
+
+  return c.json(
+    {
+      ok: true,
+      raw_key: rawKey,
+      api_key: {
+        id,
+        name,
+        key_prefix: keyPrefix,
+        scopes,
+        is_active: true,
+        last_used_at: null,
+        created_at: ts,
+      } satisfies AdminApiKeyRecord,
+    },
+    201
+  );
+});
+
+app.post('/api/admin/api-keys/:id/revoke', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const id = c.req.param('id').trim();
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, name, key_prefix FROM api_keys WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{ id: string; name: string; key_prefix: string }>();
+  if (!existing) {
+    return c.json({ error: 'API key not found.' }, 404);
+  }
+  await c.env.MASTER_DB.prepare(`UPDATE api_keys SET is_active = 0 WHERE id = ?1`)
+    .bind(id)
+    .run();
+
+  await writeAdminAuditLog(c, {
+    actor: 'admin',
+    action: 'api_key_revoked',
+    targetType: 'api_key',
+    targetId: id,
+    targetLabel: `${existing.name} (${existing.key_prefix})`,
+    level: 'warn',
+    message: `Revoked External Admin API key "${existing.name}" (${existing.key_prefix}).`,
+  });
+
+  return c.json({ ok: true, id, is_active: false });
+});
+
+app.delete('/api/admin/api-keys/:id', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const id = c.req.param('id').trim();
+  const res = await c.env.MASTER_DB.prepare(`DELETE FROM api_keys WHERE id = ?1`).bind(id).run();
+  if (!res.meta?.changes) {
+    return c.json({ error: 'API key not found.' }, 404);
+  }
+  return c.json({ ok: true, id, deleted: true });
+});
+
+app.get('/api/admin/plugins', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT id, name, version, source_url, manifest_json, is_enabled, installed_at
+     FROM installed_plugins
+     ORDER BY installed_at DESC`
+  ).all<{
+    id: string;
+    name: string;
+    version: string;
+    source_url: string;
+    manifest_json: string;
+    is_enabled: number;
+    installed_at: string;
+  }>();
+  return c.json({ ok: true, plugins: rows.results.map(mapPluginRow) });
+});
+
+app.post('/api/admin/plugins/install', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const body = (await c.req.json().catch(() => ({}))) as { url?: string };
+  const result = await installRemotePluginHelper(c, typeof body.url === 'string' ? body.url : '', 'admin');
+  if (!result.ok) {
+    return c.json({ ok: false, error: result.error }, result.status);
+  }
+  return c.json({ ok: true, plugin: result.plugin }, result.created ? 201 : 200);
+});
+
+app.patch('/api/admin/plugins/:id', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const id = c.req.param('id').trim();
+  const body = (await c.req.json().catch(() => ({}))) as { is_enabled?: boolean };
+  if (typeof body.is_enabled !== 'boolean') {
+    return c.json({ error: 'is_enabled boolean is required.' }, 400);
+  }
+  const res = await c.env.MASTER_DB.prepare(
+    `UPDATE installed_plugins SET is_enabled = ?1 WHERE id = ?2`
+  )
+    .bind(body.is_enabled ? 1 : 0, id)
+    .run();
+  if (!res.meta?.changes) {
+    return c.json({ error: 'Plugin not found.' }, 404);
+  }
+  return c.json({ ok: true, id, is_enabled: body.is_enabled });
+});
+
+app.delete('/api/admin/plugins/:id', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const id = c.req.param('id').trim();
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, name, version FROM installed_plugins WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{ id: string; name: string; version: string }>();
+  if (!existing) {
+    return c.json({ error: 'Plugin not found.' }, 404);
+  }
+  await c.env.MASTER_DB.prepare(`DELETE FROM installed_plugins WHERE id = ?1`).bind(id).run();
+  await writeAdminAuditLog(c, {
+    actor: 'admin',
+    action: 'plugin_uninstalled',
+    targetType: 'plugin',
+    targetId: id,
+    targetLabel: `${existing.name}@${existing.version}`,
+    level: 'info',
+    message: `Uninstalled plugin/template "${existing.name}" v${existing.version}.`,
+  });
+  return c.json({ ok: true, id, uninstalled: true });
+});
+
+// ---------------------------------------------------------------------------
+// Outgoing Telegram Webhook Alerts & Coupons (Helpers + Admin Panel Routes)
+// ---------------------------------------------------------------------------
+
+type OutgoingAlertEventType =
+  | 'order.created'
+  | 'payment.verified'
+  | 'deployment.failed'
+  | 'test.ping';
+
+interface OutgoingAdminAlertPayload {
+  event: OutgoingAlertEventType;
+  title: string;
+  message: string;
+  details?: Record<string, string | number | boolean | null>;
+}
+
+async function readOutgoingWebhookConfig(
+  db: HonoAppEnv['Bindings']['MASTER_DB']
+): Promise<OutgoingWebhookConfig> {
+  const settingsMap = await readSettingsMap(db);
+  return {
+    enabled: settingsMap.alert_webhooks_enabled !== 'false',
+    telegram_webhook_url: (settingsMap.alert_webhook_url ?? '').trim(),
+    telegram_bot_token_configured: Boolean(settingsMap.alert_telegram_bot_token_enc?.trim()),
+    telegram_bot_token_hint: settingsMap.alert_telegram_bot_token_hint?.trim() || null,
+    admin_chat_id: (settingsMap.alert_telegram_chat_id ?? '').trim(),
+  };
+}
+
+async function sendOutgoingAdminAlertNow(
+  env: HonoAppEnv['Bindings'],
+  alert: OutgoingAdminAlertPayload,
+  forceWhenDisabled = false
+): Promise<{ ok: boolean; channels_sent: string[]; errors: string[] }> {
+  const channelsSent: string[] = [];
+  const errors: string[] = [];
+  try {
+    const settingsMap = await readSettingsMap(env.MASTER_DB);
+    const enabled = settingsMap.alert_webhooks_enabled !== 'false';
+    if (!enabled && !forceWhenDisabled) {
+      return { ok: true, channels_sent: [], errors: [] };
+    }
+
+    const webhookUrlRaw = (settingsMap.alert_webhook_url ?? '').trim();
+    const botTokenEnc = (settingsMap.alert_telegram_bot_token_enc ?? '').trim();
+    const chatId = (settingsMap.alert_telegram_chat_id ?? '').trim();
+    const ts = nowIso();
+
+    const tasks: Array<Promise<void>> = [];
+
+    // Channel 1: Direct Telegram Bot API (bot_token + admin_chat_id)
+    if (botTokenEnc && chatId) {
+      tasks.push(
+        (async () => {
+          try {
+            const encSecret = await resolveEncryptionSecret(env);
+            const rawBotToken = (await decryptToken(botTokenEnc, encSecret)).trim();
+            if (!rawBotToken) return;
+
+            const icon =
+              alert.event === 'deployment.failed'
+                ? '🚨'
+                : alert.event === 'payment.verified'
+                  ? '✅'
+                  : alert.event === 'test.ping'
+                    ? '🔔'
+                    : '🛒';
+            const lines = [
+              `${icon} ${alert.title}`,
+              alert.message,
+              `Event: ${alert.event}`,
+              `Time: ${ts}`,
+            ];
+            const res = await fetch(`https://api.telegram.org/bot${rawBotToken}/sendMessage`, {
+              method: 'POST',
+              redirect: 'manual',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: chatId,
+                text: lines.join('\n'),
+                disable_web_page_preview: true,
+              }),
+              signal: AbortSignal.timeout(4000),
+            });
+            if (res.ok) {
+              channelsSent.push('telegram_bot');
+            } else {
+              errors.push(`Telegram API HTTP ${res.status}`);
+            }
+          } catch (err) {
+            errors.push(err instanceof Error ? err.message : 'Telegram alert dispatch failed');
+          }
+        })()
+      );
+    }
+
+    // Channel 2: Custom HTTPS Outgoing Webhook URL
+    if (webhookUrlRaw) {
+      const urlCheck = validateOutgoingWebhookUrl(webhookUrlRaw);
+      if (urlCheck.valid && urlCheck.normalizedUrl) {
+        const targetUrl = urlCheck.normalizedUrl;
+        tasks.push(
+          (async () => {
+            try {
+              const res = await fetch(targetUrl, {
+                method: 'POST',
+                redirect: 'manual',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'User-Agent': 'ZxStudio-AlertWebhook/1.0',
+                  'X-ZxStudio-Event': alert.event,
+                },
+                body: JSON.stringify({
+                  event: alert.event,
+                  title: alert.title,
+                  message: alert.message,
+                  details: alert.details ?? {},
+                  timestamp: ts,
+                }),
+                signal: AbortSignal.timeout(4000),
+              });
+              if (res.ok) {
+                channelsSent.push('webhook_url');
+              } else {
+                errors.push(`Webhook HTTP ${res.status}`);
+              }
+            } catch (err) {
+              errors.push(err instanceof Error ? err.message : 'Webhook POST failed');
+            }
+          })()
+        );
+      }
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+    return { ok: errors.length === 0, channels_sent: channelsSent, errors };
+  } catch (err) {
+    return {
+      ok: false,
+      channels_sent: channelsSent,
+      errors: [err instanceof Error ? err.message : 'Outgoing alert error'],
+    };
+  }
+}
+
+function dispatchOutgoingAdminAlert(c: AppContext, alert: OutgoingAdminAlertPayload): void {
+  const job = sendOutgoingAdminAlertNow(c.env, alert, false).catch(() => {});
+  try {
+    c.executionCtx?.waitUntil(job);
+  } catch {
+    void job;
+  }
+}
+
+function mapExternalUserRole(dbRole: string | null | undefined, apiRole: string | null | undefined): ExternalUserRole {
+  if (dbRole === 'admin' || apiRole === 'admin') return 'admin';
+  if (apiRole === 'reseller') return 'reseller';
+  return 'user';
+}
+
+function mapCouponRow(r: {
+  id: string;
+  code: string;
+  discount_type: string;
+  discount_value: number;
+  max_uses: number | null;
+  used_count: number;
+  is_active: number;
+  expires_at: string | null;
+  created_at: string;
+  updated_at?: string;
+}): CouponRecord {
+  return {
+    id: r.id,
+    code: r.code,
+    discount_type: r.discount_type === 'percent' ? 'percent' : 'fixed',
+    discount_value: Number(r.discount_value ?? 0),
+    max_uses: r.max_uses === null || r.max_uses === undefined ? null : Number(r.max_uses),
+    used_count: Number(r.used_count ?? 0),
+    is_active: r.is_active === 1,
+    expires_at: r.expires_at ?? null,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+async function upsertCouponHelper(
+  c: AppContext,
+  body: {
+    code?: unknown;
+    discount_type?: unknown;
+    discount_value?: unknown;
+    max_uses?: unknown;
+    is_active?: unknown;
+    expires_at?: unknown;
+  },
+  actor: string
+): Promise<
+  | { ok: true; coupon: CouponRecord; created: boolean }
+  | { ok: false; status: 400; error: string }
+> {
+  const codeCheck = normalizeCouponCode(typeof body.code === 'string' ? body.code : '');
+  if (!codeCheck.valid) {
+    return { ok: false, status: 400, error: codeCheck.error ?? 'Invalid coupon code.' };
+  }
+
+  const discountType: CouponDiscountType | null =
+    body.discount_type === 'percent' || body.discount_type === 'fixed'
+      ? body.discount_type
+      : null;
+  if (!discountType) {
+    return { ok: false, status: 400, error: 'discount_type must be "percent" or "fixed".' };
+  }
+
+  const rawVal =
+    typeof body.discount_value === 'number' ? body.discount_value : Number(body.discount_value);
+  if (!Number.isFinite(rawVal) || rawVal <= 0) {
+    return { ok: false, status: 400, error: 'discount_value must be a positive number.' };
+  }
+  if (discountType === 'percent' && rawVal > 100) {
+    return { ok: false, status: 400, error: 'Percentage discount cannot exceed 100.' };
+  }
+  const discountValue = Math.round(rawVal * 100) / 100;
+
+  let maxUses: number | null = null;
+  if (body.max_uses !== undefined && body.max_uses !== null && body.max_uses !== '') {
+    const parsedMax = typeof body.max_uses === 'number' ? body.max_uses : Number(body.max_uses);
+    if (!Number.isFinite(parsedMax) || parsedMax < 1 || !Number.isInteger(parsedMax)) {
+      return { ok: false, status: 400, error: 'max_uses must be a positive integer or null.' };
+    }
+    maxUses = parsedMax;
+  }
+
+  const isActive = body.is_active === undefined ? true : Boolean(body.is_active);
+
+  let expiresAt: string | null = null;
+  if (body.expires_at !== undefined && body.expires_at !== null && body.expires_at !== '') {
+    if (typeof body.expires_at !== 'string' || Number.isNaN(Date.parse(body.expires_at))) {
+      return { ok: false, status: 400, error: 'expires_at must be a valid ISO timestamp or null.' };
+    }
+    expiresAt = new Date(body.expires_at).toISOString();
+  }
+
+  await ensureSchema(c.env.MASTER_DB);
+  const ts = nowIso();
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, used_count, created_at FROM coupons WHERE code = ?1 LIMIT 1`
+  )
+    .bind(codeCheck.code)
+    .first<{ id: string; used_count: number; created_at: string }>();
+
+  const couponId = existing?.id ?? newId('cpn');
+  const usedCount = Number(existing?.used_count ?? 0);
+  const createdAt = existing?.created_at ?? ts;
+
+  if (existing) {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE coupons
+       SET discount_type = ?1, discount_value = ?2, max_uses = ?3, is_active = ?4, expires_at = ?5, updated_at = ?6
+       WHERE id = ?7`
+    )
+      .bind(discountType, discountValue, maxUses, isActive ? 1 : 0, expiresAt, ts, couponId)
+      .run();
+  } else {
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO coupons (id, code, discount_type, discount_value, max_uses, used_count, is_active, expires_at, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?8)`
+    )
+      .bind(couponId, codeCheck.code, discountType, discountValue, maxUses, isActive ? 1 : 0, expiresAt, ts)
+      .run();
+  }
+
+  await writeAdminAuditLog(c, {
+    actor,
+    action: existing ? 'coupon_updated' : 'coupon_created',
+    targetType: 'coupon',
+    targetId: couponId,
+    targetLabel: codeCheck.code,
+    level: 'success',
+    message: `${existing ? 'Updated' : 'Created'} coupon "${codeCheck.code}" (${discountType === 'percent' ? `${discountValue}%` : `${discountValue} BDT`}).`,
+    meta: { discount_type: discountType, discount_value: discountValue, max_uses: maxUses, is_active: isActive },
+  });
+
+  return {
+    ok: true,
+    created: !existing,
+    coupon: {
+      id: couponId,
+      code: codeCheck.code,
+      discount_type: discountType,
+      discount_value: discountValue,
+      max_uses: maxUses,
+      used_count: usedCount,
+      is_active: isActive,
+      expires_at: expiresAt,
+      created_at: createdAt,
+      updated_at: ts,
+    },
+  };
+}
+
+// Session-protected Admin UI routes for Outgoing Telegram Webhook Alerts
+app.get('/api/admin/webhooks', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const config = await readOutgoingWebhookConfig(c.env.MASTER_DB);
+  return c.json({ ok: true, config });
+});
+
+app.put('/api/admin/webhooks', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    enabled?: unknown;
+    telegram_webhook_url?: unknown;
+    telegram_bot_token?: unknown;
+    clear_bot_token?: unknown;
+    admin_chat_id?: unknown;
+  };
+
+  if (body.telegram_webhook_url !== undefined) {
+    const rawUrl = typeof body.telegram_webhook_url === 'string' ? body.telegram_webhook_url : '';
+    const check = validateOutgoingWebhookUrl(rawUrl);
+    if (!check.valid) {
+      return c.json({ ok: false, error: check.error ?? 'Invalid webhook URL.' }, 400);
+    }
+    await upsertSetting(c.env.MASTER_DB, 'alert_webhook_url', check.normalizedUrl ?? '');
+  }
+
+  if (body.admin_chat_id !== undefined) {
+    const rawChat = typeof body.admin_chat_id === 'string' ? body.admin_chat_id : '';
+    const chatCheck = validateTelegramChatId(rawChat);
+    if (!chatCheck.valid) {
+      return c.json({ ok: false, error: chatCheck.error ?? 'Invalid Telegram chat ID.' }, 400);
+    }
+    await upsertSetting(c.env.MASTER_DB, 'alert_telegram_chat_id', chatCheck.chatId);
+  }
+
+  if (body.enabled !== undefined) {
+    await upsertSetting(c.env.MASTER_DB, 'alert_webhooks_enabled', body.enabled ? 'true' : 'false');
+  }
+
+  if (body.clear_bot_token === true) {
+    await upsertSetting(c.env.MASTER_DB, 'alert_telegram_bot_token_enc', '');
+    await upsertSetting(c.env.MASTER_DB, 'alert_telegram_bot_token_hint', '');
+  } else if (typeof body.telegram_bot_token === 'string' && body.telegram_bot_token.trim().length > 0) {
+    const rawTok = body.telegram_bot_token.trim();
+    if (rawTok.length < 20 || rawTok.length > 160 || !rawTok.includes(':')) {
+      return c.json({ ok: false, error: 'Provide a valid Telegram Bot API token (format: 123456:ABC...).' }, 400);
+    }
+    const encSecret = await resolveEncryptionSecret(c.env);
+    const enc = await encryptToken(rawTok, encSecret);
+    const hint = getTokenHint(rawTok);
+    await upsertSetting(c.env.MASTER_DB, 'alert_telegram_bot_token_enc', enc);
+    await upsertSetting(c.env.MASTER_DB, 'alert_telegram_bot_token_hint', hint);
+  }
+
+  await writeAdminAuditLog(c, {
+    actor: 'admin',
+    action: 'webhooks_updated',
+    targetType: 'settings',
+    targetId: 'outgoing_webhooks',
+    targetLabel: 'Outgoing Alert Webhooks',
+    level: 'success',
+    message: 'Updated outgoing Telegram / webhook alert configuration.',
+  });
+
+  const config = await readOutgoingWebhookConfig(c.env.MASTER_DB);
+  return c.json({ ok: true, config });
+});
+
+app.post('/api/admin/webhooks/test', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const result = await sendOutgoingAdminAlertNow(
+    c.env,
+    {
+      event: 'test.ping',
+      title: 'ZxStudio Alert Test',
+      message: 'Outgoing Telegram & webhook notifications are connected and working cleanly.',
+      details: { source: 'admin_panel' },
+    },
+    true
+  );
+  if (result.channels_sent.length === 0) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          result.errors[0] ||
+          'No active webhook URL or Telegram Bot Token + Chat ID configured yet.',
+        channels_sent: [],
+      },
+      400
+    );
+  }
+  return c.json({
+    ok: result.ok,
+    channels_sent: result.channels_sent,
+    errors: result.errors,
+  });
+});
+
+// Session-protected Admin UI routes for Coupons
+app.get('/api/admin/coupons', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT id, code, discount_type, discount_value, max_uses, used_count, is_active, expires_at, created_at, updated_at
+     FROM coupons
+     ORDER BY is_active DESC, created_at DESC`
+  ).all<{
+    id: string;
+    code: string;
+    discount_type: string;
+    discount_value: number;
+    max_uses: number | null;
+    used_count: number;
+    is_active: number;
+    expires_at: string | null;
+    created_at: string;
+    updated_at: string;
+  }>();
+  return c.json({ ok: true, coupons: rows.results.map(mapCouponRow) });
+});
+
+app.post('/api/admin/coupons', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const res = await upsertCouponHelper(c, body, 'admin');
+  if (!res.ok) return c.json({ ok: false, error: res.error }, res.status);
+  return c.json({ ok: true, coupon: res.coupon }, res.created ? 201 : 200);
+});
+
+app.delete('/api/admin/coupons/:id', verifyAdminAuth, async (c: AppContext) => {
+  c.header('Cache-Control', 'no-store');
+  await ensureSchema(c.env.MASTER_DB);
+  const id = c.req.param('id').trim();
+  const res = await c.env.MASTER_DB.prepare(`DELETE FROM coupons WHERE id = ?1 OR code = ?2`)
+    .bind(id, id.toUpperCase())
+    .run();
+  if (!res.meta?.changes) {
+    return c.json({ ok: false, error: 'Coupon not found.' }, 404);
+  }
+  return c.json({ ok: true, id, deleted: true });
+});
+
+// ---------------------------------------------------------------------------
+// External Bot / Script Automation API: /api/v1/admin/* (X-Admin-API-Key / Bearer)
+// ---------------------------------------------------------------------------
+
+// GET /api/v1/admin/users?search=&limit=50&offset=0
+app.get('/api/v1/admin/users', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'users:read');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const search = (c.req.query('search') ?? '').trim().toLowerCase().slice(0, 120);
+  const rawLimit = Number(c.req.query('limit') ?? 50);
+  const rawOffset = Number(c.req.query('offset') ?? 0);
+  const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+
+  const whereClause = search ? `WHERE LOWER(email) LIKE ?1 OR LOWER(full_name) LIKE ?1` : '';
+  const searchPattern = `%${search}%`;
+
+  const listQuery = search
+    ? c.env.MASTER_DB.prepare(
+        `SELECT id, email, full_name, role, COALESCE(api_role, 'user') AS api_role,
+                COALESCE(wallet_balance, 0) AS wallet_balance,
+                is_active, account_mode, allow_production_build, created_at
+         FROM buyers
+         ${whereClause}
+         ORDER BY created_at DESC
+         LIMIT ?2 OFFSET ?3`
+      ).bind(searchPattern, limit, offset)
+    : c.env.MASTER_DB.prepare(
+        `SELECT id, email, full_name, role, COALESCE(api_role, 'user') AS api_role,
+                COALESCE(wallet_balance, 0) AS wallet_balance,
+                is_active, account_mode, allow_production_build, created_at
+         FROM buyers
+         ORDER BY created_at DESC
+         LIMIT ?1 OFFSET ?2`
+      ).bind(limit, offset);
+
+  const countQuery = search
+    ? c.env.MASTER_DB.prepare(`SELECT COUNT(*) AS cnt FROM buyers ${whereClause}`).bind(searchPattern)
+    : c.env.MASTER_DB.prepare(`SELECT COUNT(*) AS cnt FROM buyers`);
+
+  const [rows, totalRow] = await Promise.all([
+    listQuery.all<{
+      id: string;
+      email: string;
+      full_name: string;
+      role: string;
+      api_role: string;
+      wallet_balance: number;
+      is_active: number;
+      account_mode: string;
+      allow_production_build: number;
+      created_at: string;
+    }>(),
+    countQuery.first<{ cnt: number }>(),
+  ]);
+
+  return c.json({
+    ok: true,
+    total: Number(totalRow?.cnt ?? 0),
+    limit,
+    offset,
+    users: rows.results.map((u) => ({
+      id: u.id,
+      email: u.email,
+      name: u.full_name,
+      role: mapExternalUserRole(u.role, u.api_role),
+      wallet_balance: Number(u.wallet_balance ?? 0),
+      status: (u.is_active === 1 ? 'active' : 'banned') as ExternalUserStatus,
+      account_mode: normalizeAccountMode(u.account_mode),
+      allow_production_build: u.allow_production_build === 1,
+      created_at: u.created_at,
+    })),
+  });
+});
+
+// POST /api/v1/admin/users/login — Verify user credentials & issue scoped session token
+app.post('/api/v1/admin/users/login', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'users:read');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    email?: string;
+    password?: string;
+  };
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!email || !password) {
+    return c.json({ ok: false, error: 'Both email and password are required.' }, 400);
+  }
+
+  const buyer = await c.env.MASTER_DB.prepare(
+    `SELECT id, email, full_name, role, password_hash, is_active,
+            COALESCE(wallet_balance, 0) AS wallet_balance, account_mode, created_at
+     FROM buyers
+     WHERE LOWER(email) = ?1
+     LIMIT 1`
+  )
+    .bind(email)
+    .first<{
+      id: string;
+      email: string;
+      full_name: string;
+      role: string;
+      password_hash: string;
+      is_active: number;
+      wallet_balance: number;
+      account_mode: string;
+      created_at: string;
+    }>();
+
+  if (!buyer || !buyer.password_hash) {
+    return c.json({ ok: false, error: 'Invalid email or password.' }, 401);
+  }
+  if (buyer.is_active !== 1) {
+    return c.json({ ok: false, error: 'User account is suspended.' }, 403);
+  }
+
+  const verified = await verifyPasswordSafe(password, buyer.password_hash);
+  if (!verified) {
+    return c.json({ ok: false, error: 'Invalid email or password.' }, 401);
+  }
+
+  const signingSecret = await resolveSessionSigningSecret(c.env);
+  const role: 'buyer' | 'admin' = buyer.role === 'admin' ? 'admin' : 'buyer';
+  const sessionToken = await createBuyerSessionToken(
+    { id: buyer.id, email: buyer.email, role },
+    signingSecret
+  );
+
+  return c.json({
+    ok: true,
+    session_token: sessionToken,
+    token_type: 'Bearer',
+    expires_in: 604800,
+    user: {
+      id: buyer.id,
+      email: buyer.email,
+      name: buyer.full_name,
+      role,
+      wallet_balance: Number(buyer.wallet_balance ?? 0),
+      status: 'active',
+      account_mode: normalizeAccountMode(buyer.account_mode),
+      created_at: buyer.created_at,
+    },
+  });
+});
+
+// POST /api/v1/admin/users/:id/balance — Atomic credit/debit + wallet_transactions audit
+app.post('/api/v1/admin/users/:id/balance', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'users:write');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const userId = c.req.param('id').trim();
+  const body = (await c.req.json().catch(() => ({}))) as {
+    amount?: unknown;
+    type?: unknown;
+    reason?: unknown;
+  };
+
+  const txType: 'credit' | 'debit' | null =
+    body.type === 'credit' || body.type === 'debit' ? body.type : null;
+  if (!txType) {
+    return c.json({ ok: false, error: 'type must be "credit" or "debit".' }, 400);
+  }
+
+  const rawAmount = typeof body.amount === 'number' ? body.amount : Number(body.amount);
+  if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 10_000_000) {
+    return c.json({ ok: false, error: 'amount must be a positive number up to 10,000,000.' }, 400);
+  }
+  const amount = Math.round(rawAmount * 100) / 100;
+  const reason =
+    typeof body.reason === 'string' && body.reason.trim().length > 0
+      ? body.reason.trim().slice(0, 240)
+      : `Admin API ${txType}`;
+
+  const ts = nowIso();
+  const actor = `api_key:${auth.key.id}`;
+
+  const updateRes =
+    txType === 'credit'
+      ? await c.env.MASTER_DB.prepare(
+          `UPDATE buyers
+           SET wallet_balance = ROUND(COALESCE(wallet_balance, 0) + ?1, 2),
+               updated_at = ?2
+           WHERE id = ?3`
+        )
+          .bind(amount, ts, userId)
+          .run()
+      : await c.env.MASTER_DB.prepare(
+          `UPDATE buyers
+           SET wallet_balance = ROUND(COALESCE(wallet_balance, 0) - ?1, 2),
+               updated_at = ?2
+           WHERE id = ?3 AND COALESCE(wallet_balance, 0) >= ?1`
+        )
+          .bind(amount, ts, userId)
+          .run();
+
+  if (!updateRes.meta?.changes) {
+    const existing = await c.env.MASTER_DB.prepare(
+      `SELECT id, COALESCE(wallet_balance, 0) AS wallet_balance FROM buyers WHERE id = ?1 LIMIT 1`
+    )
+      .bind(userId)
+      .first<{ id: string; wallet_balance: number }>();
+    if (!existing) {
+      return c.json({ ok: false, error: 'User not found.' }, 404);
+    }
+    return c.json(
+      {
+        ok: false,
+        error: 'Insufficient wallet balance for debit.',
+        current_balance: Number(existing.wallet_balance ?? 0),
+      },
+      409
+    );
+  }
+
+  const updated = await c.env.MASTER_DB.prepare(
+    `SELECT id, email, full_name, COALESCE(wallet_balance, 0) AS wallet_balance
+     FROM buyers WHERE id = ?1 LIMIT 1`
+  )
+    .bind(userId)
+    .first<{ id: string; email: string; full_name: string; wallet_balance: number }>();
+
+  const balanceAfter = Number(updated?.wallet_balance ?? 0);
+  const txId = newId('wtx');
+
+  await c.env.MASTER_DB.prepare(
+    `INSERT INTO wallet_transactions (id, user_id, type, amount, balance_after, reason, actor, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
+  )
+    .bind(txId, userId, txType, amount, balanceAfter, reason, actor, ts)
+    .run();
+
+  await writeAdminAuditLog(c, {
+    actor,
+    action: txType === 'credit' ? 'wallet_credit' : 'wallet_debit',
+    targetType: 'buyer',
+    targetId: userId,
+    targetLabel: updated?.email ?? userId,
+    level: 'success',
+    message: `External API ${txType}ed ${amount} (${reason}). Balance after: ${balanceAfter}.`,
+    meta: { tx_id: txId, amount, type: txType, balance_after: balanceAfter, api_key: auth.key.key_prefix },
+  });
+
+  return c.json({
+    ok: true,
+    transaction: {
+      id: txId,
+      user_id: userId,
+      type: txType,
+      amount,
+      balance_after: balanceAfter,
+      reason,
+      actor,
+      created_at: ts,
+    },
+    wallet_balance: balanceAfter,
+  });
+});
+
+// GET /api/v1/admin/products — List available websites, shops, and Telegram bots for external bots
+app.get('/api/v1/admin/products', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'products:read');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const onlyActive = c.req.query('active') === 'true' || c.req.query('active') === '1';
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT id, slug, name, tier_name, price_bdt, renewal_bdt, domain_mode, capacity_weight,
+            is_active, COALESCE(maintenance_mode, 0) AS maintenance_mode, demo_url, updated_at
+     FROM catalog_projects
+     ${onlyActive ? 'WHERE is_active = 1' : ''}
+     ORDER BY is_active DESC, capacity_weight DESC, price_bdt DESC`
+  ).all<{
+    id: string;
+    slug: string;
+    name: string;
+    tier_name: string;
+    price_bdt: number;
+    renewal_bdt: number;
+    domain_mode: string;
+    capacity_weight: number;
+    is_active: number;
+    maintenance_mode: number;
+    demo_url: string | null;
+    updated_at: string;
+  }>();
+
+  return c.json({
+    ok: true,
+    products: rows.results.map((p) => ({
+      id: p.id,
+      slug: p.slug,
+      name: p.name,
+      price: Number(p.price_bdt ?? 0),
+      renewal_price: Number(p.renewal_bdt ?? 0),
+      category: p.tier_name || 'Standard',
+      domain_mode: p.domain_mode === 'free_subdomain' ? 'free_subdomain' : 'custom_domain',
+      capacity_weight: Number(p.capacity_weight ?? 20),
+      is_active: p.is_active === 1,
+      maintenance_mode: p.maintenance_mode === 1,
+      demo_url: p.demo_url ?? null,
+    })),
+  });
+});
+
+// POST /api/v1/admin/orders/purchase-for-user — Purchase & optionally auto-deploy a website/bot for any user
+app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'orders:write');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    user_id?: unknown;
+    product_id?: unknown;
+    subdomain?: unknown;
+    custom_domain?: unknown;
+    billing_mode?: unknown;
+    note?: unknown;
+    auto_deploy?: unknown;
+  };
+
+  const userId = typeof body.user_id === 'string' ? body.user_id.trim() : '';
+  const productId = typeof body.product_id === 'string' ? body.product_id.trim() : '';
+  const billingMode: PurchaseForUserBillingMode | null =
+    body.billing_mode === 'deduct_wallet' ||
+    body.billing_mode === 'admin_comp' ||
+    body.billing_mode === 'mark_paid'
+      ? body.billing_mode
+      : null;
+
+  if (!userId || !productId) {
+    return c.json({ ok: false, error: 'user_id and product_id are required.' }, 400);
+  }
+  if (!billingMode) {
+    return c.json(
+      { ok: false, error: 'billing_mode must be "deduct_wallet", "admin_comp", or "mark_paid".' },
+      400
+    );
+  }
+
+  const autoDeploy = body.auto_deploy !== false;
+  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 280) : '';
+  const rawSubdomain = typeof body.subdomain === 'string' ? body.subdomain.trim() : '';
+  const rawCustomDomain = typeof body.custom_domain === 'string' ? body.custom_domain.trim() : '';
+
+  const [targetUser, product, protectedRoots, activePool] = await Promise.all([
+    c.env.MASTER_DB.prepare(
+      `SELECT id, email, full_name, is_active, COALESCE(wallet_balance, 0) AS wallet_balance
+       FROM buyers
+       WHERE id = ?1
+       LIMIT 1`
+    )
+      .bind(userId)
+      .first<{
+        id: string;
+        email: string;
+        full_name: string;
+        is_active: number;
+        wallet_balance: number;
+      }>(),
+    c.env.MASTER_DB.prepare(
+      `SELECT id, slug, name, capacity_weight, domain_mode, price_bdt, billing_days,
+              bundle_version, github_repo, github_workflow, github_ref, is_active
+       FROM catalog_projects
+       WHERE id = ?1 OR slug = ?1
+       LIMIT 1`
+    )
+      .bind(productId)
+      .first<{
+        id: string;
+        slug: string;
+        name: string;
+        capacity_weight: CapacityWeight;
+        domain_mode: DomainMode;
+        price_bdt: number;
+        billing_days: number;
+        bundle_version: string;
+        github_repo: string;
+        github_workflow: string;
+        github_ref: string;
+        is_active: number;
+      }>(),
+    getProtectedManagedRootNames(c.env),
+    pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null),
+  ]);
+
+  if (!targetUser) {
+    return c.json({ ok: false, error: 'Target user_id not found.' }, 404);
+  }
+  if (!product) {
+    return c.json({ ok: false, error: 'Target product_id not found.' }, 404);
+  }
+
+  const managedRoot = activePool?.domain_name || DEFAULT_MANAGED_ROOT_DOMAIN;
+  let assignedDomain = '';
+  let resolvedDomainMode: DomainMode = 'free_subdomain';
+
+  if (rawCustomDomain) {
+    const domCheck = normalizeDomain(rawCustomDomain);
+    if (!domCheck.valid) {
+      return c.json({ ok: false, error: domCheck.error ?? 'Invalid custom_domain.' }, 400);
+    }
+    const rootGuard = validateHostAgainstProtectedRoots(domCheck.normalized, protectedRoots);
+    if (!rootGuard.valid) {
+      return c.json({ ok: false, error: rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR }, 400);
+    }
+    assignedDomain = rootGuard.normalized;
+    resolvedDomainMode = 'custom_domain';
+  } else if (rawSubdomain) {
+    const stripped = rawSubdomain
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '')
+      .trim();
+    const candidate = stripped.includes('.')
+      ? stripped
+      : (() => {
+          const check = normalizeCustomSubdomainLabel(stripped);
+          return check.valid ? `${check.label}.${managedRoot}` : '';
+        })();
+    if (!candidate) {
+      return c.json({ ok: false, error: 'Invalid subdomain prefix.' }, 400);
+    }
+    const rootGuard = validateHostAgainstProtectedRoots(candidate, protectedRoots);
+    if (!rootGuard.valid) {
+      return c.json({ ok: false, error: rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR }, 400);
+    }
+    assignedDomain = rootGuard.normalized;
+    resolvedDomainMode = 'free_subdomain';
+  } else {
+    const randSuffix = generateSubdomainLabel(product.slug || 'site');
+    assignedDomain = `${randSuffix}.${managedRoot}`;
+    resolvedDomainMode = 'free_subdomain';
+  }
+
+  // Prevent duplicate active domain collision
+  const dupDomain = await c.env.MASTER_DB.prepare(
+    `SELECT id FROM deployments WHERE domain_normalized = ?1 LIMIT 1`
+  )
+    .bind(assignedDomain)
+    .first<{ id: string }>();
+  if (dupDomain) {
+    return c.json(
+      { ok: false, error: `Domain "${assignedDomain}" is already assigned to another order.` },
+      409
+    );
+  }
+
+  const ts = nowIso();
+  const actor = `api_key:${auth.key.id}`;
+  const orderId = newId('dep');
+  const r2Prefix = makeR2Prefix(orderId);
+  const priceBdt = Math.max(0, Math.round(Number(product.price_bdt ?? 0)));
+  const billedAmountBdt = billingMode === 'admin_comp' ? 0 : priceBdt;
+
+  let walletDeducted = false;
+  let walletBalanceAfter = Number(targetUser.wallet_balance ?? 0);
+  let walletTxId: string | null = null;
+
+  if (billingMode === 'deduct_wallet' && priceBdt > 0) {
+    const debitRes = await c.env.MASTER_DB.prepare(
+      `UPDATE buyers
+       SET wallet_balance = ROUND(COALESCE(wallet_balance, 0) - ?1, 2),
+           updated_at = ?2
+       WHERE id = ?3 AND COALESCE(wallet_balance, 0) >= ?1`
+    )
+      .bind(priceBdt, ts, targetUser.id)
+      .run();
+
+    if (!debitRes.meta?.changes) {
+      return c.json(
+        {
+          ok: false,
+          error: `Insufficient wallet balance. Required: ${priceBdt}, available: ${walletBalanceAfter}.`,
+          required_amount: priceBdt,
+          current_balance: walletBalanceAfter,
+        },
+        409
+      );
+    }
+
+    walletDeducted = true;
+    const balRow = await c.env.MASTER_DB.prepare(
+      `SELECT COALESCE(wallet_balance, 0) AS wallet_balance FROM buyers WHERE id = ?1 LIMIT 1`
+    )
+      .bind(targetUser.id)
+      .first<{ wallet_balance: number }>();
+    walletBalanceAfter = Number(balRow?.wallet_balance ?? 0);
+
+    walletTxId = newId('wtx');
+    const debitReason =
+      note || `Purchased ${product.name} (${assignedDomain}) via External Admin API`;
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO wallet_transactions (id, user_id, type, amount, balance_after, reason, actor, created_at)
+       VALUES (?1, ?2, 'debit', ?3, ?4, ?5, ?6, ?7)`
+    )
+      .bind(walletTxId, targetUser.id, priceBdt, walletBalanceAfter, debitReason, actor, ts)
+      .run();
+  }
+
+  const syntheticTrxId = `API_${billingMode.toUpperCase()}_${orderId.slice(-8).toUpperCase()}`;
+
+  try {
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO deployments (
+         id, buyer_id, project_id, cf_account_id, domain, domain_normalized, domain_mode,
+         buyer_domain, workers_dev, is_preview_subdomain,
+         capacity_weight, r2_prefix, amount_bdt,
+         payment_provider, payment_trx_id, payment_verified_at, payment_verified_by,
+         status, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, 'manual', ?12, ?13, ?14, ?15, ?13, ?13)`
+    )
+      .bind(
+        orderId,
+        targetUser.id,
+        product.id,
+        assignedDomain,
+        assignedDomain,
+        resolvedDomainMode,
+        resolvedDomainMode === 'custom_domain' ? assignedDomain : null,
+        resolvedDomainMode === 'free_subdomain' ? 1 : 0,
+        product.capacity_weight,
+        r2Prefix,
+        billedAmountBdt,
+        syntheticTrxId,
+        ts,
+        actor,
+        autoDeploy ? 'provisioning' : 'awaiting_ns'
+      )
+      .run();
+  } catch (insertErr) {
+    // Refund wallet atomically if order creation unexpectedly fails after deduction
+    if (walletDeducted && priceBdt > 0) {
+      await c.env.MASTER_DB.prepare(
+        `UPDATE buyers SET wallet_balance = ROUND(COALESCE(wallet_balance, 0) + ?1, 2), updated_at = ?2 WHERE id = ?3`
+      )
+        .bind(priceBdt, nowIso(), targetUser.id)
+        .run()
+        .catch(() => {});
+    }
+    const errMsg = insertErr instanceof Error ? insertErr.message : 'Failed to create order.';
+    return c.json({ ok: false, error: errMsg }, 500);
+  }
+
+  await writeLog(
+    c,
+    orderId,
+    'success',
+    'order',
+    `Order created via External Admin API (${billingMode}) for ${targetUser.email} on ${assignedDomain}.${note ? ` Note: ${note}` : ''}`,
+    {
+      billing_mode: billingMode,
+      amount_bdt: billedAmountBdt,
+      wallet_tx_id: walletTxId,
+      auto_deploy: autoDeploy,
+      api_key: auth.key.key_prefix,
+      note: note || undefined,
+    }
+  );
+
+  await writeAdminAuditLog(c, {
+    actor,
+    action: 'api_purchase_for_user',
+    targetType: 'deployment',
+    targetId: orderId,
+    targetLabel: `${assignedDomain} (${targetUser.email})`,
+    level: 'success',
+    message: `Provisioned "${product.name}" for ${targetUser.email} (${billingMode}, auto_deploy=${autoDeploy}).`,
+    meta: {
+      user_id: targetUser.id,
+      product_id: product.id,
+      assigned_domain: assignedDomain,
+      billing_mode: billingMode,
+      amount_charged: billedAmountBdt,
+      note: note || null,
+    },
+  });
+
+  dispatchOutgoingAdminAlert(c, {
+    event: 'order.created',
+    title: 'API Order Provisioned',
+    message: `Order ${orderId} created for ${targetUser.email} — ${product.name} (${assignedDomain}) [${billingMode}, ${billedAmountBdt} BDT].`,
+    details: {
+      order_id: orderId,
+      user_id: targetUser.id,
+      product_id: product.id,
+      domain: assignedDomain,
+      billing_mode: billingMode,
+      amount_bdt: billedAmountBdt,
+    },
+  });
+
+  if (autoDeploy) {
+    const provisionPromise = allocateBestFitAndCreateZone(
+      c,
+      {
+        id: orderId,
+        domain_normalized: assignedDomain,
+        domain_mode: resolvedDomainMode,
+        capacity_weight: product.capacity_weight,
+        payment_trx_id: syntheticTrxId,
+        billing_days: Math.max(7, Number(product.billing_days) || 30),
+        bundle_version: product.bundle_version || '1.0.0',
+      },
+      actor,
+      `External API Auto-Deploy (${billingMode})`
+    ).catch((err) => {
+      console.warn(
+        `[api-purchase-auto-deploy] ${orderId} background provisioning error:`,
+        err instanceof Error ? err.message : err
+      );
+    });
+
+    try {
+      c.executionCtx?.waitUntil(provisionPromise);
+    } catch {
+      void provisionPromise;
+    }
+
+    return c.json(
+      {
+        ok: true,
+        order_id: orderId,
+        deployment_job_id: orderId,
+        status: 'queued',
+        assigned_domain: assignedDomain,
+        domain_mode: resolvedDomainMode,
+        billing_mode: billingMode,
+        amount_charged: billedAmountBdt,
+        wallet_transaction_id: walletTxId,
+        wallet_balance_after: walletBalanceAfter,
+        auto_deploy: true,
+        message: `Order ${orderId} created and queued for automated provisioning on ${assignedDomain}.`,
+      },
+      202
+    );
+  }
+
+  return c.json(
+    {
+      ok: true,
+      order_id: orderId,
+      deployment_job_id: orderId,
+      status: 'awaiting_ns',
+      assigned_domain: assignedDomain,
+      domain_mode: resolvedDomainMode,
+      billing_mode: billingMode,
+      amount_charged: billedAmountBdt,
+      wallet_transaction_id: walletTxId,
+      wallet_balance_after: walletBalanceAfter,
+      auto_deploy: false,
+      message: `Order ${orderId} created for ${targetUser.email} on ${assignedDomain}.`,
+    },
+    201
+  );
+});
+
+// GET /api/v1/admin/demos — List active demo builds
+app.get('/api/v1/admin/demos', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'demos:read');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT dd.id, dd.project_id, p.slug AS project_slug, p.name AS project_name,
+            dd.branded_subdomain, dd.custom_domain, dd.workers_dev_url, p.demo_url,
+            dd.status, dd.subdomain_dns_status, dd.github_run_url, dd.last_error, dd.updated_at
+     FROM demo_deployments dd
+     LEFT JOIN catalog_projects p ON p.id = dd.project_id
+     ORDER BY dd.updated_at DESC`
+  ).all<{
+    id: string;
+    project_id: string;
+    project_slug: string | null;
+    project_name: string | null;
+    branded_subdomain: string | null;
+    custom_domain: string | null;
+    workers_dev_url: string | null;
+    demo_url: string | null;
+    status: string;
+    subdomain_dns_status: string | null;
+    github_run_url: string | null;
+    last_error: string | null;
+    updated_at: string;
+  }>();
+
+  return c.json({
+    ok: true,
+    demos: rows.results.map((d) => ({
+      id: d.id,
+      project_id: d.project_id,
+      project_slug: d.project_slug ?? '',
+      project_name: d.project_name ?? '',
+      subdomain: d.branded_subdomain || d.custom_domain || null,
+      demo_url: d.branded_subdomain
+        ? `https://${d.branded_subdomain}`
+        : d.demo_url || d.workers_dev_url || null,
+      status: mapExternalDemoStatus({
+        status: d.status,
+        github_run_url: d.github_run_url,
+        updated_at: d.updated_at,
+      }),
+      dns_status: d.subdomain_dns_status ?? null,
+      github_run_url: d.github_run_url ?? null,
+      last_error: d.last_error ?? null,
+      last_deployed_at: d.updated_at,
+    })),
+  });
+});
+
+// POST /api/v1/admin/demos/:id/redeploy — Non-blocking re-deploy/update (returns 202 Accepted)
+app.post('/api/v1/admin/demos/:id/redeploy', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'demos:write');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const targetId = c.req.param('id').trim();
+  const body = (await c.req.json().catch(() => ({}))) as {
+    ref?: unknown;
+    branch?: unknown;
+    env?: unknown;
+    config?: unknown;
+  };
+
+  const rawRef =
+    typeof body.ref === 'string' && body.ref.trim()
+      ? body.ref.trim()
+      : typeof body.branch === 'string' && body.branch.trim()
+        ? body.branch.trim()
+        : null;
+  if (rawRef && !/^[a-zA-Z0-9._/-]{1,80}$/.test(rawRef)) {
+    return c.json({ ok: false, error: 'Invalid git ref/branch format.' }, 400);
+  }
+
+  const demoRow = await c.env.MASTER_DB.prepare(
+    `SELECT dd.id, dd.project_id, dd.cf_account_id, dd.client_d1_id, dd.branded_subdomain,
+            dd.custom_domain, dd.managed_domain_id,
+            p.slug AS project_slug, p.name AS project_name, p.github_repo, p.github_workflow, p.github_ref
+     FROM demo_deployments dd
+     INNER JOIN catalog_projects p ON p.id = dd.project_id
+     WHERE dd.id = ?1 OR dd.project_id = ?1 OR p.slug = ?1
+     ORDER BY dd.updated_at DESC
+     LIMIT 1`
+  )
+    .bind(targetId)
+    .first<{
+      id: string;
+      project_id: string;
+      cf_account_id: string | null;
+      client_d1_id: string | null;
+      branded_subdomain: string | null;
+      custom_domain: string | null;
+      managed_domain_id: string | null;
+      project_slug: string;
+      project_name: string;
+      github_repo: string;
+      github_workflow: string;
+      github_ref: string;
+    }>();
+
+  if (!demoRow) {
+    return c.json({ ok: false, error: 'Demo build not found.' }, 404);
+  }
+  if (!demoRow.github_repo?.trim()) {
+    return c.json({ ok: false, error: 'Demo project has no GitHub repository configured.' }, 400);
+  }
+
+  const [demoAccount, settingsMap] = await Promise.all([
+    c.env.MASTER_DB.prepare(
+      `SELECT * FROM cf_accounts
+       WHERE (id = ?1 OR COALESCE(purpose, 'production') = 'demo')
+         AND status IN ('active', 'full')
+       ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END ASC, updated_at DESC
+       LIMIT 1`
+    )
+      .bind(demoRow.cf_account_id ?? '')
+      .first<CfAccountRecord>(),
+    readSettingsMap(c.env.MASTER_DB),
+  ]);
+
+  if (!demoAccount || !demoAccount.cf_account_id?.trim() || !demoAccount.api_token_enc?.trim()) {
+    return c.json({ ok: false, error: 'Dedicated Demo Cloudflare account credentials are not configured.' }, 400);
+  }
+
+  const githubToken = await resolveGithubDispatchToken(c.env, settingsMap);
+  if (!githubToken) {
+    return c.json({ ok: false, error: 'GitHub Dispatch Token is not configured in Admin Settings.' }, 400);
+  }
+
+  let rawCfToken: string;
+  try {
+    const encSecret = await resolveEncryptionSecret(c.env);
+    rawCfToken = (await decryptToken(demoAccount.api_token_enc.trim(), encSecret)).trim();
+  } catch {
+    return c.json({ ok: false, error: 'Failed to decrypt Demo Cloudflare API token.' }, 500);
+  }
+
+  const jobToken = generateJobToken(32);
+  const jobTokenHash = await sha256Hex(jobToken);
+  const tokenExpiresAt = addHoursIso(2);
+  const ts = nowIso();
+  const branchRef = rawRef || demoRow.github_ref || 'main';
+  const workflowFile =
+    demoRow.github_workflow?.trim() || settingsMap.github_default_workflow || 'provision.yml';
+  const callbackOrigin = await resolveRequestOrigin(c, settingsMap);
+  const customHost = demoRow.branded_subdomain || demoRow.custom_domain || null;
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE demo_deployments
+     SET status = 'provisioning',
+         job_token_hash = ?1,
+         job_token_expires = ?2,
+         job_token_used_at = NULL,
+         last_error = NULL,
+         updated_at = ?3
+     WHERE id = ?4`
+  )
+    .bind(jobTokenHash, tokenExpiresAt, ts, demoRow.id)
+    .run();
+
+  const dispatchStartedMs = Date.now();
+  const dispatchPromise = (async () => {
+    try {
+      await triggerProvisionWorkflow({
+        githubToken,
+        repo: demoRow.github_repo.trim(),
+        workflowFile,
+        ref: branchRef,
+        deploymentId: demoRow.id,
+        jobToken,
+        callbackUrl: callbackOrigin,
+        cloudflareApiToken: rawCfToken,
+        cloudflareAccountId: demoAccount.cf_account_id.trim(),
+        d1DatabaseId: demoRow.client_d1_id ?? null,
+        customDomain: customHost,
+        zoneName: customHost && isNativeCustomDomainHost(customHost) ? 'jahid.host' : null,
+      });
+      await syncDemoDeploymentFromGithubOrFallback(c.env, demoRow.id, {
+        dispatchedAfterMs: dispatchStartedMs,
+        pollUntilComplete: true,
+      }).catch(() => {});
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Workflow dispatch failed.';
+      await c.env.MASTER_DB.prepare(
+        `UPDATE demo_deployments SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3`
+      )
+        .bind(errMsg.slice(0, 500), nowIso(), demoRow.id)
+        .run()
+        .catch(() => {});
+    }
+  })();
+
+  try {
+    c.executionCtx?.waitUntil(dispatchPromise);
+  } catch {
+    void dispatchPromise;
+  }
+
+  await writeAdminAuditLog(c, {
+    actor: `api_key:${auth.key.id}`,
+    action: 'api_demo_redeploy',
+    targetType: 'demo',
+    targetId: demoRow.id,
+    targetLabel: customHost ?? demoRow.project_slug,
+    level: 'info',
+    message: `Queued non-blocking redeploy for demo "${demoRow.project_name}" on ref "${branchRef}".`,
+    meta: { ref: branchRef, has_env_override: Boolean(body.env || body.config) },
+  });
+
+  return c.json(
+    {
+      ok: true,
+      job_id: demoRow.id,
+      demo_id: demoRow.id,
+      project_slug: demoRow.project_slug,
+      subdomain: customHost,
+      ref: branchRef,
+      status: 'queued',
+      status_url: `/api/v1/admin/demos/${demoRow.id}/status`,
+      message: `Redeploy queued for ${demoRow.project_slug} (${branchRef}).`,
+    },
+    202
+  );
+});
+
+// GET /api/v1/admin/demos/:id/status — Live deployment status
+app.get('/api/v1/admin/demos/:id/status', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'demos:read');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const targetId = c.req.param('id').trim();
+  const row = await c.env.MASTER_DB.prepare(
+    `SELECT dd.id, dd.project_id, p.slug AS project_slug, p.name AS project_name,
+            dd.branded_subdomain, dd.custom_domain, dd.workers_dev_url, p.demo_url,
+            dd.status, dd.subdomain_dns_status, dd.github_run_url, dd.last_error, dd.updated_at
+     FROM demo_deployments dd
+     LEFT JOIN catalog_projects p ON p.id = dd.project_id
+     WHERE dd.id = ?1 OR dd.project_id = ?1 OR p.slug = ?1
+     ORDER BY dd.updated_at DESC
+     LIMIT 1`
+  )
+    .bind(targetId)
+    .first<{
+      id: string;
+      project_id: string;
+      project_slug: string | null;
+      project_name: string | null;
+      branded_subdomain: string | null;
+      custom_domain: string | null;
+      workers_dev_url: string | null;
+      demo_url: string | null;
+      status: string;
+      subdomain_dns_status: string | null;
+      github_run_url: string | null;
+      last_error: string | null;
+      updated_at: string;
+    }>();
+
+  if (!row) {
+    return c.json({ ok: false, error: 'Demo build not found.' }, 404);
+  }
+
+  return c.json({
+    ok: true,
+    job_id: row.id,
+    id: row.id,
+    project_id: row.project_id,
+    project_slug: row.project_slug ?? '',
+    subdomain: row.branded_subdomain || row.custom_domain || null,
+    demo_url: row.branded_subdomain
+      ? `https://${row.branded_subdomain}`
+      : row.demo_url || row.workers_dev_url || null,
+    status: mapExternalDemoStatus({
+      status: row.status,
+      github_run_url: row.github_run_url,
+      updated_at: row.updated_at,
+    }),
+    dns_status: row.subdomain_dns_status ?? null,
+    github_run_url: row.github_run_url ?? null,
+    last_error: row.last_error ?? null,
+    last_deployed_at: row.updated_at,
+  });
+});
+
+// POST /api/v1/admin/plugins/install — Remote .install {url} manifest installer (SSRF-hardened)
+app.post('/api/v1/admin/plugins/install', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'plugins:write');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const body = (await c.req.json().catch(() => ({}))) as { url?: unknown };
+  const url = typeof body.url === 'string' ? body.url : '';
+  const result = await installRemotePluginHelper(c, url, `api_key:${auth.key.id}`);
+  if (!result.ok) {
+    return c.json({ ok: false, error: result.error }, result.status);
+  }
+  return c.json({ ok: true, plugin: result.plugin }, result.created ? 201 : 200);
+});
+
+// GET /api/v1/admin/plugins — List installed plugins/templates
+app.get('/api/v1/admin/plugins', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'plugins:read');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT id, name, version, source_url, manifest_json, is_enabled, installed_at
+     FROM installed_plugins
+     ORDER BY installed_at DESC`
+  ).all<{
+    id: string;
+    name: string;
+    version: string;
+    source_url: string;
+    manifest_json: string;
+    is_enabled: number;
+    installed_at: string;
+  }>();
+
+  return c.json({
+    ok: true,
+    plugins: rows.results.map(mapPluginRow),
+  });
+});
+
+// DELETE /api/v1/admin/plugins/:id — Uninstall or disable a plugin cleanly
+app.delete('/api/v1/admin/plugins/:id', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'plugins:write');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const id = c.req.param('id').trim();
+  const disableOnly = c.req.query('mode') === 'disable';
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, name, version FROM installed_plugins WHERE id = ?1 LIMIT 1`
+  )
+    .bind(id)
+    .first<{ id: string; name: string; version: string }>();
+  if (!existing) {
+    return c.json({ ok: false, error: 'Plugin not found.' }, 404);
+  }
+
+  if (disableOnly) {
+    await c.env.MASTER_DB.prepare(`UPDATE installed_plugins SET is_enabled = 0 WHERE id = ?1`)
+      .bind(id)
+      .run();
+  } else {
+    await c.env.MASTER_DB.prepare(`DELETE FROM installed_plugins WHERE id = ?1`).bind(id).run();
+  }
+
+  await writeAdminAuditLog(c, {
+    actor: `api_key:${auth.key.id}`,
+    action: disableOnly ? 'plugin_disabled' : 'plugin_uninstalled',
+    targetType: 'plugin',
+    targetId: id,
+    targetLabel: `${existing.name}@${existing.version}`,
+    level: 'info',
+    message: `${disableOnly ? 'Disabled' : 'Uninstalled'} plugin "${existing.name}" v${existing.version} via External Admin API.`,
+  });
+
+  return c.json({
+    ok: true,
+    id,
+    status: disableOnly ? 'disabled' : 'uninstalled',
+  });
+});
+
+// ---------------------------------------------------------------------------
+// External Admin API Extensions: Orders, Live Stats, User Admin, Coupons & Products
+// ---------------------------------------------------------------------------
+
+const VALID_DEPLOYMENT_STATUSES = new Set<string>([
+  'awaiting_payment',
+  'payment_submitted',
+  'awaiting_ns',
+  'provisioning',
+  'updating',
+  'live',
+  'suspended',
+  'suspended_expired',
+  'failed',
+  'cancelled_ns_expired',
+]);
+
+// GET /api/v1/admin/orders?status=&user_id=&limit=50&offset=0
+app.get('/api/v1/admin/orders', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, ['orders:read', 'orders:write']);
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const statusParam = (c.req.query('status') ?? '').trim().toLowerCase();
+  const userIdParam = (c.req.query('user_id') ?? '').trim();
+  const rawLimit = Number(c.req.query('limit') ?? 50);
+  const rawOffset = Number(c.req.query('offset') ?? 0);
+  const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+
+  if (statusParam && !VALID_DEPLOYMENT_STATUSES.has(statusParam)) {
+    return c.json({ ok: false, error: `Invalid status filter "${statusParam}".` }, 400);
+  }
+
+  const conditions: string[] = [];
+  const binds: unknown[] = [];
+  if (statusParam) {
+    binds.push(statusParam);
+    conditions.push(`status = ?${binds.length}`);
+  }
+  if (userIdParam) {
+    binds.push(userIdParam);
+    conditions.push(`buyer_id = ?${binds.length}`);
+  }
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const limitIdx = binds.length + 1;
+  const offsetIdx = binds.length + 2;
+
+  const listStmt = c.env.MASTER_DB.prepare(
+    `SELECT id, buyer_id, project_id, domain, domain_mode, buyer_domain, branded_subdomain,
+            status, expires_at, created_at
+     FROM deployments
+     ${whereSql}
+     ORDER BY created_at DESC
+     LIMIT ?${limitIdx} OFFSET ?${offsetIdx}`
+  ).bind(...binds, limit, offset);
+
+  const countStmt =
+    binds.length > 0
+      ? c.env.MASTER_DB.prepare(`SELECT COUNT(*) AS cnt FROM deployments ${whereSql}`).bind(...binds)
+      : c.env.MASTER_DB.prepare(`SELECT COUNT(*) AS cnt FROM deployments`);
+
+  const [rows, totalRow] = await Promise.all([
+    listStmt.all<{
+      id: string;
+      buyer_id: string;
+      project_id: string;
+      domain: string;
+      domain_mode: string | null;
+      buyer_domain: string | null;
+      branded_subdomain: string | null;
+      status: DeploymentStatus;
+      expires_at: string | null;
+      created_at: string;
+    }>(),
+    countStmt.first<{ cnt: number }>(),
+  ]);
+
+  return c.json({
+    ok: true,
+    total: Number(totalRow?.cnt ?? 0),
+    limit,
+    offset,
+    orders: rows.results.map((o) => ({
+      id: o.id,
+      user_id: o.buyer_id,
+      product_id: o.project_id,
+      subdomain:
+        o.branded_subdomain || (o.domain_mode === 'free_subdomain' ? o.domain : null),
+      custom_domain:
+        o.buyer_domain || (o.domain_mode === 'custom_domain' ? o.domain : null),
+      status: o.status,
+      expires_at: o.expires_at ?? null,
+      created_at: o.created_at,
+    })),
+  });
+});
+
+// POST /api/v1/admin/orders/:id/action — suspend | resume | renew | delete | update_domain
+app.post('/api/v1/admin/orders/:id/action', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'orders:write');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const orderId = c.req.param('id').trim();
+  const body = (await c.req.json().catch(() => ({}))) as {
+    action?: unknown;
+    days?: unknown;
+    custom_domain?: unknown;
+  };
+
+  const action: ExternalOrderActionType | null =
+    body.action === 'suspend' ||
+    body.action === 'resume' ||
+    body.action === 'renew' ||
+    body.action === 'delete' ||
+    body.action === 'update_domain'
+      ? body.action
+      : null;
+
+  if (!action) {
+    return c.json(
+      {
+        ok: false,
+        error: 'action must be one of "suspend", "resume", "renew", "delete", or "update_domain".',
+      },
+      400
+    );
+  }
+
+  const order = await c.env.MASTER_DB.prepare(
+    `SELECT id, buyer_id, project_id, cf_account_id, capacity_weight, domain, domain_normalized,
+            domain_mode, buyer_domain, branded_subdomain, status, expires_at, created_at
+     FROM deployments
+     WHERE id = ?1
+     LIMIT 1`
+  )
+    .bind(orderId)
+    .first<{
+      id: string;
+      buyer_id: string;
+      project_id: string;
+      cf_account_id: string | null;
+      capacity_weight: number;
+      domain: string;
+      domain_normalized: string;
+      domain_mode: string | null;
+      buyer_domain: string | null;
+      branded_subdomain: string | null;
+      status: DeploymentStatus;
+      expires_at: string | null;
+      created_at: string;
+    }>();
+
+  if (!order) {
+    return c.json({ ok: false, error: 'Order not found.' }, 404);
+  }
+
+  const ts = nowIso();
+  const actor = `api_key:${auth.key.id}`;
+
+  if (action === 'suspend') {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments SET status = 'suspended', updated_at = ?1 WHERE id = ?2`
+    )
+      .bind(ts, order.id)
+      .run();
+    await writeLog(c, order.id, 'warn', 'lifecycle', 'Order suspended via External Admin API.');
+    await writeAdminAuditLog(c, {
+      actor,
+      action: 'api_order_suspend',
+      targetType: 'deployment',
+      targetId: order.id,
+      targetLabel: order.domain,
+      level: 'warn',
+      message: `Suspended order ${order.id} (${order.domain}).`,
+    });
+    return c.json({ ok: true, id: order.id, action, status: 'suspended' as DeploymentStatus });
+  }
+
+  if (action === 'resume') {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments SET status = 'live', updated_at = ?1 WHERE id = ?2`
+    )
+      .bind(ts, order.id)
+      .run();
+    await writeLog(c, order.id, 'success', 'lifecycle', 'Order resumed via External Admin API.');
+    await writeAdminAuditLog(c, {
+      actor,
+      action: 'api_order_resume',
+      targetType: 'deployment',
+      targetId: order.id,
+      targetLabel: order.domain,
+      level: 'success',
+      message: `Resumed order ${order.id} (${order.domain}).`,
+    });
+    return c.json({ ok: true, id: order.id, action, status: 'live' as DeploymentStatus });
+  }
+
+  if (action === 'renew') {
+    const rawDays = body.days === undefined ? 30 : Number(body.days);
+    if (!Number.isFinite(rawDays) || rawDays < 1 || rawDays > 3650 || !Number.isInteger(rawDays)) {
+      return c.json({ ok: false, error: 'days must be an integer between 1 and 3650.' }, 400);
+    }
+    const existingMs = order.expires_at ? Date.parse(order.expires_at) : NaN;
+    const baseMs = Number.isFinite(existingMs) && existingMs > Date.now() ? existingMs : Date.now();
+    const nextExpiresAt = new Date(baseMs + rawDays * 24 * 60 * 60 * 1000).toISOString();
+    const nextStatus: DeploymentStatus =
+      order.status === 'suspended_expired' ? 'live' : order.status;
+
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments SET expires_at = ?1, status = ?2, updated_at = ?3 WHERE id = ?4`
+    )
+      .bind(nextExpiresAt, nextStatus, ts, order.id)
+      .run();
+    await writeLog(
+      c,
+      order.id,
+      'success',
+      'lifecycle',
+      `Extended subscription by ${rawDays} days via External Admin API (expires ${nextExpiresAt}).`
+    );
+    await writeAdminAuditLog(c, {
+      actor,
+      action: 'api_order_renew',
+      targetType: 'deployment',
+      targetId: order.id,
+      targetLabel: order.domain,
+      level: 'success',
+      message: `Renewed order ${order.id} (+${rawDays} days -> ${nextExpiresAt}).`,
+      meta: { days: rawDays, expires_at: nextExpiresAt },
+    });
+    return c.json({
+      ok: true,
+      id: order.id,
+      action,
+      status: nextStatus,
+      days_added: rawDays,
+      expires_at: nextExpiresAt,
+    });
+  }
+
+  if (action === 'update_domain') {
+    const rawCustomDomain = typeof body.custom_domain === 'string' ? body.custom_domain.trim() : '';
+    const domCheck = normalizeDomain(rawCustomDomain);
+    if (!domCheck.valid) {
+      return c.json({ ok: false, error: domCheck.error ?? 'Provide a valid custom_domain.' }, 400);
+    }
+    const protectedRoots = await getProtectedManagedRootNames(c.env);
+    const rootGuard = validateHostAgainstProtectedRoots(domCheck.normalized, protectedRoots);
+    if (!rootGuard.valid) {
+      return c.json({ ok: false, error: rootGuard.error ?? ROOT_DOMAIN_BLOCKED_ERROR }, 400);
+    }
+    const nextDomain = rootGuard.normalized;
+
+    const collision = await c.env.MASTER_DB.prepare(
+      `SELECT id FROM deployments WHERE domain_normalized = ?1 AND id != ?2 LIMIT 1`
+    )
+      .bind(nextDomain, order.id)
+      .first<{ id: string }>();
+    if (collision) {
+      return c.json({ ok: false, error: `Domain "${nextDomain}" is already assigned to another order.` }, 409);
+    }
+
+    await c.env.MASTER_DB.prepare(
+      `UPDATE deployments
+       SET domain = ?1,
+           domain_normalized = ?1,
+           buyer_domain = ?1,
+           domain_mode = 'custom_domain',
+           updated_at = ?2
+       WHERE id = ?3`
+    )
+      .bind(nextDomain, ts, order.id)
+      .run();
+
+    await writeLog(
+      c,
+      order.id,
+      'info',
+      'dns',
+      `Custom domain updated from ${order.domain} to ${nextDomain} via External Admin API.`
+    );
+    await writeAdminAuditLog(c, {
+      actor,
+      action: 'api_order_update_domain',
+      targetType: 'deployment',
+      targetId: order.id,
+      targetLabel: nextDomain,
+      level: 'info',
+      message: `Updated order ${order.id} custom domain to ${nextDomain}.`,
+      meta: { previous_domain: order.domain, custom_domain: nextDomain },
+    });
+
+    return c.json({
+      ok: true,
+      id: order.id,
+      action,
+      custom_domain: nextDomain,
+      status: order.status,
+    });
+  }
+
+  // action === 'delete'
+  if (order.cf_account_id) {
+    await c.env.MASTER_DB.prepare(
+      `UPDATE cf_accounts
+       SET used_capacity = MAX(0, used_capacity - ?1),
+           status = CASE WHEN status = 'full' AND MAX(0, used_capacity - ?1) < max_capacity THEN 'active' ELSE status END,
+           updated_at = ?2
+       WHERE id = ?3`
+    )
+      .bind(Math.max(0, Number(order.capacity_weight ?? 0)), ts, order.cf_account_id)
+      .run()
+      .catch(() => {});
+  }
+
+  await c.env.MASTER_DB.prepare(`DELETE FROM deployments WHERE id = ?1`).bind(order.id).run();
+  await writeAdminAuditLog(c, {
+    actor,
+    action: 'api_order_delete',
+    targetType: 'deployment',
+    targetId: order.id,
+    targetLabel: order.domain,
+    level: 'warn',
+    message: `Deleted order ${order.id} (${order.domain}) via External Admin API.`,
+  });
+
+  return c.json({ ok: true, id: order.id, action, deleted: true });
+});
+
+// GET /api/v1/admin/stats — Live summary metrics in a single parallel Promise.all() batch
+app.get('/api/v1/admin/stats', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, ['stats:read', 'orders:read', 'users:read']);
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const todayPrefix = `${new Date().toISOString().slice(0, 10)}%`;
+
+  const [usersRow, ordersAggRow, todayRevRow, activeDemosRow] = await Promise.all([
+    c.env.MASTER_DB.prepare(`SELECT COUNT(*) AS cnt FROM buyers`).first<{ cnt: number }>(),
+    c.env.MASTER_DB.prepare(
+      `SELECT
+         SUM(CASE WHEN status = 'live' THEN 1 ELSE 0 END) AS active_orders,
+         SUM(CASE WHEN status IN ('awaiting_payment', 'payment_submitted', 'awaiting_ns', 'provisioning') THEN 1 ELSE 0 END) AS pending_orders
+       FROM deployments`
+    ).first<{ active_orders: number | null; pending_orders: number | null }>(),
+    c.env.MASTER_DB.prepare(
+      `SELECT COALESCE(SUM(amount_bdt), 0) AS rev
+       FROM deployments
+       WHERE payment_verified_at IS NOT NULL
+         AND status != 'cancelled_ns_expired'
+         AND (payment_verified_at LIKE ?1 OR created_at LIKE ?1)`
+    )
+      .bind(todayPrefix)
+      .first<{ rev: number | null }>(),
+    c.env.MASTER_DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM demo_deployments WHERE status = 'live'`
+    ).first<{ cnt: number }>(),
+  ]);
+
+  return c.json({
+    ok: true,
+    stats: {
+      total_users: Number(usersRow?.cnt ?? 0),
+      active_orders: Number(ordersAggRow?.active_orders ?? 0),
+      pending_orders: Number(ordersAggRow?.pending_orders ?? 0),
+      today_revenue: Number(todayRevRow?.rev ?? 0),
+      active_demos: Number(activeDemosRow?.cnt ?? 0),
+    },
+    total_users: Number(usersRow?.cnt ?? 0),
+    active_orders: Number(ordersAggRow?.active_orders ?? 0),
+    pending_orders: Number(ordersAggRow?.pending_orders ?? 0),
+    today_revenue: Number(todayRevRow?.rev ?? 0),
+    active_demos: Number(activeDemosRow?.cnt ?? 0),
+  });
+});
+
+// PATCH /api/v1/admin/users/:id — Update user status, role, or reset password safely
+app.patch('/api/v1/admin/users/:id', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, 'users:write');
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const userId = c.req.param('id').trim();
+  const body = (await c.req.json().catch(() => ({}))) as {
+    status?: unknown;
+    role?: unknown;
+    new_password?: unknown;
+  };
+
+  let nextStatus: ExternalUserStatus | undefined;
+  if (body.status !== undefined) {
+    if (body.status !== 'active' && body.status !== 'banned') {
+      return c.json({ ok: false, error: 'status must be "active" or "banned".' }, 400);
+    }
+    nextStatus = body.status;
+  }
+
+  let nextRole: ExternalUserRole | undefined;
+  if (body.role !== undefined) {
+    if (body.role !== 'user' && body.role !== 'reseller' && body.role !== 'admin') {
+      return c.json({ ok: false, error: 'role must be "user", "reseller", or "admin".' }, 400);
+    }
+    nextRole = body.role;
+  }
+
+  let nextPasswordHash: string | undefined;
+  if (body.new_password !== undefined) {
+    if (typeof body.new_password !== 'string' || body.new_password.length < 6 || body.new_password.length > 128) {
+      return c.json(
+        { ok: false, error: 'new_password must be a string between 6 and 128 characters.' },
+        400
+      );
+    }
+    nextPasswordHash = await hashPasswordSafe(body.new_password);
+  }
+
+  if (nextStatus === undefined && nextRole === undefined && nextPasswordHash === undefined) {
+    return c.json(
+      { ok: false, error: 'Provide at least one field to update: status, role, or new_password.' },
+      400
+    );
+  }
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, email, full_name, role, COALESCE(api_role, 'user') AS api_role, is_active,
+            COALESCE(wallet_balance, 0) AS wallet_balance, account_mode, created_at
+     FROM buyers WHERE id = ?1 LIMIT 1`
+  )
+    .bind(userId)
+    .first<{
+      id: string;
+      email: string;
+      full_name: string;
+      role: string;
+      api_role: string;
+      is_active: number;
+      wallet_balance: number;
+      account_mode: string;
+      created_at: string;
+    }>();
+
+  if (!existing) {
+    return c.json({ ok: false, error: 'User not found.' }, 404);
+  }
+
+  const setClauses: string[] = [];
+  const binds: unknown[] = [];
+
+  if (nextStatus !== undefined) {
+    binds.push(nextStatus === 'active' ? 1 : 0);
+    setClauses.push(`is_active = ?${binds.length}`);
+  }
+
+  if (nextRole !== undefined) {
+    const dbRole: 'buyer' | 'admin' = nextRole === 'admin' ? 'admin' : 'buyer';
+    binds.push(dbRole);
+    setClauses.push(`role = ?${binds.length}`);
+    binds.push(nextRole);
+    setClauses.push(`api_role = ?${binds.length}`);
+    if (nextRole === 'reseller') {
+      setClauses.push(
+        `account_mode = 'production'`,
+        `allow_production_build = 1`,
+        `allow_custom_domain = 1`,
+        `allow_live_api = 1`
+      );
+    }
+  }
+
+  if (nextPasswordHash !== undefined) {
+    binds.push(nextPasswordHash);
+    setClauses.push(`password_hash = ?${binds.length}`);
+    setClauses.push(`auth_provider = 'password'`);
+  }
+
+  const ts = nowIso();
+  binds.push(ts);
+  setClauses.push(`updated_at = ?${binds.length}`);
+  binds.push(userId);
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE buyers SET ${setClauses.join(', ')} WHERE id = ?${binds.length}`
+  )
+    .bind(...binds)
+    .run();
+
+  const updated = await c.env.MASTER_DB.prepare(
+    `SELECT id, email, full_name, role, COALESCE(api_role, 'user') AS api_role, is_active,
+            COALESCE(wallet_balance, 0) AS wallet_balance, account_mode, created_at, updated_at
+     FROM buyers WHERE id = ?1 LIMIT 1`
+  )
+    .bind(userId)
+    .first<{
+      id: string;
+      email: string;
+      full_name: string;
+      role: string;
+      api_role: string;
+      is_active: number;
+      wallet_balance: number;
+      account_mode: string;
+      created_at: string;
+      updated_at: string;
+    }>();
+
+  await writeAdminAuditLog(c, {
+    actor: `api_key:${auth.key.id}`,
+    action: 'api_user_updated',
+    targetType: 'buyer',
+    targetId: userId,
+    targetLabel: existing.email,
+    level: 'info',
+    message: `Updated user ${existing.email} via External Admin API (status=${nextStatus ?? 'unchanged'}, role=${nextRole ?? 'unchanged'}, password_reset=${Boolean(nextPasswordHash)}).`,
+    meta: {
+      status: nextStatus ?? null,
+      role: nextRole ?? null,
+      password_reset: Boolean(nextPasswordHash),
+    },
+  });
+
+  return c.json({
+    ok: true,
+    password_updated: Boolean(nextPasswordHash),
+    user: {
+      id: updated?.id ?? existing.id,
+      email: updated?.email ?? existing.email,
+      name: updated?.full_name ?? existing.full_name,
+      role: mapExternalUserRole(updated?.role ?? existing.role, updated?.api_role ?? existing.api_role),
+      wallet_balance: Number(updated?.wallet_balance ?? existing.wallet_balance ?? 0),
+      status: ((updated?.is_active ?? existing.is_active) === 1 ? 'active' : 'banned') as ExternalUserStatus,
+      account_mode: normalizeAccountMode(updated?.account_mode ?? existing.account_mode),
+      created_at: updated?.created_at ?? existing.created_at,
+      updated_at: updated?.updated_at ?? ts,
+    },
+  });
+});
+
+// GET /api/v1/admin/coupons — List all coupons
+app.get('/api/v1/admin/coupons', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, ['coupons:read', 'products:read']);
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const rows = await c.env.MASTER_DB.prepare(
+    `SELECT id, code, discount_type, discount_value, max_uses, used_count, is_active, expires_at, created_at, updated_at
+     FROM coupons
+     ORDER BY is_active DESC, created_at DESC`
+  ).all<{
+    id: string;
+    code: string;
+    discount_type: string;
+    discount_value: number;
+    max_uses: number | null;
+    used_count: number;
+    is_active: number;
+    expires_at: string | null;
+    created_at: string;
+    updated_at: string;
+  }>();
+
+  return c.json({ ok: true, coupons: rows.results.map(mapCouponRow) });
+});
+
+// POST /api/v1/admin/coupons — Create or update a promo code
+app.post('/api/v1/admin/coupons', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, ['coupons:write', 'products:write', 'orders:write']);
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const res = await upsertCouponHelper(c, body, `api_key:${auth.key.id}`);
+  if (!res.ok) return c.json({ ok: false, error: res.error }, res.status);
+  return c.json({ ok: true, coupon: res.coupon }, res.created ? 201 : 200);
+});
+
+// DELETE /api/v1/admin/coupons/:id — Delete or disable a coupon
+app.delete('/api/v1/admin/coupons/:id', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, ['coupons:write', 'products:write', 'orders:write']);
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const idOrCode = c.req.param('id').trim();
+  const disableOnly = c.req.query('mode') === 'disable';
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, code FROM coupons WHERE id = ?1 OR code = ?2 LIMIT 1`
+  )
+    .bind(idOrCode, idOrCode.toUpperCase())
+    .first<{ id: string; code: string }>();
+
+  if (!existing) {
+    return c.json({ ok: false, error: 'Coupon not found.' }, 404);
+  }
+
+  if (disableOnly) {
+    await c.env.MASTER_DB.prepare(`UPDATE coupons SET is_active = 0, updated_at = ?1 WHERE id = ?2`)
+      .bind(nowIso(), existing.id)
+      .run();
+  } else {
+    await c.env.MASTER_DB.prepare(`DELETE FROM coupons WHERE id = ?1`).bind(existing.id).run();
+  }
+
+  await writeAdminAuditLog(c, {
+    actor: `api_key:${auth.key.id}`,
+    action: disableOnly ? 'coupon_disabled' : 'coupon_deleted',
+    targetType: 'coupon',
+    targetId: existing.id,
+    targetLabel: existing.code,
+    level: 'info',
+    message: `${disableOnly ? 'Disabled' : 'Deleted'} coupon "${existing.code}" via External Admin API.`,
+  });
+
+  return c.json({
+    ok: true,
+    id: existing.id,
+    code: existing.code,
+    status: disableOnly ? 'disabled' : 'deleted',
+  });
+});
+
+// PATCH /api/v1/admin/products/:id — Remotely update product price, is_active, or maintenance_mode
+app.patch('/api/v1/admin/products/:id', async (c: AppContext) => {
+  const auth = await authenticateExternalApiKey(c, ['products:write', 'orders:write']);
+  if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
+
+  const productIdOrSlug = c.req.param('id').trim();
+  const body = (await c.req.json().catch(() => ({}))) as {
+    price?: unknown;
+    renewal_price?: unknown;
+    is_active?: unknown;
+    maintenance_mode?: unknown;
+  };
+
+  const setClauses: string[] = [];
+  const binds: unknown[] = [];
+
+  if (body.price !== undefined) {
+    const rawPrice = typeof body.price === 'number' ? body.price : Number(body.price);
+    if (!Number.isFinite(rawPrice) || rawPrice < 0 || rawPrice > 10_000_000) {
+      return c.json({ ok: false, error: 'price must be a non-negative number.' }, 400);
+    }
+    binds.push(Math.round(rawPrice));
+    setClauses.push(`price_bdt = ?${binds.length}`);
+  }
+
+  if (body.renewal_price !== undefined) {
+    const rawRenewal =
+      typeof body.renewal_price === 'number' ? body.renewal_price : Number(body.renewal_price);
+    if (!Number.isFinite(rawRenewal) || rawRenewal < 0 || rawRenewal > 10_000_000) {
+      return c.json({ ok: false, error: 'renewal_price must be a non-negative number.' }, 400);
+    }
+    binds.push(Math.round(rawRenewal));
+    setClauses.push(`renewal_bdt = ?${binds.length}`);
+  }
+
+  if (body.is_active !== undefined) {
+    if (typeof body.is_active !== 'boolean') {
+      return c.json({ ok: false, error: 'is_active must be a boolean.' }, 400);
+    }
+    binds.push(body.is_active ? 1 : 0);
+    setClauses.push(`is_active = ?${binds.length}`);
+  }
+
+  if (body.maintenance_mode !== undefined) {
+    if (typeof body.maintenance_mode !== 'boolean') {
+      return c.json({ ok: false, error: 'maintenance_mode must be a boolean.' }, 400);
+    }
+    binds.push(body.maintenance_mode ? 1 : 0);
+    setClauses.push(`maintenance_mode = ?${binds.length}`);
+  }
+
+  if (setClauses.length === 0) {
+    return c.json(
+      { ok: false, error: 'Provide at least one field: price, renewal_price, is_active, or maintenance_mode.' },
+      400
+    );
+  }
+
+  const existing = await c.env.MASTER_DB.prepare(
+    `SELECT id, slug, name FROM catalog_projects WHERE id = ?1 OR slug = ?1 LIMIT 1`
+  )
+    .bind(productIdOrSlug)
+    .first<{ id: string; slug: string; name: string }>();
+
+  if (!existing) {
+    return c.json({ ok: false, error: 'Product not found.' }, 404);
+  }
+
+  const ts = nowIso();
+  binds.push(ts);
+  setClauses.push(`updated_at = ?${binds.length}`);
+  binds.push(existing.id);
+
+  await c.env.MASTER_DB.prepare(
+    `UPDATE catalog_projects SET ${setClauses.join(', ')} WHERE id = ?${binds.length}`
+  )
+    .bind(...binds)
+    .run();
+
+  const updated = await c.env.MASTER_DB.prepare(
+    `SELECT id, slug, name, tier_name, price_bdt, renewal_bdt, is_active,
+            COALESCE(maintenance_mode, 0) AS maintenance_mode, updated_at
+     FROM catalog_projects WHERE id = ?1 LIMIT 1`
+  )
+    .bind(existing.id)
+    .first<{
+      id: string;
+      slug: string;
+      name: string;
+      tier_name: string;
+      price_bdt: number;
+      renewal_bdt: number;
+      is_active: number;
+      maintenance_mode: number;
+      updated_at: string;
+    }>();
+
+  await writeAdminAuditLog(c, {
+    actor: `api_key:${auth.key.id}`,
+    action: 'api_product_updated',
+    targetType: 'project',
+    targetId: existing.id,
+    targetLabel: existing.name,
+    level: 'info',
+    message: `Updated product "${existing.name}" via External Admin API.`,
+    meta: {
+      price: updated?.price_bdt ?? null,
+      is_active: updated?.is_active === 1,
+      maintenance_mode: updated?.maintenance_mode === 1,
+    },
+  });
+
+  return c.json({
+    ok: true,
+    product: {
+      id: updated?.id ?? existing.id,
+      slug: updated?.slug ?? existing.slug,
+      name: updated?.name ?? existing.name,
+      category: updated?.tier_name ?? 'Standard',
+      price: Number(updated?.price_bdt ?? 0),
+      renewal_price: Number(updated?.renewal_bdt ?? 0),
+      is_active: updated?.is_active === 1,
+      maintenance_mode: updated?.maintenance_mode === 1,
+      updated_at: updated?.updated_at ?? ts,
+    },
+  });
+});
 
 // ===========================================================================
 // API 404 GUARD & STATIC ASSETS SPA FALLBACK

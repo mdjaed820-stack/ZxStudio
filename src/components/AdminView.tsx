@@ -17,6 +17,7 @@ import {
   GitBranch,
   Globe,
   Info,
+  KeyRound,
   LayoutGrid,
   Loader2,
   Lock,
@@ -91,6 +92,7 @@ import type {
   TestManagedDomainInput,
   UpdateManagedDomainInput,
 } from '../lib/controlStore';
+import { AdminApiAutomationPanel } from './admin/AdminApiAutomationPanel';
 import { AdminBuyersPanel } from './admin/AdminBuyersPanel';
 import { AdminSettingsPanel } from './admin/AdminSettingsPanel';
 import { DemoBuildModal } from './admin/DemoBuildModal';
@@ -121,6 +123,7 @@ export type AdminModule =
   | 'packages'
   | 'releases'
   | 'buyers'
+  | 'api-keys'
   | 'settings'
   | 'docs'
   | 'blueprints';
@@ -355,6 +358,12 @@ const MODULE_META: Record<AdminModule, { label: string; title: string; subtitle:
     title: 'Buyer Accounts CRM',
     subtitle: 'View client spend, active deployments, contact info, and manage account access.',
     icon: Users,
+  },
+  'api-keys': {
+    label: 'API & Automation',
+    title: 'External Admin API, Webhooks & Plugins',
+    subtitle: 'Manage bot API keys, outgoing Telegram alerts, promo coupons, and remote plugin manifests.',
+    icon: KeyRound,
   },
   settings: {
     label: 'Settings & Audit',
@@ -947,6 +956,7 @@ export function AdminView({
     { id: 'packages', count: projects.length },
     { id: 'releases', count: summary.upgradesReadyCount > 0 ? summary.upgradesReadyCount : undefined },
     { id: 'buyers', count: buyers.length },
+    { id: 'api-keys' },
     { id: 'settings', count: summary.cronEligibleCount > 0 ? summary.cronEligibleCount : undefined },
     { id: 'docs' },
     { id: 'blueprints' },
@@ -2369,6 +2379,9 @@ export function AdminView({
             />
           )}
 
+          {/* MODULE 6B: EXTERNAL ADMIN API, WEBHOOK ALERTS, COUPONS & PLUGINS */}
+          {activeModule === 'api-keys' && <AdminApiAutomationPanel />}
+
           {/* MODULE 7: SETTINGS, CRON & AUDIT LOGS */}
           {activeModule === 'settings' && (
             <AdminSettingsPanel
@@ -2431,7 +2444,7 @@ export function AdminView({
       {/* Modal: Add / Edit Catalog Package */}
       {editingProject && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="edit-project-title"
@@ -3023,7 +3036,7 @@ export function AdminView({
       {/* Modal: Quick Edit Package Cover Photo / Demo Thumbnail */}
       {photoProject && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="edit-photo-modal-title"
@@ -3128,7 +3141,7 @@ export function AdminView({
       {/* Modal: Admin Add / Connect Custom Domain */}
       {addDomainTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="admin-add-domain-title"
@@ -3273,7 +3286,7 @@ export function AdminView({
       {/* Modal: Admin Remove Custom Domain Confirmation */}
       {removeDomainTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="admin-remove-domain-title"
@@ -3358,7 +3371,7 @@ export function AdminView({
       {/* Modal: Admin Delete Order & Payment Verification Record */}
       {deleteOrderTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="admin-delete-order-title"

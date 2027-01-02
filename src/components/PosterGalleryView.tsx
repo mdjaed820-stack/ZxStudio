@@ -78,7 +78,7 @@ export function PosterGalleryView({ onTryLiveDemo, onNotify }: PosterGalleryView
         aria-modal="true"
         aria-label="Screenshot Ready Clean View"
         data-testid="poster-clean-view"
-        className="fixed inset-0 z-50 overflow-y-auto bg-[#020308] flex flex-col items-center justify-center p-4 sm:p-8"
+        className="fixed inset-0 z-[100] overflow-y-auto bg-[#020308] flex flex-col items-center justify-center p-4 sm:p-8"
       >
         {cleanViewScope === 'single' ? (
           <div className="my-auto flex flex-col items-center gap-6">

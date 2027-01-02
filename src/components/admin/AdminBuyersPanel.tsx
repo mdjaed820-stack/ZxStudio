@@ -502,7 +502,7 @@ export function AdminBuyersPanel({
       {/* Edit Account Permissions Modal */}
       {editingBuyer && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="edit-buyer-permissions-title"
@@ -688,7 +688,7 @@ export function AdminBuyersPanel({
       {/* Add Buyer / Demo Account Modal */}
       {showAdd && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="add-buyer-title"

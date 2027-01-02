@@ -746,7 +746,7 @@ export function CfAccountManagerView({
       {/* Modal: Add / Edit Cloudflare Account */}
       {accountModalMode && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="cf-account-modal-title"
@@ -962,7 +962,7 @@ export function CfAccountManagerView({
       {/* Modal: Rotate API Token */}
       {rotatingAccount && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="cf-rotate-modal-title"
@@ -1028,7 +1028,7 @@ export function CfAccountManagerView({
       {/* Modal: Delete Cloudflare Pool Account Confirmation */}
       {deletingAccount && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="cf-delete-modal-title"

@@ -15,7 +15,7 @@ export function LogsDrawer({ deployment, logs, onClose }: LogsDrawerProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/80 backdrop-blur-sm"
+      className="fixed inset-0 z-[100] flex justify-end bg-black/80 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-labelledby="logs-drawer-title"

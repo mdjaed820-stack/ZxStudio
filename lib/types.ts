@@ -166,6 +166,7 @@ export interface Buyer {
   allow_production_build?: boolean;
   allow_custom_domain?: boolean;
   allow_live_api?: boolean;
+  wallet_balance?: number;
   created_at: string;
   updated_at?: string;
 }
@@ -1896,6 +1897,179 @@ export function resolveProductDetails(
   };
 }
 
+// ============================================================================
+// External Admin & Automation API + Remote Plugin (.install) Types
+// ============================================================================
 
+export type AdminApiScope =
+  | 'users:read'
+  | 'users:write'
+  | 'products:read'
+  | 'products:write'
+  | 'orders:read'
+  | 'orders:write'
+  | 'stats:read'
+  | 'coupons:read'
+  | 'coupons:write'
+  | 'demos:read'
+  | 'demos:write'
+  | 'plugins:read'
+  | 'plugins:write';
 
+export const ALL_ADMIN_API_SCOPES: readonly AdminApiScope[] = [
+  'users:read',
+  'users:write',
+  'products:read',
+  'products:write',
+  'orders:read',
+  'orders:write',
+  'stats:read',
+  'coupons:read',
+  'coupons:write',
+  'demos:read',
+  'demos:write',
+  'plugins:read',
+  'plugins:write',
+] as const;
 
+export type PurchaseForUserBillingMode = 'deduct_wallet' | 'admin_comp' | 'mark_paid';
+
+export interface PurchaseForUserRequest {
+  user_id: string;
+  product_id: string;
+  subdomain?: string;
+  custom_domain?: string;
+  billing_mode: PurchaseForUserBillingMode;
+  note?: string;
+  auto_deploy?: boolean;
+}
+
+export type ExternalOrderActionType =
+  | 'suspend'
+  | 'resume'
+  | 'renew'
+  | 'delete'
+  | 'update_domain';
+
+export interface ExternalOrderActionRequest {
+  action: ExternalOrderActionType;
+  days?: number;
+  custom_domain?: string;
+}
+
+export interface ExternalOrderSummary {
+  id: string;
+  user_id: string;
+  product_id: string;
+  subdomain: string | null;
+  custom_domain: string | null;
+  status: DeploymentStatus;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface ExternalAdminStats {
+  total_users: number;
+  active_orders: number;
+  pending_orders: number;
+  today_revenue: number;
+  active_demos: number;
+}
+
+export type ExternalUserStatus = 'active' | 'banned';
+export type ExternalUserRole = 'user' | 'reseller' | 'admin';
+
+export interface ExternalUserPatchRequest {
+  status?: ExternalUserStatus;
+  role?: ExternalUserRole;
+  new_password?: string;
+}
+
+export type CouponDiscountType = 'percent' | 'fixed';
+
+export interface CouponRecord {
+  id: string;
+  code: string;
+  discount_type: CouponDiscountType;
+  discount_value: number;
+  max_uses: number | null;
+  used_count: number;
+  is_active: boolean;
+  expires_at: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface ExternalProductPatchRequest {
+  price?: number;
+  is_active?: boolean;
+  maintenance_mode?: boolean;
+}
+
+export interface OutgoingWebhookConfig {
+  enabled: boolean;
+  telegram_webhook_url: string;
+  telegram_bot_token_configured: boolean;
+  telegram_bot_token_hint: string | null;
+  admin_chat_id: string;
+}
+
+export interface AdminApiKeyRecord {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: AdminApiScope[];
+  is_active: boolean;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface WalletTransactionRecord {
+  id: string;
+  user_id: string;
+  type: 'credit' | 'debit';
+  amount: number;
+  balance_after: number;
+  reason: string;
+  actor: string;
+  created_at: string;
+}
+
+export type ExternalDemoBuildStatus = 'queued' | 'building' | 'live' | 'failed';
+
+export interface ExternalDemoSummary {
+  id: string;
+  project_id: string;
+  project_slug: string;
+  project_name: string;
+  subdomain: string | null;
+  demo_url: string | null;
+  status: ExternalDemoBuildStatus;
+  dns_status: string | null;
+  github_run_url: string | null;
+  last_error: string | null;
+  last_deployed_at: string;
+}
+
+export interface PluginManifestSchema {
+  name: string;
+  version: string;
+  description?: string;
+  author?: string;
+  category?: string;
+  homepage?: string;
+  template_repo?: string;
+  commands?: string[];
+  permissions?: string[];
+  tags?: string[];
+}
+
+export interface InstalledPluginRecord {
+  id: string;
+  name: string;
+  version: string;
+  source_url: string;
+  manifest: PluginManifestSchema;
+  is_enabled: boolean;
+  installed_at: string;
+}

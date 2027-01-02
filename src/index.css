@@ -47,6 +47,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Automatically hide floating mobile Dock & Support button whenever any modal dialog is open */
+body:has([role="dialog"]) .zx-floating-dock,
+body:has([role="dialog"]) .zx-floating-support {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  visibility: hidden !important;
+}
+
 /* Crisp Translucent Obsidian Surface System (lets Live3DBackground & ZxStudio marks shine through cleanly) */
 .awd-surface {
   background: rgba(12, 15, 29, 0.6);

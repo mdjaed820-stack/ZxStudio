@@ -304,7 +304,7 @@ export function DemoBuildModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="demo-build-modal-title"
@@ -312,20 +312,20 @@ export function DemoBuildModal({
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-2xl bg-[#0b0c12] border border-white/[0.1] shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
-        {/* Header */}
-        <div className="px-5 py-4 border-b border-white/[0.08] flex items-start justify-between gap-3">
+      <div className="relative z-[110] w-full max-w-lg rounded-2xl bg-[#0b0c12] border border-white/[0.12] shadow-2xl overflow-hidden max-h-[90dvh] flex flex-col">
+        {/* Sticky Header */}
+        <div className="shrink-0 sticky top-0 z-10 bg-[#0b0c12]/95 backdrop-blur-md px-4 sm:px-5 py-3.5 sm:py-4 border-b border-white/[0.08] flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h2
                 id="demo-build-modal-title"
-                className="text-base font-bold text-white flex items-center gap-2"
+                className="text-sm sm:text-base font-bold text-white flex items-center gap-2"
               >
                 <Rocket className="h-4 w-4 text-violet-400 shrink-0" aria-hidden="true" />
                 Deploy Demo Web Build
               </h2>
-              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                <InfinityIcon className="h-3 w-3" aria-hidden="true" />
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 whitespace-nowrap">
+                <InfinityIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
                 Unlimited Demo Builds
               </span>
             </div>
@@ -338,13 +338,14 @@ export function DemoBuildModal({
             disabled={submitting}
             onClick={onClose}
             aria-label="Close demo build modal"
-            className="h-8 w-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.08] disabled:opacity-50"
+            className="h-8 w-8 shrink-0 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.08] disabled:opacity-50"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
+        <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden">
+          <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-5 py-4 pb-6 space-y-4">
           {/* Dedicated Demo Account Info */}
           <div className="rounded-xl bg-[#070910] border border-white/[0.08] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-slate-400">Demo Worker Account</span>
@@ -399,7 +400,7 @@ export function DemoBuildModal({
             <div
               role="radiogroup"
               aria-label="Demo Domain Mode"
-              className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#070910] border border-white/[0.08]"
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#070910] border border-white/[0.08]"
             >
               <button
                 type="button"
@@ -409,14 +410,14 @@ export function DemoBuildModal({
                   setDomainMode('auto_subdomain');
                   setError(null);
                 }}
-                className={`h-10 px-3 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
+                className={`h-9 sm:h-10 px-2.5 sm:px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 transition-colors ${
                   domainMode === 'auto_subdomain'
                     ? 'bg-indigo-600 text-white shadow'
                     : 'text-slate-400 hover:text-white hover:bg-white/[0.04]'
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                Auto Subdomain
+                <span>Auto</span>
               </button>
               <button
                 type="button"
@@ -426,14 +427,14 @@ export function DemoBuildModal({
                   setDomainMode('custom_domain');
                   setError(null);
                 }}
-                className={`h-10 px-3 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors ${
+                className={`h-9 sm:h-10 px-2.5 sm:px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 transition-colors ${
                   domainMode === 'custom_domain'
                     ? 'bg-indigo-600 text-white shadow'
                     : 'text-slate-400 hover:text-white hover:bg-white/[0.04]'
                 }`}
               >
                 <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                Custom Subdomain / Domain
+                <span>Custom Domain</span>
               </button>
             </div>
           </div>
@@ -645,20 +646,22 @@ export function DemoBuildModal({
             </div>
           )}
 
-          {/* Actions */}
-          <div className="flex items-center justify-end gap-2 pt-2 border-t border-white/[0.08]">
+          </div>
+
+          {/* Sticky Footer Actions */}
+          <div className="shrink-0 sticky bottom-0 z-10 bg-[#0b0c12]/95 backdrop-blur-md px-4 sm:px-5 py-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t border-white/[0.08] flex items-center justify-end gap-2">
             <button
               type="button"
               disabled={submitting}
               onClick={onClose}
-              className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06] disabled:opacity-50"
+              className="h-10 px-4 rounded-lg border border-white/[0.12] text-xs font-medium text-slate-300 hover:bg-white/[0.06] disabled:opacity-50 whitespace-nowrap"
             >
               {result?.ok ? 'Done' : 'Cancel'}
             </button>
             <button
               type="submit"
               disabled={submitting || isCustomBlocked}
-              className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 disabled:opacity-50"
+              className="awd-btn-primary h-10 px-4 rounded-lg text-xs font-medium text-white inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
             >
               {submitting ? (
                 <>
