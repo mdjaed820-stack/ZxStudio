@@ -1141,6 +1141,7 @@ export async function resolveWorkerOutputHostnameFromCloudflare(
 export async function attachWorkerCustomDomain(options: {
   workerApiToken?: string | null;
   zoneApiToken?: string | null;
+  extraTokens?: Array<string | null | undefined>;
   accountId: string;
   zoneId: string;
   hostname: string;
@@ -1157,23 +1158,32 @@ export async function attachWorkerCustomDomain(options: {
 
   const tokenCandidates = Array.from(
     new Set(
-      [options.workerApiToken?.trim(), options.zoneApiToken?.trim()].filter(
-        (t): t is string => Boolean(t)
-      )
+      [
+        options.workerApiToken?.trim(),
+        options.zoneApiToken?.trim(),
+        ...(options.extraTokens ?? []).map((t) => t?.trim()),
+      ].filter((t): t is string => Boolean(t))
     )
   );
 
   if (!cleanAccountId || !cleanZoneId || !cleanHostname || !cleanService || tokenCandidates.length === 0) {
+    const missing: string[] = [];
+    if (!cleanAccountId) missing.push('account_id');
+    if (!cleanZoneId) missing.push('zone_id');
+    if (!cleanHostname) missing.push('hostname');
+    if (!cleanService) missing.push('worker service name');
+    if (tokenCandidates.length === 0) missing.push('Cloudflare API token');
     return {
       ok: false,
-      error: 'Account ID, Zone ID, hostname, Worker service name, and API token are required for Workers Custom Domain.',
+      error: `Workers Custom Domain attachment missing required field(s): ${missing.join(', ')}.`,
     };
   }
 
   // Strict Root Domain Protection: never overwrite or delete a bare root/apex domain
   const dnsVerifyToken = (options.zoneApiToken || tokenCandidates[0]).trim();
-  const zoneDetails = await fetchZoneDetails(dnsVerifyToken, cleanZoneId);
-  const resolvedRoot = options.rootDomain?.trim().toLowerCase() || zoneDetails?.name || null;
+  const explicitRoot = options.rootDomain?.trim().toLowerCase() || null;
+  const zoneDetails = explicitRoot ? null : await fetchZoneDetails(dnsVerifyToken, cleanZoneId);
+  const resolvedRoot = explicitRoot || zoneDetails?.name || null;
   if (!isStrictSubdomainHost(cleanHostname, resolvedRoot)) {
     return {
       ok: false,
@@ -1291,10 +1301,21 @@ export async function attachWorkerCustomDomain(options: {
         };
       }
 
-      lastError = formatCfApiErrors(
+      const rawCfErr = formatCfApiErrors(
         payload?.errors,
         `Workers Custom Domain API failed (HTTP ${res.status}).`
       );
+      if (
+        res.status === 401 ||
+        res.status === 403 ||
+        /authentication error|unauthorized|permission|10000|9109/i.test(rawCfErr)
+      ) {
+        lastError = `${rawCfErr} — Verify the Cloudflare API token has Account "Workers Scripts:Edit" and Zone "Workers Routes:Edit" + "DNS:Edit" permissions for zone_id ${cleanZoneId}.`;
+      } else if (/zone|7003|10002|not found|does not belong/i.test(rawCfErr)) {
+        lastError = `${rawCfErr} (zone_id=${cleanZoneId}, account_id=${cleanAccountId}). Verify zone_id is valid and belongs to the same Cloudflare account as Worker "${cleanService}".`;
+      } else {
+        lastError = rawCfErr;
+      }
     } catch (err) {
       lastError = err instanceof Error ? err.message : 'Unable to reach Workers Custom Domain API.';
     }

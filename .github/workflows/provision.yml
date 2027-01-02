@@ -118,6 +118,7 @@ jobs:
           CTX_CUSTOM_DOMAIN=$(jq -r '.custom_domain // .domain // empty' "$HTTP_BODY")
           CUSTOM_DOMAIN="${CTX_CUSTOM_DOMAIN:-${INPUT_CUSTOM_DOMAIN:-}}"
           CTX_ZONE_NAME=$(jq -r '.zone_name // empty' "$HTTP_BODY")
+          CTX_ZONE_ID=$(jq -r '.cloudflare_zone_id // empty' "$HTTP_BODY")
           ZONE_NAME="${CTX_ZONE_NAME:-${INPUT_ZONE_NAME:-}}"
           D1_NAME=$(jq -r '.d1_database_name // .client_d1_name // empty' "$HTTP_BODY")
           CTX_D1_ID=$(jq -r '.d1_database_id // .client_d1_id // empty' "$HTTP_BODY")
@@ -185,6 +186,7 @@ jobs:
           {
             echo "CLOUDFLARE_API_TOKEN=${CF_API_TOKEN}"
             echo "CLOUDFLARE_ACCOUNT_ID=${CF_ACCOUNT_ID}"
+            echo "CLOUDFLARE_ZONE_ID=${CTX_ZONE_ID}"
             echo "WORKER_NAME=${WORKER_NAME}"
             echo "CUSTOM_DOMAIN=${CUSTOM_DOMAIN}"
             echo "ZONE_NAME=${ZONE_NAME}"
@@ -355,11 +357,11 @@ jobs:
                   --data-raw "$WDOM_BODY")
                 echo "Cloudflare Workers Custom Domain PUT (${CLEAN_SUBDOMAIN} -> ${WORKER_NAME}) HTTP ${WDOM_HTTP_CODE}"
                 if [ "$WDOM_HTTP_CODE" -lt 200 ] || [ "$WDOM_HTTP_CODE" -ge 300 ]; then
-                  echo "::warning::Workers Custom Domain PUT returned HTTP ${WDOM_HTTP_CODE}: $(cat "$WDOM_RESP")"
+                  echo "::warning::Workers Custom Domain PUT returned HTTP ${WDOM_HTTP_CODE} (verify Workers Routes:Edit & DNS:Edit permissions or zone_id ${RESOLVED_ZONE_ID}): $(cat "$WDOM_RESP"); backend callback will attempt attachment."
                 fi
                 rm -f "$WDOM_RESP"
               else
-                echo "::warning::Could not resolve Zone ID for ${ZONE_LOOKUP_NAME:-$CLEAN_SUBDOMAIN}; backend callback will attempt attachment."
+                echo "::warning::Could not resolve Zone ID for ${ZONE_LOOKUP_NAME:-$CLEAN_SUBDOMAIN} (verify Zone:Read permission); backend callback will attempt attachment."
               fi
             fi
           elif [ -n "$CLEAN_SUBDOMAIN" ] && [ -n "$TARGET_WORKER_URL" ] && [ -n "${ROUTER_ACCOUNT_ID:-}" ] && [ -n "${ROUTER_KV_NAMESPACE_ID:-}" ] && [ -n "${ROUTER_API_TOKEN:-}" ]; then

@@ -1938,6 +1938,8 @@ async function reserveBrandedSubdomainPlan(
     exactFqdn?: string | null;
     excludeDeploymentId?: string | null;
     skipPurposeCheck?: boolean;
+    workerApiToken?: string | null;
+    workerAccountId?: string | null;
   }
 ): Promise<SubdomainTargetResolution> {
   const purpose = options.purpose ?? 'reseller';
@@ -1975,7 +1977,11 @@ async function reserveBrandedSubdomainPlan(
         (await resolveManagedDomainByRootName(env, hostCheck.matchedManagedRoot)) ||
         (options.managedDomainId ? await resolveManagedDomainById(env, options.managedDomainId) : null);
       if (!selectedDomain && isNativeCustomDomainHost(hostCheck.matchedManagedRoot)) {
-        const nativeJahidHost = await resolveNativeJahidHostZone(env).catch(() => null);
+        const nativeJahidHost = await resolveNativeJahidHostZone(
+          env,
+          options.workerApiToken,
+          options.workerAccountId
+        ).catch(() => null);
         if (nativeJahidHost) {
           const ts = nowIso();
           selectedDomain = {
@@ -2079,7 +2085,11 @@ async function reserveBrandedSubdomainPlan(
       : null;
 
   if (!selectedDomain && !options.managedDomainId) {
-    const nativeJahidHost = await resolveNativeJahidHostZone(env).catch(() => null);
+    const nativeJahidHost = await resolveNativeJahidHostZone(
+      env,
+      options.workerApiToken,
+      options.workerAccountId
+    ).catch(() => null);
     if (nativeJahidHost) {
       zoneId = nativeJahidHost.zoneId;
       apiToken = nativeJahidHost.apiToken;
@@ -2317,18 +2327,27 @@ async function provisionAutomatedBrandedSubdomain(
     exactFqdn: options.exactFqdn,
     excludeDeploymentId: options.excludeDeploymentId,
     skipPurposeCheck: options.skipPurposeCheck,
+    workerApiToken: options.workerApiToken,
+    workerAccountId: options.workerAccountId,
   });
 
   if (!plan.configured) {
+    const requestedNative = Boolean(
+      options.exactFqdn && isNativeCustomDomainHost(normalizeKvSubdomainKey(options.exactFqdn))
+    );
     return {
       configured: false,
       ok: false,
-      fqdn: null,
+      fqdn: requestedNative && options.exactFqdn ? normalizeKvSubdomainKey(options.exactFqdn) : null,
       live_url: null,
       record_id: null,
       managed_domain_id: null,
-      dns_status: 'propagating',
-      error: plan.error,
+      dns_status: requestedNative ? 'dns_error' : 'propagating',
+      error:
+        plan.error ??
+        (requestedNative
+          ? 'Missing Cloudflare zone_id or API token permissions (Zone:Read, Workers Routes:Edit, DNS:Edit) for jahid.host. Add jahid.host in Admin -> Managed Domains Pool or grant Zone permissions to the Cloudflare pool API token.'
+          : undefined),
     };
   }
 
@@ -2510,11 +2529,32 @@ async function provisionAutomatedBrandedSubdomain(
   );
 
   // 2. Native Cloudflare Workers Custom Domain API (`*.jahid.host` or same-account Workers)
+  const globalDomainCfg = isNativeCustom
+    ? await resolveMasterDomainRuntimeConfig(env).catch(() => null)
+    : null;
+  const extraCfTokens = [
+    globalDomainCfg?.api_token ?? null,
+    env.CLOUDFLARE_DNS_API_TOKEN?.trim() || null,
+  ];
   const customDomainAccountId = cleanWorkerAccountId || (isNativeCustom ? zoneAccountId : null);
+
+  if (isNativeCustom && !effectiveZoneId) {
+    return {
+      configured: true,
+      ok: false,
+      fqdn,
+      live_url: null,
+      record_id: null,
+      managed_domain_id: managedDomainId,
+      dns_status: 'dns_error',
+      error: `Missing Cloudflare zone_id for "${rootDomain}". Configure "${rootDomain}" with its Zone ID and API token (Zone:Read, Workers Routes:Edit, DNS:Edit) in Admin -> Managed Domains Pool.`,
+    };
+  }
+
   const canTryCustomDomain = Boolean(
     resolvedWorkerName &&
       effectiveZoneId &&
-      (effectiveApiToken || options.workerApiToken) &&
+      (effectiveApiToken || options.workerApiToken || extraCfTokens.some(Boolean)) &&
       (customDomainAccountId || (isNativeCustom && zoneAccountId))
   );
 
@@ -2549,6 +2589,7 @@ async function provisionAutomatedBrandedSubdomain(
       const attached = await attachWorkerCustomDomain({
         workerApiToken: attempt.workerTok,
         zoneApiToken: effectiveApiToken || attempt.workerTok,
+        extraTokens: extraCfTokens,
         accountId: attempt.acctId,
         zoneId: effectiveZoneId,
         hostname: fqdn,
@@ -2582,7 +2623,12 @@ async function provisionAutomatedBrandedSubdomain(
       }
     }
 
-    if (!effectiveApiToken || !cnameTarget) {
+    const isKnownCrossAccountMismatch = Boolean(
+      zoneAccountId && cleanWorkerAccountId && !isSameCloudflareAccount
+    );
+
+    // Do not mask missing Workers Routes:Edit / DNS:Edit / zone_id errors when Worker & Zone are in the same account (or owner unknown)
+    if (!isKnownCrossAccountMismatch || !effectiveApiToken || !cnameTarget) {
       return {
         configured: true,
         ok: false,
@@ -2591,17 +2637,19 @@ async function provisionAutomatedBrandedSubdomain(
         record_id: null,
         managed_domain_id: managedDomainId,
         dns_status: 'dns_error',
-        error: lastAttachResult?.error ?? 'Failed to attach Cloudflare Workers Custom Domain.',
+        error:
+          lastAttachResult?.error ??
+          `Failed to attach Cloudflare Workers Custom Domain (${fqdn} -> ${resolvedWorkerName}, zone_id=${effectiveZoneId}). Check Workers Routes:Edit and DNS:Edit permissions.`,
       };
     }
 
-    // Never create a proxied:true CNAME to *.workers.dev (Error 1014). Fall back to clean remove-then-readd proxied:false + warning.
+    // Cross-account last resort: never create a proxied:true CNAME to *.workers.dev (Error 1014). Fall back to DNS-only CNAME + explicit warning.
     const fallbackDnsOnly = await createProxiedCnameRecord(
       effectiveApiToken,
       effectiveZoneId,
       fqdn,
       cnameTarget,
-      options.comment ?? 'ZxStudio automated subdomain (DNS-only fallback)',
+      options.comment ?? 'ZxStudio automated subdomain (cross-account DNS-only fallback)',
       {
         proxied: false,
         existingRecordId: options.existingRecordId,
@@ -2621,7 +2669,7 @@ async function provisionAutomatedBrandedSubdomain(
         target_host: cnameTarget,
         dns_status: 'propagating',
         routing_mode: 'dns_cname_only',
-        warning: `Workers Custom Domain unavailable (${lastAttachResult?.error ?? 'token lacks Workers Domains permission'}); created DNS-only CNAME (proxied: false) -> ${cnameTarget} to avoid Error 1014.`,
+        warning: `Workers Custom Domain unavailable (${lastAttachResult?.error ?? 'Worker and jahid.host Zone live in different Cloudflare accounts'}); created DNS-only CNAME (proxied: false) -> ${cnameTarget}.`,
       };
     }
 
@@ -10288,13 +10336,13 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
       allowSubdomainFallbackOnSuccess: true,
     });
 
-    if (capturedOutputHost) {
+    if (capturedOutputHost || (isNativeCustom && candidateWorkerName)) {
       const subRes = await provisionAutomatedBrandedSubdomain(c.env, {
         purpose: 'reseller',
         exactFqdn: targetFqdn,
         managedDomainId: dep.managed_domain_id ?? matchedDom?.id ?? null,
         targetUrlOrHost: capturedOutputHost,
-        requireLiveOutputTarget: true,
+        requireLiveOutputTarget: !isNativeCustom,
         existingRecordId: dep.cf_dns_record_id,
         workerAccountId: cfAccountIdRaw,
         workerApiToken: rawWorkerTok,
@@ -10309,7 +10357,9 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
         const syncMsg =
           subRes.routing_mode === 'router_kv'
             ? `Synced to ROUTES_KV: ${targetFqdn} -> https://${capturedOutputHost}`
-            : `Synced ${targetFqdn} -> ${capturedOutputHost} (${subRes.routing_mode ?? 'dns'})`;
+            : subRes.routing_mode === 'worker_custom_domain'
+              ? `Attached Cloudflare Workers Custom Domain: ${targetFqdn} -> Worker ${candidateWorkerName}`
+              : `Synced ${targetFqdn} -> ${capturedOutputHost ?? candidateWorkerName} (${subRes.routing_mode ?? 'dns'})`;
         await c.env.MASTER_DB.prepare(
           `UPDATE deployments
            SET branded_subdomain = ?1,
@@ -10326,7 +10376,7 @@ app.post('/api/admin/deployments/:id/check-subdomain-dns', verifyAdminAuth, asyn
             targetFqdn,
             subRes.record_id,
             subRes.managed_domain_id,
-            `https://${capturedOutputHost}`,
+            capturedOutputHost ? `https://${capturedOutputHost}` : '',
             subRes.dns_status,
             subRes.warning ?? null,
             syncMsg,
@@ -15279,7 +15329,9 @@ async function handleDeployComplete(c: AppContext) {
             {
               kv_http_status: depKvHttpStatus,
               kv_key: targetSubdomainFqdn,
-              kv_value: `https://${capturedOutputHost}`,
+              kv_value: capturedOutputHost ? `https://${capturedOutputHost}` : undefined,
+              worker_name: derivedWorkerName || undefined,
+              dns_record_id: subRes.record_id,
               routing_mode: depRoutingMode,
             }
           );
@@ -15295,7 +15347,9 @@ async function handleDeployComplete(c: AppContext) {
           await writeLog(c, dep.id, 'error', 'dns', nextDepDnsError, {
             kv_http_status: depKvHttpStatus,
             kv_key: targetSubdomainFqdn,
-            kv_value: `https://${capturedOutputHost}`,
+            kv_value: capturedOutputHost ? `https://${capturedOutputHost}` : undefined,
+            worker_name: derivedWorkerName || undefined,
+            account_id: cfAccountIdRaw ?? undefined,
             routing_mode: depRoutingMode,
           });
         }
