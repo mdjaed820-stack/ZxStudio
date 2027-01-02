@@ -67,7 +67,11 @@ import {
   DEFAULT_MANAGED_ROOT_DOMAIN,
   formatBotIntroMessage,
   generateSubdomainLabel,
+  canAccessLiveApi,
+  canDeployCustomDomain,
+  canRunProductionBuild,
   getPublicSiteHost,
+  isDemoAccount,
   isNativeCustomDomainHost,
   isSafeBrandAssetUrl,
   isSafeIntroBannerUrl,
@@ -75,10 +79,12 @@ import {
   isUpgradeAvailable,
   LEGACY_GENERIC_PRODUCT_DESCRIPTION,
   makeR2Prefix,
+  normalizeAccountMode,
   normalizeBotIdSlug,
   normalizeCnameTargetHost,
   normalizeCustomSubdomainLabel,
   normalizeDomain,
+  normalizeFlag,
   normalizePreviewSlug,
   PROTECTED_ROOT_DOMAINS,
   resolveProductDetails,
@@ -87,6 +93,7 @@ import {
   safeHttpsUrl,
   validateHostAgainstProtectedRoots,
   validateTrxId,
+  type AccountMode,
   type AllApisTestResult,
   type ApiDiagnosticCheckResult,
   type BotIntroButton,
@@ -161,6 +168,75 @@ async function writeLog(
       nowIso()
     )
     .run();
+}
+
+async function writeAdminAuditLog(
+  c: AppContext | HonoAppEnv['Bindings'],
+  input: {
+    actor?: string;
+    action: string;
+    targetType?: string;
+    targetId: string;
+    targetLabel?: string | null;
+    level?: LogLevel;
+    message: string;
+    meta?: Record<string, unknown> | null;
+  }
+): Promise<void> {
+  const db = 'env' in c ? c.env.MASTER_DB : c.MASTER_DB;
+  if (!db) return;
+  try {
+    await db
+      .prepare(
+        `INSERT INTO admin_audit_logs
+           (id, actor, action, target_type, target_id, target_label, level, message, meta_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`
+      )
+      .bind(
+        newId('audit'),
+        input.actor ?? 'admin',
+        input.action,
+        input.targetType ?? 'buyer',
+        input.targetId,
+        input.targetLabel ?? null,
+        input.level ?? 'info',
+        input.message,
+        input.meta ? JSON.stringify(input.meta) : null,
+        nowIso()
+      )
+      .run();
+  } catch {
+    // Non-fatal: audit log table may still be initializing in transient environments
+  }
+}
+
+function normalizeBuyerPublicRow(row: Record<string, unknown>) {
+  const accountMode = normalizeAccountMode(
+    typeof row.account_mode === 'string' ? row.account_mode : undefined
+  );
+  const isProd = accountMode === 'production';
+  return {
+    id: String(row.id ?? ''),
+    email: String(row.email ?? ''),
+    full_name: String(row.full_name ?? ''),
+    phone: typeof row.phone === 'string' ? row.phone : null,
+    avatar_url: typeof row.avatar_url === 'string' ? row.avatar_url : null,
+    auth_provider: row.auth_provider === 'google' ? 'google' : 'password',
+    role: row.role === 'admin' ? 'admin' : 'buyer',
+    is_active: row.is_active === 1 || row.is_active === true,
+    account_mode: accountMode,
+    allow_production_build: isProd
+      ? true
+      : normalizeFlag(row.allow_production_build as boolean | number | null | undefined),
+    allow_custom_domain: isProd
+      ? true
+      : normalizeFlag(row.allow_custom_domain as boolean | number | null | undefined),
+    allow_live_api: isProd
+      ? true
+      : normalizeFlag(row.allow_live_api as boolean | number | null | undefined),
+    created_at: String(row.created_at ?? nowIso()),
+    updated_at: typeof row.updated_at === 'string' ? row.updated_at : undefined,
+  };
 }
 
 function parseJsonStringArray(raw: unknown): string[] {
@@ -468,17 +544,21 @@ async function ensureSchema(
     await db
       .prepare(
         `CREATE TABLE IF NOT EXISTS buyers (
-           id            TEXT PRIMARY KEY,
-           email         TEXT NOT NULL UNIQUE,
-           full_name     TEXT NOT NULL,
-           phone         TEXT,
-           avatar_url    TEXT,
-           auth_provider TEXT NOT NULL DEFAULT 'password' CHECK (auth_provider IN ('password', 'google')),
-           password_hash TEXT NOT NULL DEFAULT '',
-           role          TEXT NOT NULL DEFAULT 'buyer' CHECK (role IN ('buyer', 'admin')),
-           is_active     INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-           created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-           updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+           id                     TEXT PRIMARY KEY,
+           email                  TEXT NOT NULL UNIQUE,
+           full_name              TEXT NOT NULL,
+           phone                  TEXT,
+           avatar_url             TEXT,
+           auth_provider          TEXT NOT NULL DEFAULT 'password' CHECK (auth_provider IN ('password', 'google')),
+           password_hash          TEXT NOT NULL DEFAULT '',
+           role                   TEXT NOT NULL DEFAULT 'buyer' CHECK (role IN ('buyer', 'admin')),
+           is_active              INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+           account_mode           TEXT NOT NULL DEFAULT 'production' CHECK (account_mode IN ('demo', 'production')),
+           allow_production_build INTEGER NOT NULL DEFAULT 0 CHECK (allow_production_build IN (0, 1)),
+           allow_custom_domain    INTEGER NOT NULL DEFAULT 0 CHECK (allow_custom_domain IN (0, 1)),
+           allow_live_api         INTEGER NOT NULL DEFAULT 0 CHECK (allow_live_api IN (0, 1)),
+           created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           updated_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          )`
       )
       .run();
@@ -670,6 +750,23 @@ async function ensureSchema(
       )
       .run();
 
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS admin_audit_logs (
+           id           TEXT PRIMARY KEY,
+           actor        TEXT NOT NULL DEFAULT 'admin',
+           action       TEXT NOT NULL,
+           target_type  TEXT NOT NULL DEFAULT 'buyer',
+           target_id    TEXT NOT NULL,
+           target_label TEXT,
+           level        TEXT NOT NULL DEFAULT 'info' CHECK (level IN ('info', 'warn', 'error', 'success')),
+           message      TEXT NOT NULL,
+           meta_json    TEXT,
+           created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         )`
+      )
+      .run();
+
     // 2. Safely add any missing columns to pre-existing tables (never drops or overwrites data)
     const alterStatements = [
       // cf_accounts
@@ -705,6 +802,10 @@ async function ensureSchema(
       `ALTER TABLE buyers ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`,
       `ALTER TABLE buyers ADD COLUMN role TEXT NOT NULL DEFAULT 'buyer'`,
       `ALTER TABLE buyers ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE buyers ADD COLUMN account_mode TEXT NOT NULL DEFAULT 'production'`,
+      `ALTER TABLE buyers ADD COLUMN allow_production_build INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE buyers ADD COLUMN allow_custom_domain INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE buyers ADD COLUMN allow_live_api INTEGER NOT NULL DEFAULT 0`,
       `ALTER TABLE buyers ADD COLUMN updated_at TEXT`,
       // deployments
       `ALTER TABLE deployments ADD COLUMN domain_mode TEXT NOT NULL DEFAULT 'custom_domain'`,
@@ -793,6 +894,9 @@ async function ensureSchema(
       `CREATE INDEX IF NOT EXISTS idx_deployments_account ON deployments (cf_account_id, status)`,
       `CREATE INDEX IF NOT EXISTS idx_deployments_branded_subdomain ON deployments (branded_subdomain)`,
       `CREATE INDEX IF NOT EXISTS idx_deployments_managed_domain ON deployments (managed_domain_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_buyers_account_mode ON buyers (account_mode, allow_production_build)`,
+      `CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs (created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_target ON admin_audit_logs (target_type, target_id, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_deploy_logs_dep ON deployment_logs (deployment_id, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_support_tickets_buyer ON support_tickets (buyer_id, created_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_demo_deployments_project ON demo_deployments (project_id, updated_at DESC)`,
@@ -4550,18 +4654,38 @@ async function verifyBuyerAuth(c: AppContext, next: Next) {
     }
   }
 
-  // Confirm active buyer record exists in D1
+  // Confirm active buyer record exists in D1 and attach live account permission flags
   if (c.env.MASTER_DB) {
     try {
+      await ensureBuyersTable(c.env.MASTER_DB);
       const buyer = await c.env.MASTER_DB.prepare(
-        `SELECT id, email, role, is_active FROM buyers WHERE id = ?1 LIMIT 1`
+        `SELECT id, email, role, is_active, account_mode, allow_production_build, allow_custom_domain, allow_live_api
+         FROM buyers WHERE id = ?1 LIMIT 1`
       )
         .bind(verified.id)
-        .first<{ id: string; email: string; role: 'buyer' | 'admin'; is_active: number }>();
+        .first<{
+          id: string;
+          email: string;
+          role: 'buyer' | 'admin';
+          is_active: number;
+          account_mode: string | null;
+          allow_production_build: number | null;
+          allow_custom_domain: number | null;
+          allow_live_api: number | null;
+        }>();
       if (!buyer || buyer.is_active !== 1) {
         return c.json({ error: 'Unauthorized: account not found or suspended.' }, 401);
       }
-      c.set('user', { id: buyer.id, email: buyer.email, role: buyer.role });
+      const mode = normalizeAccountMode(buyer.account_mode);
+      c.set('user', {
+        id: buyer.id,
+        email: buyer.email,
+        role: buyer.role,
+        account_mode: mode,
+        allow_production_build: mode === 'production' || normalizeFlag(buyer.allow_production_build),
+        allow_custom_domain: mode === 'production' || normalizeFlag(buyer.allow_custom_domain),
+        allow_live_api: mode === 'production' || normalizeFlag(buyer.allow_live_api),
+      });
       await next();
       return;
     } catch {
@@ -5185,6 +5309,10 @@ app.post('/api/auth/signup', async (c: AppContext) => {
           auth_provider: 'password',
           role: 'buyer',
           is_active: true,
+          account_mode: 'production',
+          allow_production_build: true,
+          allow_custom_domain: true,
+          allow_live_api: true,
           created_at: ts,
         },
       },
@@ -5216,22 +5344,12 @@ app.post('/api/auth/login', async (c: AppContext) => {
 
     await ensureBuyersTable(c.env.MASTER_DB);
     const buyer = await c.env.MASTER_DB.prepare(
-      `SELECT id, email, full_name, phone, avatar_url, auth_provider, password_hash, role, is_active, created_at
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, password_hash, role, is_active,
+              account_mode, allow_production_build, allow_custom_domain, allow_live_api, created_at, updated_at
        FROM buyers WHERE email = ?1 LIMIT 1`
     )
       .bind(email)
-      .first<{
-        id: string;
-        email: string;
-        full_name: string;
-        phone: string | null;
-        avatar_url: string | null;
-        auth_provider: 'password' | 'google';
-        password_hash: string;
-        role: 'buyer' | 'admin';
-        is_active: number;
-        created_at: string;
-      }>();
+      .first<Record<string, unknown>>();
 
     if (!buyer) {
       return c.json({ error: 'Invalid email or password.' }, 401);
@@ -5239,35 +5357,27 @@ app.post('/api/auth/login', async (c: AppContext) => {
     if (buyer.is_active !== 1) {
       return c.json({ error: 'This account is currently suspended. Contact support.' }, 403);
     }
-    if (!buyer.password_hash) {
+    const passwordHash = typeof buyer.password_hash === 'string' ? buyer.password_hash : '';
+    if (!passwordHash) {
       return c.json({ error: 'This account uses Google Sign-In. Please continue with Google.' }, 401);
     }
 
-    const ok = await verifyPasswordSafe(password, buyer.password_hash);
+    const ok = await verifyPasswordSafe(password, passwordHash);
     if (!ok) {
       return c.json({ error: 'Invalid email or password.' }, 401);
     }
 
+    const publicBuyer = normalizeBuyerPublicRow(buyer);
     const signingSecret = await resolveSessionSigningSecret(c.env);
     const sessionToken = await createBuyerSessionToken(
-      { id: buyer.id, email: buyer.email, role: buyer.role },
+      { id: publicBuyer.id, email: publicBuyer.email, role: publicBuyer.role },
       signingSecret
     );
     c.header('Set-Cookie', buildBuyerSessionCookie(c, sessionToken, 604800));
 
     return c.json({
       ok: true,
-      user: {
-        id: buyer.id,
-        email: buyer.email,
-        full_name: buyer.full_name,
-        phone: buyer.phone,
-        avatar_url: buyer.avatar_url,
-        auth_provider: buyer.auth_provider,
-        role: buyer.role,
-        is_active: true,
-        created_at: buyer.created_at,
-      },
+      user: publicBuyer,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unable to sign in.';
@@ -5296,7 +5406,8 @@ app.get('/api/auth/me', async (c: AppContext) => {
 
     await ensureBuyersTable(c.env.MASTER_DB);
     const buyer = await c.env.MASTER_DB.prepare(
-      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active, created_at
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active,
+              account_mode, allow_production_build, allow_custom_domain, allow_live_api, created_at, updated_at
        FROM buyers WHERE id = ?1 LIMIT 1`
     )
       .bind(verified.id)
@@ -5307,10 +5418,7 @@ app.get('/api/auth/me', async (c: AppContext) => {
     }
 
     return c.json({
-      user: {
-        ...buyer,
-        is_active: true,
-      },
+      user: normalizeBuyerPublicRow(buyer),
     });
   } catch {
     return c.json({ user: null });
@@ -5690,17 +5798,21 @@ app.post('/api/client/request-update', async (c: AppContext) => {
   }
 
   const dep = await c.env.MASTER_DB.prepare(
-    `SELECT d.id, d.domain_normalized, d.status, d.cf_account_id, d.client_d1_id,
+    `SELECT d.id, d.buyer_id, d.domain_normalized, d.status, d.cf_account_id, d.client_d1_id,
             d.deployed_version, d.expires_at, d.update_token_hash,
-            p.slug AS project_slug, p.bundle_version
+            p.slug AS project_slug, p.bundle_version,
+            b.role AS owner_role, b.account_mode AS owner_account_mode,
+            b.allow_production_build AS owner_allow_production_build
      FROM deployments d
      JOIN catalog_projects p ON p.id = d.project_id
+     LEFT JOIN buyers b ON b.id = d.buyer_id
      WHERE d.id = ?1
      LIMIT 1`
   )
     .bind(deploymentId)
     .first<{
       id: string;
+      buyer_id: string;
       domain_normalized: string;
       status: string;
       cf_account_id: string | null;
@@ -5710,6 +5822,9 @@ app.post('/api/client/request-update', async (c: AppContext) => {
       update_token_hash: string | null;
       project_slug: string;
       bundle_version: string;
+      owner_role: 'buyer' | 'admin' | null;
+      owner_account_mode: string | null;
+      owner_allow_production_build: number | null;
     }>();
 
   if (!dep || !dep.update_token_hash) {
@@ -5719,6 +5834,22 @@ app.post('/api/client/request-update', async (c: AppContext) => {
   const providedHash = await sha256Hex(rawUpdateToken);
   if (!timingSafeEqual(providedHash, dep.update_token_hash)) {
     return c.json({ error: 'Update token verification failed.' }, 403);
+  }
+
+  if (
+    !canRunProductionBuild({
+      role: dep.owner_role ?? 'buyer',
+      account_mode: dep.owner_account_mode,
+      allow_production_build: dep.owner_allow_production_build,
+    })
+  ) {
+    return c.json(
+      {
+        error:
+          'Demo account is sandboxed. An administrator must enable Production Build Access to trigger production updates.',
+      },
+      403
+    );
   }
 
   if (!dep.cf_account_id) {
@@ -5772,7 +5903,7 @@ app.post('/api/client/request-update', async (c: AppContext) => {
   }
 });
 
-// POST /api/orders — Create payment-gated order (custom domain or free preview subdomain) & initiate TakaPulse checkout
+// POST /api/orders — Create payment-gated order (or instant production-level demo build when granted) & initiate TakaPulse checkout
 app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
   const user = c.get('user')!;
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -5785,12 +5916,22 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
     payment_mode?: 'takapulse' | 'manual';
   };
 
+  if (!canRunProductionBuild(user)) {
+    return c.json(
+      {
+        error:
+          'This demo account is sandboxed and cannot trigger production builds. Ask an administrator to enable Production Build Access or switch the account to Production.',
+      },
+      403
+    );
+  }
+
   if (!body.project_id || typeof body.project_id !== 'string') {
     return c.json({ error: 'project_id is required.' }, 400);
   }
 
   const project = await c.env.MASTER_DB.prepare(
-    `SELECT id, name, capacity_weight, price_bdt, domain_mode, bundle_version, is_active
+    `SELECT id, name, capacity_weight, price_bdt, billing_days, domain_mode, bundle_version, is_active
      FROM catalog_projects WHERE id = ?1 AND is_active = 1 LIMIT 1`
   )
     .bind(body.project_id)
@@ -5799,6 +5940,7 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
       name: string;
       capacity_weight: CapacityWeight;
       price_bdt: number;
+      billing_days: number | null;
       domain_mode: DomainMode | null;
       bundle_version: string;
       is_active: number;
@@ -5867,6 +6009,18 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
     project.domain_mode === 'free_subdomain' ? 'free_subdomain' : 'custom_domain';
   const deploymentId = newId('dep');
   const usePreview = projectDomainMode === 'custom_domain' && Boolean(body.use_preview_subdomain);
+
+  // Enforce custom domain / subdomain deployment permission on demo accounts
+  if (!usePreview && projectDomainMode === 'custom_domain' && !canDeployCustomDomain(user)) {
+    return c.json(
+      {
+        error:
+          'Custom domain deployment is disabled for this demo account. Ask an administrator to enable Custom Domain / Subdomain Deployment.',
+      },
+      403
+    );
+  }
+
   let targetDomain = '';
 
   if (projectDomainMode === 'free_subdomain') {
@@ -5901,15 +6055,25 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
     }
   }
 
+  // Production-Level Demo Grant: demo accounts with allow_production_build can run real
+  // production builds & D1/subdomain provisioning immediately without requiring a paid plan switch.
+  const isProdEnabledDemoGrant = isDemoAccount(user) && normalizeFlag(user.allow_production_build);
+  const billedAmountBdt = isProdEnabledDemoGrant ? 0 : effectiveAmountBdt;
+
   const r2Prefix = makeR2Prefix(deploymentId);
   const ts = nowIso();
-  const provider: 'takapulse' | 'manual' = body.payment_mode === 'manual' ? 'manual' : 'takapulse';
+  const provider: 'takapulse' | 'manual' =
+    isProdEnabledDemoGrant || body.payment_mode === 'manual' ? 'manual' : 'takapulse';
 
   let gatewayInvoiceId: string | null = null;
   let gatewayCheckoutUrl: string | null = null;
 
-  const tpConfig = provider === 'takapulse' ? await resolveTakaPulseRuntimeConfig(c.env) : null;
+  const tpConfig =
+    !isProdEnabledDemoGrant && provider === 'takapulse'
+      ? await resolveTakaPulseRuntimeConfig(c.env)
+      : null;
   if (
+    !isProdEnabledDemoGrant &&
     provider === 'takapulse' &&
     tpConfig?.enabled &&
     tpConfig.baseUrl &&
@@ -5920,7 +6084,7 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
       gatewayUrl: tpConfig.baseUrl,
       apiKey: tpConfig.brandKey,
       orderId: deploymentId,
-      amountBdt: effectiveAmountBdt,
+      amountBdt: billedAmountBdt,
       domain: targetDomain,
       packageName: selectedVersionLabel ? `${project.name} (${selectedVersionLabel})` : project.name,
       customerName: user.email.split('@')[0] ?? 'Customer',
@@ -5936,7 +6100,7 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
     }
   }
 
-  // NOTE: cf_account_id and cf_zone_id remain NULL until payment is verified!
+  // NOTE: cf_account_id and cf_zone_id remain NULL until payment is verified (or demo production grant allocates below)
   await c.env.MASTER_DB.prepare(
     `INSERT INTO deployments (
        id, buyer_id, project_id, cf_account_id, domain, domain_normalized, domain_mode,
@@ -5956,7 +6120,7 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
       usePreview ? 1 : 0,
       project.capacity_weight,
       r2Prefix,
-      effectiveAmountBdt,
+      billedAmountBdt,
       selectedReleaseId,
       selectedReleaseTag,
       selectedVersionLabel,
@@ -5970,11 +6134,13 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
   await writeLog(
     c,
     deploymentId,
-    'info',
+    isProdEnabledDemoGrant ? 'success' : 'info',
     'order',
-    gatewayCheckoutUrl
-      ? `Order created (${projectDomainMode}) for ${targetDomain}${selectedVersionLabel ? ` [${selectedVersionLabel}]` : ''}${usePreview ? ' (preview subdomain)' : ''}. TakaPulse invoice ${gatewayInvoiceId} generated.`
-      : `Order created (${projectDomainMode}) for ${targetDomain}${selectedVersionLabel ? ` [${selectedVersionLabel}]` : ''}${usePreview ? ' (preview subdomain)' : ''}. Payment required before allocation.`,
+    isProdEnabledDemoGrant
+      ? `Production-enabled demo order created (${projectDomainMode}) for ${targetDomain}${selectedVersionLabel ? ` [${selectedVersionLabel}]` : ''}. Auto-provisioning unlocked without paid plan switch.`
+      : gatewayCheckoutUrl
+        ? `Order created (${projectDomainMode}) for ${targetDomain}${selectedVersionLabel ? ` [${selectedVersionLabel}]` : ''}${usePreview ? ' (preview subdomain)' : ''}. TakaPulse invoice ${gatewayInvoiceId} generated.`
+        : `Order created (${projectDomainMode}) for ${targetDomain}${selectedVersionLabel ? ` [${selectedVersionLabel}]` : ''}${usePreview ? ' (preview subdomain)' : ''}. Payment required before allocation.`,
     {
       project_id: project.id,
       product_release_id: selectedReleaseId,
@@ -5982,8 +6148,39 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
       domain_mode: projectDomainMode,
       payment_provider: provider,
       gateway_invoice_id: gatewayInvoiceId,
+      demo_prod_grant: isProdEnabledDemoGrant,
     }
   );
+
+  let finalStatus: string = 'awaiting_payment';
+  let liveUrl: string | null = null;
+  let workersDevUrl: string | null = null;
+  let demoGrantAllocationError: string | null = null;
+
+  if (isProdEnabledDemoGrant) {
+    const grantTrxId = `DEMO_PROD_${deploymentId.slice(-8).toUpperCase()}`;
+    const allocated = await allocateBestFitAndCreateZone(
+      c,
+      {
+        id: deploymentId,
+        domain_normalized: targetDomain,
+        domain_mode: projectDomainMode,
+        capacity_weight: project.capacity_weight,
+        payment_trx_id: grantTrxId,
+        billing_days: Math.max(7, Number(project.billing_days) || 30),
+        bundle_version: project.bundle_version,
+      },
+      `demo_prod_grant:${user.id}`,
+      'Production-Level Demo Grant'
+    );
+    if (allocated.ok) {
+      finalStatus = allocated.status;
+      liveUrl = allocated.live_url;
+      workersDevUrl = allocated.workers_dev_url;
+    } else {
+      demoGrantAllocationError = allocated.error;
+    }
+  }
 
   return c.json(
     {
@@ -5992,18 +6189,22 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
         domain: targetDomain,
         domain_mode: projectDomainMode,
         workers_dev: true,
+        workers_dev_url: workersDevUrl,
+        live_url: liveUrl,
         is_preview_subdomain: usePreview,
         project_id: project.id,
         project_name: project.name,
-        amount_bdt: effectiveAmountBdt,
+        amount_bdt: billedAmountBdt,
         product_release_id: selectedReleaseId,
         release_tag: selectedReleaseTag,
         version_label: selectedVersionLabel,
         payment_provider: provider,
         gateway_invoice_id: gatewayInvoiceId,
         gateway_checkout_url: gatewayCheckoutUrl,
-        status: 'awaiting_payment',
+        status: finalStatus,
       },
+      demo_prod_grant: isProdEnabledDemoGrant,
+      allocation_warning: demoGrantAllocationError,
       checkout_url: gatewayCheckoutUrl,
       invoice_id: gatewayInvoiceId,
     },
@@ -6619,6 +6820,15 @@ async function detachCustomDomainFromDeployment(
 // POST /api/buyer/deployments/:id/attach-domain & /api/orders/:id/attach-domain — Add or connect buyer's custom domain
 async function handleBuyerAttachDomain(c: AppContext) {
   const user = c.get('user')!;
+  if (!canDeployCustomDomain(user)) {
+    return c.json(
+      {
+        error:
+          'Custom domain deployment is restricted for sandboxed demo accounts. Ask an administrator to enable Custom Domain / Subdomain Deployment.',
+      },
+      403
+    );
+  }
   const deploymentId = c.req.param('id') ?? '';
   if (!deploymentId) return c.json({ error: 'Order ID is required.' }, 400);
   const body = (await c.req.json().catch(() => ({}))) as { domain?: string };
@@ -6972,6 +7182,16 @@ async function verifyDeploymentDomainAndSsl(
 // POST /api/buyer/deployments/:id/check-domain-ssl & /api/orders/:id/check-domain-ssl
 async function handleBuyerCheckDomainSsl(c: AppContext) {
   const user = c.get('user')!;
+  if (!canAccessLiveApi(user)) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          'Live Cloudflare DNS/SSL checks are restricted for sandboxed demo accounts. Enable Live API Access in Admin Panel.',
+      },
+      403
+    );
+  }
   const deploymentId = (c.req.param('id') ?? '').trim();
   if (!deploymentId) return c.json({ ok: false, error: 'Order ID is required.' }, 400);
   return verifyDeploymentDomainAndSsl(c, deploymentId, 'buyer', user.id);
@@ -7104,6 +7324,16 @@ app.post('/api/internal/usage/record', async (c: AppContext) => {
 // POST /api/buyer/deployments/:id/request-update & /api/orders/:id/request-update — Authenticated buyer update trigger
 async function handleBuyerRequestUpdate(c: AppContext) {
   const user = c.get('user')!;
+  if (!canRunProductionBuild(user)) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          'This demo account is sandboxed and cannot trigger production builds or updates. Enable Production Build Access in Admin Panel.',
+      },
+      403
+    );
+  }
   const deploymentId = (c.req.param('id') ?? '').trim();
   if (!deploymentId) return c.json({ error: 'Order ID is required.' }, 400);
 
@@ -7228,6 +7458,16 @@ app.post('/api/buyer/deployments/:id/renew', verifyBuyerAuth, async (c: AppConte
 // POST /api/buyer/deployments/:id/force-sync-kv & /api/orders/:id/force-sync-kv — 1-click buyer KV route sync
 async function handleBuyerForceSyncKv(c: AppContext) {
   const user = c.get('user')!;
+  if (!canAccessLiveApi(user)) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          'Live route sync and Cloudflare API calls are restricted for sandboxed demo accounts. Enable Live API Access in Admin Panel.',
+      },
+      403
+    );
+  }
   const deploymentId = (c.req.param('id') ?? '').trim();
   if (!deploymentId) return c.json({ error: 'Order ID is required.' }, 400);
 
@@ -11879,36 +12119,342 @@ app.get('/api/admin/deployments', verifyAdminAuth, async (c: AppContext) => {
   }
 });
 
-// GET /api/admin/buyers — Real buyer accounts stored in D1 (never returns password_hash)
+// GET /api/admin/buyers — Real buyer & demo accounts stored in D1 (never returns password_hash)
 app.get('/api/admin/buyers', verifyAdminAuth, async (c: AppContext) => {
   try {
     await ensureBuyersTable(c.env.MASTER_DB);
     const rows = await c.env.MASTER_DB.prepare(
-      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active, created_at
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active,
+              account_mode, allow_production_build, allow_custom_domain, allow_live_api, created_at, updated_at
        FROM buyers
        ORDER BY created_at DESC`
     ).all<Record<string, unknown>>();
     return c.json({
-      buyers: rows.results.map((r: Record<string, unknown>) => ({
-        ...r,
-        is_active: r.is_active === 1,
-      })),
+      buyers: rows.results.map((r: Record<string, unknown>) => normalizeBuyerPublicRow(r)),
     });
   } catch {
     return c.json({ buyers: [] });
   }
 });
 
-// GET /api/admin/logs — Recent real deployment logs from D1
+// POST /api/admin/buyers — Admin creates a buyer or demo/trial account with explicit permission flags
+app.post('/api/admin/buyers', verifyAdminAuth, async (c: AppContext) => {
+  try {
+    await ensureBuyersTable(c.env.MASTER_DB);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      full_name?: string;
+      email?: string;
+      phone?: string | null;
+      password?: string;
+      account_mode?: AccountMode;
+      allow_production_build?: boolean;
+      allow_custom_domain?: boolean;
+      allow_live_api?: boolean;
+    };
+
+    const fullName = (body.full_name ?? '').trim().slice(0, 80);
+    const email = (body.email ?? '').trim().toLowerCase();
+    const phone = (body.phone ?? '').trim().slice(0, 32) || null;
+    const accountMode: AccountMode = body.account_mode === 'demo' ? 'demo' : 'production';
+    const allowProductionBuild =
+      accountMode === 'production' ? 1 : body.allow_production_build === true ? 1 : 0;
+    const allowCustomDomain =
+      accountMode === 'production' ? 1 : body.allow_custom_domain === true ? 1 : 0;
+    const allowLiveApi = accountMode === 'production' ? 1 : body.allow_live_api === true ? 1 : 0;
+
+    if (fullName.length < 2) {
+      return c.json({ ok: false, error: 'Full name must be at least 2 characters.' }, 400);
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return c.json({ ok: false, error: 'Enter a valid email address.' }, 400);
+    }
+
+    const existing = await c.env.MASTER_DB.prepare(
+      `SELECT id FROM buyers WHERE email = ?1 LIMIT 1`
+    )
+      .bind(email)
+      .first<{ id: string }>();
+    if (existing) {
+      return c.json({ ok: false, error: 'A buyer account with this email already exists.' }, 409);
+    }
+
+    const buyerId = newId('buyer');
+    const ts = nowIso();
+    const rawPassword =
+      typeof body.password === 'string' && body.password.trim().length >= 6
+        ? body.password.trim()
+        : '';
+    const passwordHash = rawPassword ? await hashPasswordSafe(rawPassword) : '';
+
+    await c.env.MASTER_DB.prepare(
+      `INSERT INTO buyers (
+         id, email, full_name, phone, avatar_url, auth_provider, password_hash, role, is_active,
+         account_mode, allow_production_build, allow_custom_domain, allow_live_api, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, NULL, 'password', ?5, 'buyer', 1, ?6, ?7, ?8, ?9, ?10, ?10)`
+    )
+      .bind(
+        buyerId,
+        email,
+        fullName,
+        phone,
+        passwordHash,
+        accountMode,
+        allowProductionBuild,
+        allowCustomDomain,
+        allowLiveApi,
+        ts
+      )
+      .run();
+
+    await writeAdminAuditLog(c, {
+      action: 'buyer.created',
+      targetType: 'buyer',
+      targetId: buyerId,
+      targetLabel: email,
+      level: 'success',
+      message: `Admin created ${accountMode === 'demo' ? 'demo' : 'production'} account ${email} (Prod Build: ${allowProductionBuild ? 'ON' : 'OFF'}, Live API: ${allowLiveApi ? 'ON' : 'OFF'}, Custom Domains: ${allowCustomDomain ? 'ON' : 'OFF'}).`,
+      meta: {
+        account_mode: accountMode,
+        allow_production_build: Boolean(allowProductionBuild),
+        allow_custom_domain: Boolean(allowCustomDomain),
+        allow_live_api: Boolean(allowLiveApi),
+      },
+    });
+
+    const created = await c.env.MASTER_DB.prepare(
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active,
+              account_mode, allow_production_build, allow_custom_domain, allow_live_api, created_at, updated_at
+       FROM buyers WHERE id = ?1 LIMIT 1`
+    )
+      .bind(buyerId)
+      .first<Record<string, unknown>>();
+
+    return c.json({ ok: true, buyer: created ? normalizeBuyerPublicRow(created) : null }, 201);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to create account.';
+    return c.json({ ok: false, error: message }, 500);
+  }
+});
+
+// PATCH / PUT /api/admin/buyers/:id — Update buyer/demo permissions & active state with immutable audit log
+async function handleAdminUpdateBuyer(c: AppContext) {
+  try {
+    await ensureBuyersTable(c.env.MASTER_DB);
+    const buyerId = (c.req.param('id') ?? '').trim();
+    if (!buyerId) {
+      return c.json({ ok: false, error: 'Buyer ID is required.' }, 400);
+    }
+
+    const existing = await c.env.MASTER_DB.prepare(
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active,
+              account_mode, allow_production_build, allow_custom_domain, allow_live_api, created_at, updated_at
+       FROM buyers WHERE id = ?1 LIMIT 1`
+    )
+      .bind(buyerId)
+      .first<Record<string, unknown>>();
+
+    if (!existing) {
+      return c.json({ ok: false, error: 'Account not found.' }, 404);
+    }
+
+    const prev = normalizeBuyerPublicRow(existing);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      full_name?: string;
+      phone?: string | null;
+      is_active?: boolean;
+      account_mode?: AccountMode;
+      allow_production_build?: boolean;
+      allow_custom_domain?: boolean;
+      allow_live_api?: boolean;
+    };
+
+    const nextFullName =
+      typeof body.full_name === 'string' && body.full_name.trim().length >= 2
+        ? body.full_name.trim().slice(0, 80)
+        : prev.full_name;
+    const nextPhone =
+      body.phone !== undefined
+        ? (typeof body.phone === 'string' ? body.phone.trim().slice(0, 32) || null : null)
+        : prev.phone;
+    const nextIsActive = typeof body.is_active === 'boolean' ? body.is_active : prev.is_active;
+
+    let nextMode: AccountMode = prev.account_mode;
+    if (body.account_mode === 'demo' || body.account_mode === 'production') {
+      nextMode = body.account_mode;
+    }
+
+    // When switching from production -> demo without explicit flags, default demo flags to sandboxed (false)
+    const switchingToDemo = prev.account_mode !== 'demo' && nextMode === 'demo';
+    const nextAllowProdBuild =
+      nextMode === 'production'
+        ? true
+        : typeof body.allow_production_build === 'boolean'
+          ? body.allow_production_build
+          : switchingToDemo
+            ? false
+            : prev.allow_production_build;
+    const nextAllowCustomDomain =
+      nextMode === 'production'
+        ? true
+        : typeof body.allow_custom_domain === 'boolean'
+          ? body.allow_custom_domain
+          : switchingToDemo
+            ? false
+            : prev.allow_custom_domain;
+    const nextAllowLiveApi =
+      nextMode === 'production'
+        ? true
+        : typeof body.allow_live_api === 'boolean'
+          ? body.allow_live_api
+          : switchingToDemo
+            ? false
+            : prev.allow_live_api;
+
+    const ts = nowIso();
+    await c.env.MASTER_DB.prepare(
+      `UPDATE buyers
+       SET full_name = ?1,
+           phone = ?2,
+           is_active = ?3,
+           account_mode = ?4,
+           allow_production_build = ?5,
+           allow_custom_domain = ?6,
+           allow_live_api = ?7,
+           updated_at = ?8
+       WHERE id = ?9`
+    )
+      .bind(
+        nextFullName,
+        nextPhone,
+        nextIsActive ? 1 : 0,
+        nextMode,
+        nextAllowProdBuild ? 1 : 0,
+        nextAllowCustomDomain ? 1 : 0,
+        nextAllowLiveApi ? 1 : 0,
+        ts,
+        buyerId
+      )
+      .run();
+
+    const changes: string[] = [];
+    let isUpgrade = false;
+    let isDowngrade = false;
+
+    if (prev.account_mode !== nextMode) {
+      changes.push(`Mode: ${prev.account_mode} -> ${nextMode}`);
+      if (nextMode === 'production') isUpgrade = true;
+      else isDowngrade = true;
+    }
+    if (prev.allow_production_build !== nextAllowProdBuild) {
+      changes.push(`Production Build: ${nextAllowProdBuild ? 'ENABLED' : 'DISABLED'}`);
+      if (nextAllowProdBuild) isUpgrade = true;
+      else isDowngrade = true;
+    }
+    if (prev.allow_live_api !== nextAllowLiveApi) {
+      changes.push(`Live API & Webhooks: ${nextAllowLiveApi ? 'ENABLED' : 'DISABLED'}`);
+      if (nextAllowLiveApi) isUpgrade = true;
+      else isDowngrade = true;
+    }
+    if (prev.allow_custom_domain !== nextAllowCustomDomain) {
+      changes.push(`Custom Domains: ${nextAllowCustomDomain ? 'ENABLED' : 'DISABLED'}`);
+      if (nextAllowCustomDomain) isUpgrade = true;
+      else isDowngrade = true;
+    }
+    if (prev.is_active !== nextIsActive) {
+      changes.push(`Status: ${nextIsActive ? 'ACTIVE' : 'SUSPENDED'}`);
+      if (!nextIsActive) isDowngrade = true;
+    }
+
+    if (changes.length > 0) {
+      const actionType =
+        isUpgrade && !isDowngrade
+          ? 'buyer.permission_upgraded'
+          : isDowngrade && !isUpgrade
+            ? 'buyer.permission_downgraded'
+            : 'buyer.permission_updated';
+      await writeAdminAuditLog(c, {
+        action: actionType,
+        targetType: 'buyer',
+        targetId: buyerId,
+        targetLabel: prev.email,
+        level: isDowngrade && !isUpgrade ? 'warn' : 'success',
+        message: `Permissions updated for ${prev.email}: ${changes.join(' · ')}`,
+        meta: {
+          before: {
+            account_mode: prev.account_mode,
+            allow_production_build: prev.allow_production_build,
+            allow_custom_domain: prev.allow_custom_domain,
+            allow_live_api: prev.allow_live_api,
+            is_active: prev.is_active,
+          },
+          after: {
+            account_mode: nextMode,
+            allow_production_build: nextAllowProdBuild,
+            allow_custom_domain: nextAllowCustomDomain,
+            allow_live_api: nextAllowLiveApi,
+            is_active: nextIsActive,
+          },
+          timestamp: ts,
+        },
+      });
+    }
+
+    const updated = await c.env.MASTER_DB.prepare(
+      `SELECT id, email, full_name, phone, avatar_url, auth_provider, role, is_active,
+              account_mode, allow_production_build, allow_custom_domain, allow_live_api, created_at, updated_at
+       FROM buyers WHERE id = ?1 LIMIT 1`
+    )
+      .bind(buyerId)
+      .first<Record<string, unknown>>();
+
+    return c.json({ ok: true, buyer: updated ? normalizeBuyerPublicRow(updated) : null });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to update account permissions.';
+    return c.json({ ok: false, error: message }, 500);
+  }
+}
+
+app.patch('/api/admin/buyers/:id', verifyAdminAuth, handleAdminUpdateBuyer);
+app.put('/api/admin/buyers/:id', verifyAdminAuth, handleAdminUpdateBuyer);
+
+// GET /api/admin/logs — Merged real deployment logs + admin permission audit logs from D1
 app.get('/api/admin/logs', verifyAdminAuth, async (c: AppContext) => {
   try {
-    const rows = await c.env.MASTER_DB.prepare(
-      `SELECT id, deployment_id, level, stage, message, meta_json, created_at
-       FROM deployment_logs
-       ORDER BY created_at DESC
-       LIMIT 200`
-    ).all<Record<string, unknown>>();
-    return c.json({ logs: rows.results });
+    await ensureSchema(c.env.MASTER_DB);
+    const [depRows, auditRows] = await Promise.all([
+      c.env.MASTER_DB.prepare(
+        `SELECT id, deployment_id, level, stage, message, meta_json, created_at
+         FROM deployment_logs
+         ORDER BY created_at DESC
+         LIMIT 200`
+      )
+        .all<Record<string, unknown>>()
+        .catch(() => ({ results: [] as Record<string, unknown>[] })),
+      c.env.MASTER_DB.prepare(
+        `SELECT id, actor, action, target_type, target_id, target_label, level, message, meta_json, created_at
+         FROM admin_audit_logs
+         ORDER BY created_at DESC
+         LIMIT 100`
+      )
+        .all<Record<string, unknown>>()
+        .catch(() => ({ results: [] as Record<string, unknown>[] })),
+    ]);
+
+    const mappedAudits = auditRows.results.map((r: Record<string, unknown>) => ({
+      id: String(r.id ?? ''),
+      deployment_id: String(r.target_label || r.target_id || 'admin'),
+      level: (r.level as LogLevel) || 'info',
+      stage: 'permissions' as LogStage,
+      message: String(r.message ?? ''),
+      meta_json: typeof r.meta_json === 'string' ? r.meta_json : null,
+      created_at: String(r.created_at ?? nowIso()),
+    }));
+
+    const merged = [...depRows.results, ...mappedAudits].sort((a, b) =>
+      String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''))
+    );
+
+    return c.json({ logs: merged.slice(0, 250) });
   } catch {
     return c.json({ logs: [] });
   }

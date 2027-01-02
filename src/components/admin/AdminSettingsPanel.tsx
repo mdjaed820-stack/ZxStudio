@@ -1619,29 +1619,31 @@ export function AdminSettingsPanel({
                 type="search"
                 value={logSearch}
                 onChange={(e) => setLogSearch(e.target.value)}
-                placeholder="Filter by domain or message"
+                placeholder="Filter by account, domain, or message"
                 aria-label="Filter global audit logs"
                 className="h-9 pl-8 pr-3 w-full sm:w-56 rounded-lg bg-[#06080f] border border-white/[0.1] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
 
             <div className="inline-flex flex-nowrap items-center gap-1 p-1 bg-white/[0.04] border border-white/[0.08] rounded-lg max-w-full overflow-x-auto">
-              {(['all', 'payment', 'allocation', 'dns', 'dispatch', 'deploy', 'cron'] as Array<'all' | LogStage>).map(
-                (st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setStageFilter(st)}
-                    className={`px-2.5 py-1 text-[11px] font-medium capitalize rounded-md transition-colors whitespace-nowrap ${
-                      stageFilter === st
-                        ? 'awd-btn-primary text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {st}
-                  </button>
-                )
-              )}
+              {(
+                ['all', 'permissions', 'payment', 'allocation', 'dns', 'dispatch', 'deploy', 'cron'] as Array<
+                  'all' | LogStage
+                >
+              ).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStageFilter(st)}
+                  className={`px-2.5 py-1 text-[11px] font-medium capitalize rounded-md transition-colors whitespace-nowrap ${
+                    stageFilter === st
+                      ? 'awd-btn-primary text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
             </div>
           </div>
         </div>

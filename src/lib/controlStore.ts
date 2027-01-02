@@ -11,9 +11,11 @@ import {
   isUpgradeAvailable,
   LEGACY_GENERIC_PRODUCT_DESCRIPTION,
   makeR2Prefix,
+  normalizeAccountMode,
   normalizeBotIdSlug,
   normalizeCnameTargetHost,
   normalizeDomain,
+  normalizeFlag,
   normalizePreviewSlug,
   PROTECTED_ROOT_DOMAINS,
   resolveActiveManagedRootDomain,
@@ -23,11 +25,13 @@ import {
   selectBestFitAccount,
   validateHostAgainstProtectedRoots,
   validateTrxId,
+  type AccountMode,
   type AllApisTestResult,
   type BotIntroButton,
   type BotIntroConfig,
   type BotIntroParseMode,
   type Buyer,
+  type BuyerPermissionPatch,
   type CapacityWeight,
   type CatalogProject,
   type CentralUpdateHostResult,
@@ -3582,7 +3586,15 @@ export function useControlStore() {
   );
 
   const addBuyer = useCallback(
-    (input: { full_name: string; email: string; phone: string }): ActionResult => {
+    async (input: {
+      full_name: string;
+      email: string;
+      phone: string;
+      account_mode?: AccountMode;
+      allow_production_build?: boolean;
+      allow_custom_domain?: boolean;
+      allow_live_api?: boolean;
+    }): Promise<ActionResult> => {
       const name = input.full_name.trim();
       const email = input.email.trim().toLowerCase();
       const phone = input.phone.trim();
@@ -3594,6 +3606,66 @@ export function useControlStore() {
         return { ok: false, message: 'A buyer account with this email already exists.' };
       }
 
+      const mode: AccountMode = input.account_mode === 'demo' ? 'demo' : 'production';
+      const allowProdBuild = mode === 'production' ? true : Boolean(input.allow_production_build);
+      const allowCustomDomain = mode === 'production' ? true : Boolean(input.allow_custom_domain);
+      const allowLiveApi = mode === 'production' ? true : Boolean(input.allow_live_api);
+
+      try {
+        const res = await fetch('/api/admin/buyers', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            full_name: name,
+            email,
+            phone: phone || null,
+            account_mode: mode,
+            allow_production_build: allowProdBuild,
+            allow_custom_domain: allowCustomDomain,
+            allow_live_api: allowLiveApi,
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            buyer?: Buyer;
+            error?: string;
+          };
+          if (!res.ok) {
+            return { ok: false, message: data.error ?? `Unable to create account (HTTP ${res.status}).` };
+          }
+          if (data.buyer) {
+            const createdBuyer = data.buyer;
+            const auditEntry: DeploymentLog = {
+              id: makeId('audit'),
+              deployment_id: createdBuyer.email,
+              level: 'success',
+              stage: 'permissions',
+              message: `Admin created ${mode === 'demo' ? 'demo' : 'production'} account ${createdBuyer.email} (Prod Build: ${allowProdBuild ? 'ON' : 'OFF'}, Live API: ${allowLiveApi ? 'ON' : 'OFF'}, Custom Domains: ${allowCustomDomain ? 'ON' : 'OFF'}).`,
+              created_at: new Date().toISOString(),
+            };
+            setState((prev) => ({
+              ...prev,
+              buyers: [createdBuyer, ...prev.buyers.filter((b) => b.id !== createdBuyer.id)],
+              logs: [auditEntry, ...prev.logs].slice(0, 250),
+            }));
+            showNotice(
+              'success',
+              `Created ${mode === 'demo' ? 'demo' : 'production'} account for ${createdBuyer.full_name}.`
+            );
+            return { ok: true, message: 'Account created.' };
+          }
+        }
+      } catch {
+        // Fallback to local state when running without live Worker API
+      }
+
+      const now = new Date().toISOString();
       const buyer: Buyer = {
         id: makeId('buyer'),
         full_name: name,
@@ -3601,14 +3673,180 @@ export function useControlStore() {
         phone: phone || null,
         role: 'buyer',
         is_active: true,
-        created_at: new Date().toISOString(),
+        account_mode: mode,
+        allow_production_build: allowProdBuild,
+        allow_custom_domain: allowCustomDomain,
+        allow_live_api: allowLiveApi,
+        created_at: now,
+        updated_at: now,
+      };
+      const auditEntry: DeploymentLog = {
+        id: makeId('audit'),
+        deployment_id: buyer.email,
+        level: 'success',
+        stage: 'permissions',
+        message: `Admin created ${mode === 'demo' ? 'demo' : 'production'} account ${buyer.email} (Prod Build: ${allowProdBuild ? 'ON' : 'OFF'}, Live API: ${allowLiveApi ? 'ON' : 'OFF'}, Custom Domains: ${allowCustomDomain ? 'ON' : 'OFF'}).`,
+        created_at: now,
       };
       setState((prev) => ({
         ...prev,
         buyers: [buyer, ...prev.buyers],
+        logs: [auditEntry, ...prev.logs].slice(0, 250),
       }));
-      showNotice('success', `Added buyer account for ${buyer.full_name}.`);
-      return { ok: true, message: 'Buyer added.' };
+      showNotice('success', `Added ${mode === 'demo' ? 'demo' : 'buyer'} account for ${buyer.full_name}.`);
+      return { ok: true, message: 'Account added.' };
+    },
+    [state.buyers, showNotice]
+  );
+
+  const updateBuyerPermissions = useCallback(
+    async (buyerId: string, patch: BuyerPermissionPatch): Promise<ActionResult> => {
+      const target = state.buyers.find((b) => b.id === buyerId);
+      if (!target) {
+        return { ok: false, message: 'Account not found.' };
+      }
+
+      const prevMode = normalizeAccountMode(target.account_mode);
+      const nextMode: AccountMode =
+        patch.account_mode === 'demo' || patch.account_mode === 'production'
+          ? patch.account_mode
+          : prevMode;
+      const switchingToDemo = prevMode !== 'demo' && nextMode === 'demo';
+      const nextAllowProdBuild =
+        nextMode === 'production'
+          ? true
+          : typeof patch.allow_production_build === 'boolean'
+            ? patch.allow_production_build
+            : switchingToDemo
+              ? false
+              : normalizeFlag(target.allow_production_build);
+      const nextAllowCustomDomain =
+        nextMode === 'production'
+          ? true
+          : typeof patch.allow_custom_domain === 'boolean'
+            ? patch.allow_custom_domain
+            : switchingToDemo
+              ? false
+              : normalizeFlag(target.allow_custom_domain);
+      const nextAllowLiveApi =
+        nextMode === 'production'
+          ? true
+          : typeof patch.allow_live_api === 'boolean'
+            ? patch.allow_live_api
+            : switchingToDemo
+              ? false
+              : normalizeFlag(target.allow_live_api);
+      const nextIsActive =
+        typeof patch.is_active === 'boolean' ? patch.is_active : target.is_active;
+
+      const changes: string[] = [];
+      let upgraded = false;
+      let downgraded = false;
+
+      if (prevMode !== nextMode) {
+        changes.push(`Mode: ${prevMode} -> ${nextMode}`);
+        if (nextMode === 'production') upgraded = true;
+        else downgraded = true;
+      }
+      if (normalizeFlag(target.allow_production_build) !== nextAllowProdBuild) {
+        changes.push(`Production Build: ${nextAllowProdBuild ? 'ENABLED' : 'DISABLED'}`);
+        if (nextAllowProdBuild) upgraded = true;
+        else downgraded = true;
+      }
+      if (normalizeFlag(target.allow_live_api) !== nextAllowLiveApi) {
+        changes.push(`Live API & Webhooks: ${nextAllowLiveApi ? 'ENABLED' : 'DISABLED'}`);
+        if (nextAllowLiveApi) upgraded = true;
+        else downgraded = true;
+      }
+      if (normalizeFlag(target.allow_custom_domain) !== nextAllowCustomDomain) {
+        changes.push(`Custom Domains: ${nextAllowCustomDomain ? 'ENABLED' : 'DISABLED'}`);
+        if (nextAllowCustomDomain) upgraded = true;
+        else downgraded = true;
+      }
+      if (target.is_active !== nextIsActive) {
+        changes.push(`Status: ${nextIsActive ? 'ACTIVE' : 'SUSPENDED'}`);
+        if (!nextIsActive) downgraded = true;
+      }
+
+      let serverBuyer: Buyer | null = null;
+      try {
+        const res = await fetch(`/api/admin/buyers/${encodeURIComponent(buyerId)}`, {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            account_mode: nextMode,
+            allow_production_build: nextAllowProdBuild,
+            allow_custom_domain: nextAllowCustomDomain,
+            allow_live_api: nextAllowLiveApi,
+            is_active: nextIsActive,
+            ...(patch.full_name !== undefined ? { full_name: patch.full_name } : {}),
+            ...(patch.phone !== undefined ? { phone: patch.phone } : {}),
+          }),
+        });
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            buyer?: Buyer;
+            error?: string;
+          };
+          if (!res.ok) {
+            return {
+              ok: false,
+              message: data.error ?? `Failed to update account permissions (HTTP ${res.status}).`,
+            };
+          }
+          if (data.buyer) {
+            serverBuyer = data.buyer;
+          }
+        }
+      } catch {
+        // Fallback to local state in static preview mode
+      }
+
+      const now = new Date().toISOString();
+      const updatedBuyer: Buyer = serverBuyer ?? {
+        ...target,
+        full_name: patch.full_name?.trim() || target.full_name,
+        phone: patch.phone !== undefined ? patch.phone : target.phone,
+        is_active: nextIsActive,
+        account_mode: nextMode,
+        allow_production_build: nextAllowProdBuild,
+        allow_custom_domain: nextAllowCustomDomain,
+        allow_live_api: nextAllowLiveApi,
+        updated_at: now,
+      };
+
+      const auditEntry: DeploymentLog | null =
+        changes.length > 0
+          ? {
+              id: makeId('audit'),
+              deployment_id: updatedBuyer.email,
+              level: downgraded && !upgraded ? 'warn' : 'success',
+              stage: 'permissions',
+              message: `Permissions updated for ${updatedBuyer.email}: ${changes.join(' · ')}`,
+              created_at: now,
+            }
+          : null;
+
+      setState((prev) => ({
+        ...prev,
+        buyers: prev.buyers.map((b) => (b.id === buyerId ? updatedBuyer : b)),
+        logs: auditEntry ? [auditEntry, ...prev.logs].slice(0, 250) : prev.logs,
+      }));
+      setCurrentUser((prev) => (prev && prev.id === buyerId ? updatedBuyer : prev));
+
+      showNotice(
+        downgraded && !upgraded ? 'info' : 'success',
+        changes.length > 0
+          ? `Updated permissions for ${updatedBuyer.full_name} (${changes.join(', ')}).`
+          : `Saved account settings for ${updatedBuyer.full_name}.`
+      );
+      return { ok: true, message: 'Account permissions updated.' };
     },
     [state.buyers, showNotice]
   );
@@ -3617,18 +3855,9 @@ export function useControlStore() {
     (buyerId: string): void => {
       const target = state.buyers.find((b) => b.id === buyerId);
       if (!target) return;
-      setState((prev) => ({
-        ...prev,
-        buyers: prev.buyers.map((b) =>
-          b.id === buyerId ? { ...b, is_active: !b.is_active } : b
-        ),
-      }));
-      showNotice(
-        'info',
-        `${target.full_name} account ${target.is_active ? 'suspended' : 'reactivated'}.`
-      );
+      void updateBuyerPermissions(buyerId, { is_active: !target.is_active });
     },
-    [state.buyers, showNotice]
+    [state.buyers, updateBuyerPermissions]
   );
 
   const signInWithEmail = useCallback(
@@ -5552,6 +5781,7 @@ export function useControlStore() {
     updateRelease,
     deleteRelease,
     addBuyer,
+    updateBuyerPermissions,
     toggleBuyerActive,
     uploadBrandAsset,
     removeBrandAsset,

@@ -238,7 +238,25 @@ interface AdminViewProps {
     }
   ) => Promise<ActionResult>;
   onDeleteRelease: (releaseId: string) => Promise<ActionResult>;
-  onAddBuyer: (input: { full_name: string; email: string; phone: string }) => ActionResult;
+  onAddBuyer: (input: {
+    full_name: string;
+    email: string;
+    phone: string;
+    account_mode?: 'demo' | 'production';
+    allow_production_build?: boolean;
+    allow_custom_domain?: boolean;
+    allow_live_api?: boolean;
+  }) => Promise<ActionResult> | ActionResult;
+  onUpdateBuyerPermissions?: (
+    buyerId: string,
+    patch: {
+      account_mode?: 'demo' | 'production';
+      allow_production_build?: boolean;
+      allow_custom_domain?: boolean;
+      allow_live_api?: boolean;
+      is_active?: boolean;
+    }
+  ) => Promise<ActionResult> | ActionResult;
   onToggleBuyerActive: (buyerId: string) => void;
   onUploadBrandAsset: (target: 'logo' | 'favicon', dataUrl: string) => Promise<ActionResult>;
   onRemoveBrandAsset: (target: 'logo' | 'favicon') => Promise<ActionResult>;
@@ -404,6 +422,7 @@ export function AdminView({
   onUpdateRelease,
   onDeleteRelease,
   onAddBuyer,
+  onUpdateBuyerPermissions,
   onToggleBuyerActive,
   onUploadBrandAsset,
   onRemoveBrandAsset,
@@ -2338,12 +2357,14 @@ export function AdminView({
             />
           )}
 
-          {/* MODULE 6: BUYERS CRM */}
+          {/* MODULE 6: BUYERS & DEMO ACCOUNTS CRM */}
           {activeModule === 'buyers' && (
             <AdminBuyersPanel
               buyers={buyers}
               deployments={deployments}
+              logs={logs}
               onAddBuyer={onAddBuyer}
+              onUpdateBuyerPermissions={onUpdateBuyerPermissions}
               onToggleBuyerActive={onToggleBuyerActive}
             />
           )}

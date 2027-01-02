@@ -31,7 +31,10 @@ export type LogStage =
   | 'dispatch'
   | 'deploy'
   | 'cron'
-  | 'lifecycle';
+  | 'lifecycle'
+  | 'permissions';
+
+export type AccountMode = 'demo' | 'production';
 
 export interface ReleaseEntry {
   id?: string;
@@ -159,7 +162,78 @@ export interface Buyer {
   auth_provider?: 'password' | 'google';
   role: 'buyer' | 'admin';
   is_active: boolean;
+  account_mode?: AccountMode;
+  allow_production_build?: boolean;
+  allow_custom_domain?: boolean;
+  allow_live_api?: boolean;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface BuyerPermissionPatch {
+  account_mode?: AccountMode;
+  allow_production_build?: boolean;
+  allow_custom_domain?: boolean;
+  allow_live_api?: boolean;
+  is_active?: boolean;
+  full_name?: string;
+  phone?: string | null;
+}
+
+export interface AccountPermissionSubject {
+  role?: 'buyer' | 'admin';
+  account_mode?: AccountMode | string | null;
+  allow_production_build?: boolean | number | null;
+  allow_custom_domain?: boolean | number | null;
+  allow_live_api?: boolean | number | null;
+}
+
+export function normalizeFlag(val: boolean | number | null | undefined): boolean {
+  return val === true || val === 1;
+}
+
+export function normalizeAccountMode(val: string | null | undefined): AccountMode {
+  return val === 'demo' ? 'demo' : 'production';
+}
+
+export function isDemoAccount(user: AccountPermissionSubject | null | undefined): boolean {
+  if (!user) return false;
+  return normalizeAccountMode(user.account_mode) === 'demo';
+}
+
+export function canRunProductionBuild(user: AccountPermissionSubject | null | undefined): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  return !isDemoAccount(user) || normalizeFlag(user.allow_production_build);
+}
+
+export function canDeployCustomDomain(user: AccountPermissionSubject | null | undefined): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  return (
+    !isDemoAccount(user) ||
+    normalizeFlag(user.allow_custom_domain) ||
+    normalizeFlag(user.allow_production_build)
+  );
+}
+
+export function canAccessLiveApi(user: AccountPermissionSubject | null | undefined): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  return (
+    !isDemoAccount(user) ||
+    normalizeFlag(user.allow_live_api) ||
+    normalizeFlag(user.allow_production_build)
+  );
+}
+
+export function isProductionEnabledDemo(user: AccountPermissionSubject | null | undefined): boolean {
+  if (!isDemoAccount(user)) return false;
+  return (
+    normalizeFlag(user?.allow_production_build) ||
+    normalizeFlag(user?.allow_custom_domain) ||
+    normalizeFlag(user?.allow_live_api)
+  );
 }
 
 export interface DeploymentRecord {
@@ -528,6 +602,10 @@ export interface AuthUser {
   id: string;
   email: string;
   role: 'buyer' | 'admin';
+  account_mode?: AccountMode;
+  allow_production_build?: boolean;
+  allow_custom_domain?: boolean;
+  allow_live_api?: boolean;
 }
 
 export type HonoAppEnv = {

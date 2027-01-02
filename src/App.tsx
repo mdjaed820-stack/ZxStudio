@@ -415,6 +415,7 @@ export default function App() {
             onUpdateRelease={store.updateRelease}
             onDeleteRelease={store.deleteRelease}
             onAddBuyer={store.addBuyer}
+            onUpdateBuyerPermissions={store.updateBuyerPermissions}
             onToggleBuyerActive={store.toggleBuyerActive}
             onUploadBrandAsset={store.uploadBrandAsset}
             onRemoveBrandAsset={store.removeBrandAsset}
