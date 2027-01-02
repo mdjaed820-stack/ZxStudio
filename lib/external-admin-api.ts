@@ -252,6 +252,93 @@ export function validateRemoteManifestUrl(rawUrl: string): RemoteUrlValidationRe
   };
 }
 
+export function normalizePluginSlug(raw: string): string {
+  return (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.json$/i, '')
+    .replace(/[^a-z0-9_-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 64);
+}
+
+const TRUSTED_SELF_PLUGIN_HOSTS = new Set<string>([
+  'jahid.one',
+  'www.jahid.one',
+  'jahid.host',
+  'www.jahid.host',
+]);
+
+export function matchSameOriginPluginUrl(
+  rawUrl: string,
+  extraAllowedHosts: readonly string[] = []
+): {
+  isSameOrigin: boolean;
+  parsed: URL | null;
+  candidateSlug: string | null;
+} {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed || trimmed.length > 512) {
+    return { isSameOrigin: false, parsed: null, candidateSlug: null };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { isSameOrigin: false, parsed: null, candidateSlug: null };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { isSameOrigin: false, parsed: null, candidateSlug: null };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  const extraSet = new Set(extraAllowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean));
+  const isTrustedHost = TRUSTED_SELF_PLUGIN_HOSTS.has(host) || extraSet.has(host);
+
+  if (!isTrustedHost) {
+    return { isSameOrigin: false, parsed, candidateSlug: null };
+  }
+
+  const path = parsed.pathname.replace(/\/+$/, '');
+  const querySlug = parsed.searchParams.get('slug') ?? parsed.searchParams.get('id');
+  if (querySlug) {
+    const clean = normalizePluginSlug(querySlug);
+    if (clean) {
+      return { isSameOrigin: true, parsed, candidateSlug: clean };
+    }
+  }
+
+  const catalogMatch = path.match(/^\/api\/v1\/plugins\/catalog\/([^/]+)(?:\/manifest(?:\.json)?)?$/i);
+  if (catalogMatch?.[1]) {
+    return {
+      isSameOrigin: true,
+      parsed,
+      candidateSlug: normalizePluginSlug(catalogMatch[1]),
+    };
+  }
+
+  const pluginPathMatch = path.match(/^\/(?:plugins|manifests)\/([^/]+?)(?:\.json)?$/i);
+  if (pluginPathMatch?.[1]) {
+    return {
+      isSameOrigin: true,
+      parsed,
+      candidateSlug: normalizePluginSlug(pluginPathMatch[1]),
+    };
+  }
+
+  const singleSegmentMatch = path.match(/^\/([a-z0-9_-]{2,64})(?:\.json)?$/i);
+  if (singleSegmentMatch?.[1]) {
+    return {
+      isSameOrigin: true,
+      parsed,
+      candidateSlug: normalizePluginSlug(singleSegmentMatch[1]),
+    };
+  }
+
+  return { isSameOrigin: true, parsed, candidateSlug: null };
+}
+
 export interface ManifestValidationResult {
   valid: boolean;
   manifest: PluginManifestSchema | null;

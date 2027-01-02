@@ -20,6 +20,7 @@ import {
   ALL_ADMIN_API_SCOPES,
   type AdminApiKeyRecord,
   type AdminApiScope,
+  type CatalogPluginManifestItem,
   type CouponDiscountType,
   type CouponRecord,
   type InstalledPluginRecord,
@@ -97,8 +98,9 @@ export function AdminApiAutomationPanel() {
   const [savingCoupon, setSavingCoupon] = useState<boolean>(false);
   const [busyCouponId, setBusyCouponId] = useState<string | null>(null);
 
-  // Remote Plugins state
+  // Remote Plugins & Built-in Catalog state
   const [plugins, setPlugins] = useState<InstalledPluginRecord[]>([]);
+  const [catalogPlugins, setCatalogPlugins] = useState<CatalogPluginManifestItem[]>([]);
   const [pluginUrl, setPluginUrl] = useState<string>('');
   const [installingPlugin, setInstallingPlugin] = useState<boolean>(false);
   const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
@@ -106,11 +108,14 @@ export function AdminApiAutomationPanel() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [keysRes, webhooksRes, couponsRes, pluginsRes] = await Promise.all([
+      const [keysRes, webhooksRes, couponsRes, pluginsRes, catalogRes] = await Promise.all([
         adminFetchJson<{ ok?: boolean; api_keys?: AdminApiKeyRecord[] }>('/api/admin/api-keys'),
         adminFetchJson<{ ok?: boolean; config?: OutgoingWebhookConfig }>('/api/admin/webhooks'),
         adminFetchJson<{ ok?: boolean; coupons?: CouponRecord[] }>('/api/admin/coupons'),
         adminFetchJson<{ ok?: boolean; plugins?: InstalledPluginRecord[] }>('/api/admin/plugins'),
+        adminFetchJson<{ ok?: boolean; plugins?: CatalogPluginManifestItem[] }>(
+          '/api/v1/plugins/catalog'
+        ),
       ]);
 
       if (keysRes.ok && Array.isArray(keysRes.data.api_keys)) {
@@ -129,6 +134,9 @@ export function AdminApiAutomationPanel() {
       }
       if (pluginsRes.ok && Array.isArray(pluginsRes.data.plugins)) {
         setPlugins(pluginsRes.data.plugins);
+      }
+      if (catalogRes.ok && Array.isArray(catalogRes.data.plugins)) {
+        setCatalogPlugins(catalogRes.data.plugins);
       }
     } finally {
       setLoading(false);
@@ -363,13 +371,7 @@ export function AdminApiAutomationPanel() {
     }
   };
 
-  const handleInstallPlugin = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const rawUrl = pluginUrl.trim();
-    if (!rawUrl) {
-      setBanner({ tone: 'error', text: 'Provide a direct https:// manifest JSON URL.' });
-      return;
-    }
+  const installPluginFromPayload = async (payload: { url?: string; slug?: string }) => {
     setInstallingPlugin(true);
     setBanner(null);
     try {
@@ -377,22 +379,47 @@ export function AdminApiAutomationPanel() {
         '/api/admin/plugins/install',
         {
           method: 'POST',
-          body: JSON.stringify({ url: rawUrl }),
+          body: JSON.stringify(payload),
         }
       );
       if (!res.ok || !res.data.plugin) {
-        setBanner({ tone: 'error', text: res.data.error ?? 'Failed to install remote plugin.' });
-        return;
+        setBanner({ tone: 'error', text: res.data.error ?? 'Failed to install plugin.' });
+        return false;
       }
       const installed = res.data.plugin;
       setPlugins((prev) => [installed, ...prev.filter((p) => p.id !== installed.id)]);
-      setPluginUrl('');
+      setCatalogPlugins((prev) =>
+        prev.map((item) =>
+          item.name.toLowerCase() === installed.name.toLowerCase() ||
+          item.manifest_url.toLowerCase() === installed.source_url.toLowerCase()
+            ? { ...item, installed: true }
+            : item
+        )
+      );
       setBanner({
         tone: 'success',
         text: `Installed "${installed.name}" v${installed.version}.`,
       });
+      return true;
     } finally {
       setInstallingPlugin(false);
+    }
+  };
+
+  const handleInstallPlugin = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const rawInput = pluginUrl.trim();
+    if (!rawInput) {
+      setBanner({
+        tone: 'error',
+        text: 'Enter a built-in plugin slug (e.g. boostgrid) or a https:// manifest URL.',
+      });
+      return;
+    }
+    const isUrlOrPath = rawInput.includes('://') || rawInput.startsWith('/');
+    const ok = await installPluginFromPayload(isUrlOrPath ? { url: rawInput } : { slug: rawInput });
+    if (ok) {
+      setPluginUrl('');
     }
   };
 
@@ -484,11 +511,15 @@ curl -s -X POST "$BASE/coupons" -H "X-Admin-API-Key: $KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"code":"WELCOME20","discount_type":"percent","discount_value":20,"max_uses":100,"is_active":true}'
 
-# 7. Demo Redeploy & Remote Plugin Installer (.install {url})
+# 7. Demo Redeploy & Built-in / Remote Plugin Installer (.install)
 curl -s -X POST "$BASE/demos/DEMO_ID/redeploy" -H "X-Admin-API-Key: $KEY" -d '{}'
+curl -s "${origin}/api/v1/plugins/catalog"
 curl -s -X POST "$BASE/plugins/install" -H "X-Admin-API-Key: $KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"url":"https://raw.githubusercontent.com/org/repo/main/manifest.json"}'`;
+  -d '{"slug":"boostgrid"}'
+curl -s -X POST "$BASE/plugins/install" -H "X-Admin-API-Key: $KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"url":"${origin}/api/v1/plugins/catalog/boostgrid"}'`;
 
   return (
     <div className="space-y-5">
@@ -1026,17 +1057,20 @@ curl -s -X POST "$BASE/plugins/install" -H "X-Admin-API-Key: $KEY" \\
         <div className="space-y-4">
           <form onSubmit={handleInstallPlugin} className="awd-surface rounded-2xl p-4 sm:p-5 space-y-3.5">
             <div>
-              <h3 className="text-sm font-bold text-white">Remote Plugin &amp; Template Installer (.install)</h3>
+              <h3 className="text-sm font-bold text-white">
+                Built-in &amp; Hosted Plugin Installer (.install)
+              </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Install data-only JSON manifests from direct public <code className="text-indigo-300">https://</code> raw URLs.
+                Install directly by ZxStudio slug (e.g. <code className="text-indigo-300">boostgrid</code>), a{' '}
+                <code className="text-indigo-300">https://jahid.one/api/v1/plugins/catalog/...</code> URL, or any external <code className="text-indigo-300">https://</code> JSON manifest URL.
               </p>
             </div>
             <div className="flex flex-col sm:flex-row gap-2.5">
               <input
-                type="url"
+                type="text"
                 value={pluginUrl}
                 onChange={(e) => setPluginUrl(e.target.value)}
-                placeholder="https://raw.githubusercontent.com/org/repo/main/manifest.json"
+                placeholder="boostgrid  or  https://jahid.one/api/v1/plugins/catalog/boostgrid"
                 className="flex-1 h-10 px-3 rounded-xl bg-slate-950/70 border border-white/10 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
               />
               <button
@@ -1049,10 +1083,59 @@ curl -s -X POST "$BASE/plugins/install" -H "X-Admin-API-Key: $KEY" \\
                 ) : (
                   <PackageCheck className="h-3.5 w-3.5" aria-hidden={true} />
                 )}
-                Install Manifest
+                Install Plugin
               </button>
             </div>
           </form>
+
+          {catalogPlugins.length > 0 && (
+            <div className="awd-surface rounded-2xl overflow-hidden">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-white/10 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  ZxStudio Built-in Plugin Catalog ({catalogPlugins.length})
+                </h3>
+                <code className="text-[11px] font-mono text-indigo-300">
+                  GET /api/v1/plugins/catalog
+                </code>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-4 sm:p-5">
+                {catalogPlugins.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-xl bg-slate-950/60 border border-white/10 p-3.5 flex flex-col justify-between gap-3"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-semibold text-white">{item.name}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-mono text-slate-200">
+                          v{item.version}
+                        </span>
+                        <code className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-[10px] font-mono text-indigo-200">
+                          {item.slug}
+                        </code>
+                      </div>
+                      {item.description && (
+                        <p className="text-[11px] text-slate-400 line-clamp-2">{item.description}</p>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono text-slate-500 truncate">
+                        {item.manifest_url}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={installingPlugin}
+                        onClick={() => void installPluginFromPayload({ slug: item.slug })}
+                        className="h-7 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-[11px] font-semibold text-white shrink-0 disabled:opacity-50"
+                      >
+                        {item.installed ? 'Reinstall' : 'Install'}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="awd-surface rounded-2xl overflow-hidden">
             <div className="px-4 sm:px-5 py-3.5 border-b border-white/10">

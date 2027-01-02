@@ -2073,3 +2073,11 @@ export interface InstalledPluginRecord {
   is_enabled: boolean;
   installed_at: string;
 }
+
+export interface CatalogPluginManifestItem extends PluginManifestSchema {
+  id: string;
+  slug: string;
+  source_type: 'd1_catalog' | 'builtin_config';
+  manifest_url: string;
+  installed?: boolean;
+}

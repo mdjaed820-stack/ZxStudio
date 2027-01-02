@@ -67,10 +67,13 @@ import {
   hasAnyRequiredApiScope,
   hasRequiredApiScope,
   mapExternalDemoStatus,
+  matchSameOriginPluginUrl,
   normalizeAdminApiScopes,
   normalizeCouponCode,
+  normalizePluginSlug,
   parseStoredApiScopes,
   validateOutgoingWebhookUrl,
+  validatePluginManifest,
   validateTelegramChatId,
 } from '../lib/external-admin-api';
 import {
@@ -130,6 +133,7 @@ import {
   type TierName,
   type AdminApiKeyRecord,
   type AdminApiScope,
+  type CatalogPluginManifestItem,
   type CouponDiscountType,
   type CouponRecord,
   type DeploymentStatus,
@@ -15964,48 +15968,416 @@ function mapPluginRow(r: {
   };
 }
 
-async function installRemotePluginHelper(
+interface BuiltInPluginPresetSeed {
+  id: string;
+  slug: string;
+  name: string;
+  version: string;
+  description: string;
+  category: string;
+  commands: string[];
+  permissions: string[];
+  tags: string[];
+}
+
+const BUILTIN_ZXSTUDIO_PLUGIN_PRESETS: readonly BuiltInPluginPresetSeed[] = [
+  {
+    id: 'plugin_boostgrid',
+    slug: 'boostgrid',
+    name: 'BoostGrid SMM & Automation Suite',
+    version: '2.4.0',
+    description:
+      'High-speed SMM reseller panel, automated provider order sync, and Telegram bot order bridge hosted natively on ZxStudio.',
+    category: 'saas-template',
+    commands: ['/install boostgrid', '/deploy boostgrid', '/status boostgrid'],
+    permissions: ['orders:write', 'demos:read', 'users:read'],
+    tags: ['boostgrid', 'smm', 'reseller', 'zxstudio'],
+  },
+  {
+    id: 'plugin_topup_buzz',
+    slug: 'topup-buzz',
+    name: 'Topup Buzz Digital Storefront',
+    version: '2.2.0',
+    description:
+      'Automated game top-up, voucher delivery, and TakaPulse instant checkout engine built for Cloudflare Workers + D1.',
+    category: 'ecommerce-template',
+    commands: ['/install topup-buzz', '/deploy topup-buzz', '/status topup-buzz'],
+    permissions: ['orders:write', 'products:read', 'demos:read'],
+    tags: ['topup-buzz', 'topup', 'digital-goods', 'zxstudio'],
+  },
+  {
+    id: 'plugin_telesync_cloud',
+    slug: 'telesync-cloud',
+    name: 'TeleSync Cloud Broadcaster',
+    version: '1.9.0',
+    description:
+      'Multi-group Telegram automation, chunked D1 queue forwarding, and scheduled campaign manager for edge deployments.',
+    category: 'telegram-bot',
+    commands: ['/install telesync-cloud', '/deploy telesync-cloud', '/status telesync-cloud'],
+    permissions: ['orders:write', 'demos:read', 'plugins:read'],
+    tags: ['telesync-cloud', 'telegram', 'automation', 'zxstudio'],
+  },
+  {
+    id: 'plugin_tele_shop',
+    slug: 'tele-shop',
+    name: 'Tele Shop Mini-App Commerce',
+    version: '2.1.0',
+    description:
+      'Instant Telegram Mini-App + storefront bundle with automated invoice callbacks, wallet credits, and custom subdomain routing.',
+    category: 'telegram-commerce',
+    commands: ['/install tele-shop', '/deploy tele-shop', '/status tele-shop'],
+    permissions: ['orders:write', 'users:write', 'demos:read'],
+    tags: ['tele-shop', 'mini-app', 'telegram', 'zxstudio'],
+  },
+  {
+    id: 'plugin_takapulse_gateway',
+    slug: 'takapulse-gateway',
+    name: 'TakaPulse Payment Bridge',
+    version: '1.4.0',
+    description:
+      'Automated bKash, Nagad, and Rocket checkout session & HMAC webhook verifier extension for ZxStudio bots.',
+    category: 'payment-plugin',
+    commands: ['/install takapulse-gateway', '/verify_payment'],
+    permissions: ['orders:read', 'orders:write', 'stats:read'],
+    tags: ['takapulse', 'payments', 'bkash', 'nagad'],
+  },
+  {
+    id: 'plugin_telegram_alerts',
+    slug: 'telegram-alerts',
+    name: 'Outgoing Telegram Admin Alerts',
+    version: '1.2.0',
+    description:
+      'Real-time non-blocking notifications for new orders, verified payments, and failed deployments to Admin Telegram chats.',
+    category: 'automation-plugin',
+    commands: ['/install telegram-alerts', '/test_alert'],
+    permissions: ['orders:read', 'stats:read'],
+    tags: ['telegram', 'alerts', 'webhook', 'monitoring'],
+  },
+  {
+    id: 'plugin_cloudflare_pool_sync',
+    slug: 'cloudflare-pool-sync',
+    name: 'Cloudflare Best-Fit Pool & KV Sync',
+    version: '1.5.0',
+    description:
+      'Automated Best-Fit edge capacity packer, custom subdomain DNS provisioning, and reverse-proxy KV route synchronization.',
+    category: 'infrastructure-plugin',
+    commands: ['/install cloudflare-pool-sync', '/sync_kv'],
+    permissions: ['demos:read', 'demos:write', 'orders:write'],
+    tags: ['cloudflare', 'dns', 'kv', 'edge'],
+  },
+];
+
+function mapTierToPluginCategory(tierName: string | null | undefined): string {
+  if (tierName === 'dedicated') return 'enterprise-template';
+  if (tierName === 'shared_medium') return 'saas-template';
+  if (tierName === 'shared_light') return 'starter-template';
+  return 'zxstudio-plugin';
+}
+
+async function buildBuiltInPluginCatalog(
+  c: AppContext
+): Promise<{ origin: string; items: CatalogPluginManifestItem[] }> {
+  await ensureSchema(c.env.MASTER_DB);
+  const [settingsMap, projectRows, installedRows] = await Promise.all([
+    readSettingsMap(c.env.MASTER_DB),
+    c.env.MASTER_DB.prepare(
+      `SELECT id, slug, name, tagline, description, tier_name, bundle_version, demo_url, domain_mode, features_json
+       FROM catalog_projects
+       WHERE is_active = 1
+       ORDER BY capacity_weight DESC, price_bdt DESC, created_at DESC`
+    )
+      .all<{
+        id: string;
+        slug: string;
+        name: string;
+        tagline: string;
+        description: string;
+        tier_name: string;
+        bundle_version: string;
+        demo_url: string | null;
+        domain_mode: string;
+        features_json: string;
+      }>()
+      .catch(() => ({ results: [] })),
+    c.env.MASTER_DB.prepare(`SELECT source_url, name, is_enabled FROM installed_plugins`)
+      .all<{ source_url: string; name: string; is_enabled: number }>()
+      .catch(() => ({ results: [] })),
+  ]);
+
+  const resolvedOrigin = await resolveRequestOrigin(c, settingsMap);
+  const baseOrigin =
+    resolvedOrigin && resolvedOrigin.startsWith('https://')
+      ? resolvedOrigin.replace(/\/+$/, '')
+      : 'https://jahid.one';
+  const siteAuthor = (settingsMap.site_name || 'ZxStudio').trim() || 'ZxStudio';
+
+  const installedUrls = new Set(
+    installedRows.results
+      .filter((r) => r.is_enabled === 1)
+      .map((r) => r.source_url.trim().toLowerCase())
+  );
+  const installedNames = new Set(
+    installedRows.results
+      .filter((r) => r.is_enabled === 1)
+      .map((r) => normalizePluginSlug(r.name))
+  );
+
+  const items: CatalogPluginManifestItem[] = [];
+  const seenSlugs = new Set<string>();
+
+  for (const proj of projectRows.results) {
+    const slug = normalizePluginSlug(proj.slug || proj.name);
+    if (!slug || seenSlugs.has(slug)) continue;
+    seenSlugs.add(slug);
+
+    const manifestUrl = `${baseOrigin}/api/v1/plugins/catalog/${encodeURIComponent(slug)}`;
+    const desc = (proj.tagline || proj.description || `${proj.name} managed deployment plugin`).trim().slice(0, 320);
+    const features = parseJsonStringArray(proj.features_json);
+    const version = (proj.bundle_version || '1.0.0').trim() || '1.0.0';
+    const homepage =
+      (proj.demo_url && safeHttpsUrl(proj.demo_url)) || `${baseOrigin}/#product-${slug}`;
+
+    items.push({
+      id: proj.id,
+      slug,
+      name: proj.name,
+      version,
+      description: desc,
+      author: siteAuthor,
+      category: mapTierToPluginCategory(proj.tier_name),
+      homepage,
+      commands: [`/install ${slug}`, `/deploy ${slug}`, `/status ${slug}`],
+      permissions: ['orders:write', 'demos:read', 'products:read'],
+      tags: Array.from(
+        new Set([
+          slug,
+          proj.tier_name || 'standard',
+          proj.domain_mode === 'free_subdomain' ? 'subdomain' : 'custom-domain',
+          ...features.slice(0, 3).map((f) => normalizePluginSlug(f)).filter(Boolean),
+        ])
+      ).slice(0, 12),
+      source_type: 'd1_catalog',
+      manifest_url: manifestUrl,
+      installed:
+        installedUrls.has(manifestUrl.toLowerCase()) ||
+        installedUrls.has(`https://jahid.one/api/v1/plugins/catalog/${slug}`) ||
+        installedNames.has(slug) ||
+        installedNames.has(normalizePluginSlug(proj.name)),
+    });
+  }
+
+  for (const preset of BUILTIN_ZXSTUDIO_PLUGIN_PRESETS) {
+    if (seenSlugs.has(preset.slug)) continue;
+    seenSlugs.add(preset.slug);
+
+    const manifestUrl = `${baseOrigin}/api/v1/plugins/catalog/${encodeURIComponent(preset.slug)}`;
+    items.push({
+      id: preset.id,
+      slug: preset.slug,
+      name: preset.name,
+      version: preset.version,
+      description: preset.description,
+      author: siteAuthor,
+      category: preset.category,
+      homepage: `${baseOrigin}/#plugin-${preset.slug}`,
+      commands: preset.commands,
+      permissions: preset.permissions,
+      tags: preset.tags,
+      source_type: 'builtin_config',
+      manifest_url: manifestUrl,
+      installed:
+        installedUrls.has(manifestUrl.toLowerCase()) ||
+        installedUrls.has(`https://jahid.one/api/v1/plugins/catalog/${preset.slug}`) ||
+        installedNames.has(preset.slug) ||
+        installedNames.has(normalizePluginSlug(preset.name)),
+    });
+  }
+
+  return { origin: baseOrigin, items };
+}
+
+function findCatalogPluginByIdentifier(
+  items: readonly CatalogPluginManifestItem[],
+  rawIdentifier: string
+): CatalogPluginManifestItem | null {
+  const trimmed = rawIdentifier.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  const normalized = normalizePluginSlug(trimmed);
+  return (
+    items.find((item) => item.id.toLowerCase() === lower) ??
+    items.find((item) => item.slug.toLowerCase() === lower) ??
+    items.find((item) => item.slug === normalized) ??
+    items.find((item) => normalizePluginSlug(item.name) === normalized) ??
+    null
+  );
+}
+
+function getExtraTrustedSelfHosts(c: AppContext, catalogOrigin: string): string[] {
+  const hosts: string[] = [];
+  for (const candidate of [c.req.url, c.req.header('x-forwarded-host'), c.req.header('host'), catalogOrigin]) {
+    if (!candidate) continue;
+    try {
+      const u = candidate.includes('://') ? new URL(candidate) : new URL(`https://${candidate}`);
+      if (u.hostname) hosts.push(u.hostname.toLowerCase());
+    } catch {
+      // ignore malformed host header
+    }
+  }
+  return hosts;
+}
+
+async function installPluginHelper(
   c: AppContext,
-  rawUrl: string,
+  input: { url?: string; slug?: string },
   actor: string
 ): Promise<
   | { ok: true; plugin: InstalledPluginRecord; created: boolean }
-  | { ok: false; status: 400 | 422 | 502; error: string }
+  | { ok: false; status: 400 | 404 | 422 | 502; error: string }
 > {
-  const fetched = await fetchAndValidateRemoteManifest(rawUrl);
-  if (!fetched.ok || !fetched.sourceUrl || !fetched.manifest) {
+  const rawSlugInput = (input.slug ?? '').trim();
+  const rawUrlInput = (input.url ?? '').trim();
+
+  if (!rawSlugInput && !rawUrlInput) {
     return {
       ok: false,
-      status: fetched.error?.startsWith('Manifest fetch failed') ? 502 : 400,
-      error: fetched.error ?? 'Invalid plugin manifest URL.',
+      status: 400,
+      error: 'Provide either a plugin slug (e.g. "boostgrid") or a manifest URL.',
     };
+  }
+
+  let resolvedSourceUrl = '';
+  let resolvedManifest: PluginManifestSchema | null = null;
+
+  const isBareSlugInUrl =
+    Boolean(rawUrlInput) && !rawUrlInput.includes('://') && !rawUrlInput.startsWith('/');
+  const effectiveSlug = rawSlugInput || (isBareSlugInUrl ? rawUrlInput : '');
+
+  if (effectiveSlug) {
+    const { items } = await buildBuiltInPluginCatalog(c);
+    const match = findCatalogPluginByIdentifier(items, effectiveSlug);
+    if (!match) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Built-in plugin "${effectiveSlug}" not found in ZxStudio catalog. Check GET /api/v1/plugins/catalog for available slugs.`,
+      };
+    }
+    const validation = validatePluginManifest(match);
+    if (!validation.valid || !validation.manifest) {
+      return {
+        ok: false,
+        status: 422,
+        error: validation.error ?? 'Invalid built-in plugin manifest.',
+      };
+    }
+    resolvedSourceUrl = match.manifest_url;
+    resolvedManifest = validation.manifest;
+  } else {
+    const { origin: catalogOrigin, items } = await buildBuiltInPluginCatalog(c);
+    const normalizedUrl = rawUrlInput.startsWith('/') ? `${catalogOrigin}${rawUrlInput}` : rawUrlInput;
+    const extraHosts = getExtraTrustedSelfHosts(c, catalogOrigin);
+    const selfMatch = matchSameOriginPluginUrl(normalizedUrl, extraHosts);
+
+    if (selfMatch.isSameOrigin && selfMatch.parsed) {
+      // 1. Try static hosted asset on jahid.one first when requesting a .json file directly
+      if (selfMatch.parsed.pathname.toLowerCase().endsWith('.json') && c.env.ASSETS) {
+        try {
+          const assetRes = await c.env.ASSETS.fetch(
+            new Request(selfMatch.parsed.toString(), {
+              method: 'GET',
+              headers: { Accept: 'application/json' },
+            })
+          );
+          const contentType = (assetRes.headers.get('content-type') ?? '').toLowerCase();
+          if (assetRes.ok && (contentType.includes('json') || contentType.includes('text/plain'))) {
+            const parsedAsset: unknown = JSON.parse(await assetRes.text());
+            const assetCheck = validatePluginManifest(parsedAsset);
+            if (assetCheck.valid && assetCheck.manifest) {
+              resolvedSourceUrl = selfMatch.parsed.toString();
+              resolvedManifest = assetCheck.manifest;
+            }
+          }
+        } catch {
+          // fall through to built-in D1/config catalog resolution
+        }
+      }
+
+      // 2. Resolve from built-in ZxStudio D1/config plugin catalog (avoids worker self-fetch deadlock)
+      if (!resolvedManifest && selfMatch.candidateSlug) {
+        const match = findCatalogPluginByIdentifier(items, selfMatch.candidateSlug);
+        if (match) {
+          const validation = validatePluginManifest(match);
+          if (validation.valid && validation.manifest) {
+            resolvedSourceUrl = match.manifest_url;
+            resolvedManifest = validation.manifest;
+          }
+        }
+      }
+
+      if (!resolvedManifest) {
+        return {
+          ok: false,
+          status: 404,
+          error: selfMatch.candidateSlug
+            ? `No built-in or hosted plugin manifest found on ${selfMatch.parsed.hostname} for "${selfMatch.candidateSlug}".`
+            : `No plugin manifest found at ${selfMatch.parsed.pathname}. Use /api/v1/plugins/catalog/<slug> or pass { "slug": "<name>" }.`,
+        };
+      }
+    } else {
+      // External HTTPS manifest fetch with full SSRF hardening
+      const fetched = await fetchAndValidateRemoteManifest(normalizedUrl);
+      if (!fetched.ok || !fetched.sourceUrl || !fetched.manifest) {
+        return {
+          ok: false,
+          status: fetched.error?.startsWith('Manifest fetch failed') ? 502 : 400,
+          error: fetched.error ?? 'Invalid plugin manifest URL.',
+        };
+      }
+      resolvedSourceUrl = fetched.sourceUrl;
+      resolvedManifest = fetched.manifest;
+    }
   }
 
   await ensureSchema(c.env.MASTER_DB);
   const ts = nowIso();
   const existing = await c.env.MASTER_DB.prepare(
-    `SELECT id FROM installed_plugins WHERE source_url = ?1 LIMIT 1`
+    `SELECT id FROM installed_plugins WHERE source_url = ?1 OR LOWER(name) = LOWER(?2) LIMIT 1`
   )
-    .bind(fetched.sourceUrl)
+    .bind(resolvedSourceUrl, resolvedManifest.name)
     .first<{ id: string }>();
 
   const pluginId = existing?.id ?? newId('plg');
-  const manifestJson = JSON.stringify(fetched.manifest);
+  const manifestJson = JSON.stringify(resolvedManifest);
 
   if (existing) {
     await c.env.MASTER_DB.prepare(
       `UPDATE installed_plugins
-       SET name = ?1, version = ?2, manifest_json = ?3, is_enabled = 1, installed_at = ?4
-       WHERE id = ?5`
+       SET name = ?1, version = ?2, source_url = ?3, manifest_json = ?4, is_enabled = 1, installed_at = ?5
+       WHERE id = ?6`
     )
-      .bind(fetched.manifest.name, fetched.manifest.version, manifestJson, ts, pluginId)
+      .bind(
+        resolvedManifest.name,
+        resolvedManifest.version,
+        resolvedSourceUrl,
+        manifestJson,
+        ts,
+        pluginId
+      )
       .run();
   } else {
     await c.env.MASTER_DB.prepare(
       `INSERT INTO installed_plugins (id, name, version, source_url, manifest_json, is_enabled, installed_at)
        VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)`
     )
-      .bind(pluginId, fetched.manifest.name, fetched.manifest.version, fetched.sourceUrl, manifestJson, ts)
+      .bind(
+        pluginId,
+        resolvedManifest.name,
+        resolvedManifest.version,
+        resolvedSourceUrl,
+        manifestJson,
+        ts
+      )
       .run();
   }
 
@@ -16014,10 +16386,10 @@ async function installRemotePluginHelper(
     action: existing ? 'plugin_updated' : 'plugin_installed',
     targetType: 'plugin',
     targetId: pluginId,
-    targetLabel: `${fetched.manifest.name}@${fetched.manifest.version}`,
+    targetLabel: `${resolvedManifest.name}@${resolvedManifest.version}`,
     level: 'success',
-    message: `${existing ? 'Updated' : 'Installed'} remote plugin/template "${fetched.manifest.name}" v${fetched.manifest.version} from ${fetched.sourceUrl}.`,
-    meta: { source_url: fetched.sourceUrl, version: fetched.manifest.version },
+    message: `${existing ? 'Updated' : 'Installed'} plugin/template "${resolvedManifest.name}" v${resolvedManifest.version} from ${resolvedSourceUrl}.`,
+    meta: { source_url: resolvedSourceUrl, version: resolvedManifest.version },
   });
 
   return {
@@ -16025,10 +16397,10 @@ async function installRemotePluginHelper(
     created: !existing,
     plugin: {
       id: pluginId,
-      name: fetched.manifest.name,
-      version: fetched.manifest.version,
-      source_url: fetched.sourceUrl,
-      manifest: fetched.manifest,
+      name: resolvedManifest.name,
+      version: resolvedManifest.version,
+      source_url: resolvedSourceUrl,
+      manifest: resolvedManifest,
       is_enabled: true,
       installed_at: ts,
     },
@@ -16172,8 +16544,24 @@ app.get('/api/admin/plugins', verifyAdminAuth, async (c: AppContext) => {
 
 app.post('/api/admin/plugins/install', verifyAdminAuth, async (c: AppContext) => {
   c.header('Cache-Control', 'no-store');
-  const body = (await c.req.json().catch(() => ({}))) as { url?: string };
-  const result = await installRemotePluginHelper(c, typeof body.url === 'string' ? body.url : '', 'admin');
+  const body = (await c.req.json().catch(() => ({}))) as {
+    url?: string;
+    slug?: string;
+    id?: string;
+  };
+  const result = await installPluginHelper(
+    c,
+    {
+      url: typeof body.url === 'string' ? body.url : '',
+      slug:
+        typeof body.slug === 'string'
+          ? body.slug
+          : typeof body.id === 'string'
+            ? body.id
+            : '',
+    },
+    'admin'
+  );
   if (!result.ok) {
     return c.json({ ok: false, error: result.error }, result.status);
   }
@@ -17614,14 +18002,60 @@ app.get('/api/v1/admin/demos/:id/status', async (c: AppContext) => {
   });
 });
 
-// POST /api/v1/admin/plugins/install — Remote .install {url} manifest installer (SSRF-hardened)
+// GET /api/v1/plugins/catalog — Public ZxStudio built-in & D1-backed plugin manifest catalog
+app.get('/api/v1/plugins/catalog', async (c: AppContext) => {
+  const { items } = await buildBuiltInPluginCatalog(c);
+  const querySlug = (c.req.query('slug') ?? c.req.query('id') ?? '').trim();
+
+  if (querySlug) {
+    const match = findCatalogPluginByIdentifier(items, querySlug);
+    if (!match) {
+      return c.json({ ok: false, error: `Plugin "${querySlug}" not found in catalog.` }, 404);
+    }
+    c.header('Cache-Control', PUBLIC_EDGE_CACHE_CONTROL);
+    return c.json({ ok: true, ...match });
+  }
+
+  c.header('Cache-Control', PUBLIC_EDGE_CACHE_CONTROL);
+  return c.json({
+    ok: true,
+    total: items.length,
+    source: 'zxstudio-d1-catalog',
+    plugins: items,
+  });
+});
+
+// GET /api/v1/plugins/catalog/:slug — Single built-in ZxStudio plugin JSON manifest
+app.get('/api/v1/plugins/catalog/:slug', async (c: AppContext) => {
+  const rawSlug = c.req.param('slug').trim();
+  const { items } = await buildBuiltInPluginCatalog(c);
+  const match = findCatalogPluginByIdentifier(items, rawSlug);
+  if (!match) {
+    return c.json({ ok: false, error: `Plugin "${rawSlug}" not found in catalog.` }, 404);
+  }
+  c.header('Cache-Control', PUBLIC_EDGE_CACHE_CONTROL);
+  return c.json({ ok: true, ...match });
+});
+
+// POST /api/v1/admin/plugins/install — Install built-in slug, jahid.one URL, or external HTTPS JSON manifest
 app.post('/api/v1/admin/plugins/install', async (c: AppContext) => {
   const auth = await authenticateExternalApiKey(c, 'plugins:write');
   if (!auth.ok) return c.json({ ok: false, error: auth.error }, auth.status);
 
-  const body = (await c.req.json().catch(() => ({}))) as { url?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    url?: unknown;
+    slug?: unknown;
+    id?: unknown;
+  };
   const url = typeof body.url === 'string' ? body.url : '';
-  const result = await installRemotePluginHelper(c, url, `api_key:${auth.key.id}`);
+  const slug =
+    typeof body.slug === 'string'
+      ? body.slug
+      : typeof body.id === 'string'
+        ? body.id
+        : '';
+
+  const result = await installPluginHelper(c, { url, slug }, `api_key:${auth.key.id}`);
   if (!result.ok) {
     return c.json({ ok: false, error: result.error }, result.status);
   }
