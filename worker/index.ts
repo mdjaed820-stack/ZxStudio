@@ -6343,7 +6343,13 @@ app.post('/api/orders', verifyBuyerAuth, async (c: AppContext) => {
         bundle_version: project.bundle_version,
       },
       `demo_prod_grant:${user.id}`,
-      'Production-Level Demo Grant'
+      'Production-Level Demo Grant',
+      {
+        allowDemoPool: true,
+        preferDemoPool: true,
+        bypassQuota: true,
+        skipManagedDomainPurposeCheck: true,
+      }
     );
     if (allocated.ok) {
       finalStatus = allocated.status;
@@ -12243,7 +12249,10 @@ async function handleDeleteOrderOrHost(c: AppContext) {
     statements.push(
       c.env.MASTER_DB.prepare(
         `UPDATE cf_accounts
-         SET used_capacity = MAX(0, used_capacity - ?1),
+         SET used_capacity = CASE
+               WHEN COALESCE(purpose, 'production') = 'demo' THEN used_capacity
+               ELSE MAX(0, used_capacity - ?1)
+             END,
              status = CASE WHEN status = 'full' THEN 'active' ELSE status END,
              updated_at = ?2
          WHERE id = ?3`
@@ -12668,33 +12677,63 @@ async function allocateBestFitAndCreateZone(
     payment_trx_id: string | null;
     billing_days: number;
     bundle_version?: string;
+    is_preview_subdomain?: boolean | number | null;
   },
   verifiedBy: string,
-  sourceLabel: string
+  sourceLabel: string,
+  options?: {
+    allowDemoPool?: boolean;
+    preferDemoPool?: boolean;
+    bypassQuota?: boolean;
+    strictDispatch?: boolean;
+    skipManagedDomainPurposeCheck?: boolean;
+    exactSubdomainFqdn?: string | null;
+  }
 ): Promise<
   | {
       ok: true;
       status: 'awaiting_ns' | 'live';
       cf_account_label: string;
+      cf_account_purpose: CfAccountPurpose;
       cf_zone_id: string | null;
       nameservers: string[];
       ns_deadline_at: string | null;
       workers_dev_url: string;
       live_url: string | null;
     }
-  | { ok: false; status: 409 | 502 | 503; error: string }
+  | { ok: false; status: 400 | 409 | 502 | 503; error: string }
 > {
   const deadlineHours = Math.min(72, Math.max(48, Number(c.env.NS_DEADLINE_HOURS ?? 72)));
   const isFreeSubdomain = deployment.domain_mode === 'free_subdomain';
+  const allowDemoPool = Boolean(options?.allowDemoPool);
+  const preferDemoPool = Boolean(options?.preferDemoPool);
+  const bypassQuota = Boolean(options?.bypassQuota);
 
   await ensureCfAccountPurposeColumn(c.env.MASTER_DB);
 
-  // Prefer the Cloudflare account owning jahid.host when deploying native *.jahid.host subdomains
-  let account: CfAccountRecord | null = null;
+  let nativeZoneAccountId: string | null = null;
   if (isFreeSubdomain || isNativeCustomDomainHost(deployment.domain_normalized)) {
     const nativeJahidHost = await resolveNativeJahidHostZone(c.env).catch(() => null);
-    if (nativeJahidHost?.zoneAccountId) {
-      account = await c.env.MASTER_DB.prepare(
+    nativeZoneAccountId = nativeJahidHost?.zoneAccountId ?? null;
+  }
+
+  const pickDemoSuperAccount = async (): Promise<CfAccountRecord | null> => {
+    return c.env.MASTER_DB.prepare(
+      `SELECT * FROM cf_accounts
+       WHERE COALESCE(purpose, 'production') = 'demo'
+         AND status IN ('active', 'full')
+       ORDER BY CASE WHEN ?1 != '' AND cf_account_id = ?1 THEN 0 ELSE 1 END ASC,
+                CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC,
+                updated_at DESC
+       LIMIT 1`
+    )
+      .bind(nativeZoneAccountId ?? '')
+      .first<CfAccountRecord>();
+  };
+
+  const pickProductionWithCapacity = async (): Promise<CfAccountRecord | null> => {
+    if (nativeZoneAccountId) {
+      const nativeMatch = await c.env.MASTER_DB.prepare(
         `SELECT * FROM cf_accounts
          WHERE status = 'active'
            AND COALESCE(purpose, 'production') != 'demo'
@@ -12703,14 +12742,12 @@ async function allocateBestFitAndCreateZone(
          ORDER BY (max_capacity - used_capacity) ASC
          LIMIT 1`
       )
-        .bind(nativeJahidHost.zoneAccountId, deployment.capacity_weight)
+        .bind(nativeZoneAccountId, deployment.capacity_weight)
         .first<CfAccountRecord>();
+      if (nativeMatch) return nativeMatch;
     }
-  }
 
-  // Best-Fit Packing query — strictly excludes Dedicated Demo Accounts (purpose = 'demo')
-  if (!account) {
-    account = await c.env.MASTER_DB.prepare(
+    return c.env.MASTER_DB.prepare(
       `SELECT * FROM cf_accounts
        WHERE status = 'active'
          AND COALESCE(purpose, 'production') != 'demo'
@@ -12720,44 +12757,154 @@ async function allocateBestFitAndCreateZone(
     )
       .bind(deployment.capacity_weight)
       .first<CfAccountRecord>();
+  };
+
+  const pickQuotaBypassedFallback = async (): Promise<CfAccountRecord | null> => {
+    return c.env.MASTER_DB.prepare(
+      `SELECT * FROM cf_accounts
+       WHERE status IN ('active', 'full')
+       ORDER BY CASE WHEN COALESCE(purpose, 'production') = 'demo' THEN 0 ELSE 1 END ASC,
+                CASE WHEN ?1 != '' AND cf_account_id = ?1 THEN 0 ELSE 1 END ASC,
+                CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC,
+                (max_capacity - used_capacity) DESC,
+                updated_at DESC
+       LIMIT 1`
+    )
+      .bind(nativeZoneAccountId ?? '')
+      .first<CfAccountRecord>();
+  };
+
+  // Account selection:
+  // - When preferDemoPool is true (admin_comp / demo target user), use unlimited Demo/Super accounts first.
+  // - Otherwise pack production pool first, then seamlessly fall back to unlimited Demo/Super or quota-bypassed pool if enabled.
+  let account: CfAccountRecord | null = null;
+  if (preferDemoPool && allowDemoPool) {
+    account = await pickDemoSuperAccount();
+  }
+  if (!account) {
+    account = await pickProductionWithCapacity();
+  }
+  if (!account && allowDemoPool) {
+    account = await pickDemoSuperAccount();
+  }
+  if (!account && bypassQuota) {
+    account = await pickQuotaBypassedFallback();
   }
 
   if (!account) {
-    await writeLog(
-      c,
-      deployment.id,
-      'error',
-      'allocation',
-      `No active production pool account has ${deployment.capacity_weight} free capacity units.`
-    );
-    return { ok: false, status: 503, error: 'No Cloudflare production pool account has enough free capacity.' };
+    let errorMessage = 'No Cloudflare production pool account has enough free capacity.';
+    if (allowDemoPool || bypassQuota) {
+      const counts = await c.env.MASTER_DB.prepare(
+        `SELECT COUNT(*) AS total FROM cf_accounts`
+      )
+        .first<{ total: number }>()
+        .catch(() => ({ total: 0 }));
+      errorMessage =
+        Number(counts?.total ?? 0) === 0
+          ? 'No Cloudflare account is configured in CF Pool Manager. Add a Cloudflare production or Demo/Super account first.'
+          : 'All configured Cloudflare pool accounts are disabled or flagged. Activate a production or Demo/Super account in CF Pool Manager.';
+    }
+    await writeLog(c, deployment.id, 'error', 'allocation', errorMessage);
+    return { ok: false, status: 503, error: errorMessage };
   }
 
-  // Atomic capacity reservation preventing race conditions across concurrent approvals/webhooks
-  const reserveRes = await c.env.MASTER_DB.prepare(
-    `UPDATE cf_accounts
-     SET used_capacity = used_capacity + ?1,
-         status = CASE WHEN (used_capacity + ?1) >= max_capacity THEN 'full' ELSE 'active' END,
-         updated_at = ?2
-     WHERE id = ?3
-       AND status = 'active'
-       AND COALESCE(purpose, 'production') != 'demo'
-       AND (max_capacity - used_capacity) >= ?1`
-  )
-    .bind(deployment.capacity_weight, nowIso(), account.id)
-    .run();
+  const accountPurpose: CfAccountPurpose = account.purpose === 'demo' ? 'demo' : 'production';
+  const isDemoSuperAccount = accountPurpose === 'demo';
+  let reservedCapacityDelta = 0;
 
-  if (!reserveRes.meta?.changes) {
+  if (isDemoSuperAccount) {
+    // Demo/Super accounts have UNLIMITED deployment limits: never increment used_capacity or mark 'full'.
+    const demoActivateRes = await c.env.MASTER_DB.prepare(
+      `UPDATE cf_accounts
+       SET status = 'active',
+           updated_at = ?1
+       WHERE id = ?2
+         AND status IN ('active', 'full')`
+    )
+      .bind(nowIso(), account.id)
+      .run();
+    if (!demoActivateRes.meta?.changes) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Selected Demo/Super account "${account.label}" is no longer active. Check CF Pool Manager.`,
+      };
+    }
+  } else if (Number(account.max_capacity) - Number(account.used_capacity) >= deployment.capacity_weight) {
+    // Atomic capacity reservation preventing race conditions across concurrent approvals/webhooks
+    const reserveRes = await c.env.MASTER_DB.prepare(
+      `UPDATE cf_accounts
+       SET used_capacity = used_capacity + ?1,
+           status = CASE WHEN (used_capacity + ?1) >= max_capacity THEN 'full' ELSE 'active' END,
+           updated_at = ?2
+       WHERE id = ?3
+         AND status = 'active'
+         AND COALESCE(purpose, 'production') != 'demo'
+         AND (max_capacity - used_capacity) >= ?1`
+    )
+      .bind(deployment.capacity_weight, nowIso(), account.id)
+      .run();
+
+    if (!reserveRes.meta?.changes) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'Selected account capacity changed concurrently. Retry allocation.',
+      };
+    }
+    reservedCapacityDelta = deployment.capacity_weight;
+  } else if (bypassQuota) {
+    // Admin/Super quota bypass on a production account: clamp used_capacity within SQLite CHECK (used_capacity <= max_capacity).
+    const remainingHeadroom = Math.max(
+      0,
+      Number(account.max_capacity ?? 100) - Number(account.used_capacity ?? 0)
+    );
+    const clampedDelta = Math.min(deployment.capacity_weight, remainingHeadroom);
+    const bypassRes = await c.env.MASTER_DB.prepare(
+      `UPDATE cf_accounts
+       SET used_capacity = MIN(max_capacity, used_capacity + ?1),
+           status = CASE WHEN (used_capacity + ?1) >= max_capacity THEN 'full' ELSE status END,
+           updated_at = ?2
+       WHERE id = ?3
+         AND status IN ('active', 'full')`
+    )
+      .bind(clampedDelta, nowIso(), account.id)
+      .run();
+
+    if (!bypassRes.meta?.changes) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Selected Cloudflare account "${account.label}" status changed concurrently. Retry allocation.`,
+      };
+    }
+    reservedCapacityDelta = clampedDelta;
+  } else {
     return {
       ok: false,
-      status: 409,
-      error: 'Selected account capacity changed concurrently. Retry allocation.',
+      status: 503,
+      error: 'No Cloudflare production pool account has enough free capacity.',
     };
   }
 
   try {
-    const encSecret = await resolveEncryptionSecret(c.env);
-    const rawToken = await decryptToken(account.api_token_enc, encSecret);
+    let rawToken = '';
+    try {
+      const encSecret = await resolveEncryptionSecret(c.env);
+      rawToken = (await decryptToken(account.api_token_enc, encSecret)).trim();
+    } catch (decErr) {
+      throw new Error(
+        `Failed to decrypt Cloudflare API token for account "${account.label}": ${
+          decErr instanceof Error ? decErr.message : 'encryption key mismatch'
+        }. Re-save the API token in CF Pool Manager.`
+      );
+    }
+    if (!rawToken) {
+      throw new Error(
+        `Decrypted Cloudflare API token is empty for account "${account.label}". Re-save the API token in CF Pool Manager.`
+      );
+    }
+
     const safeSlug = deployment.id.replace(/[^a-z0-9]/gi, '').toLowerCase();
     const workerName = `site-${safeSlug}`;
     const d1Name = `awd_${safeSlug}`;
@@ -12784,17 +12931,32 @@ async function allocateBestFitAndCreateZone(
         ? deployment.domain_normalized.split('.')[0]
         : null) ||
       'store';
+    const subdomainPurpose: 'demo' | 'reseller' = isDemoSuperAccount ? 'demo' : 'reseller';
+    const explicitFqdn = options?.exactSubdomainFqdn?.trim() || null;
     const subReservation = isOrderedManagedSubdomain
       ? await reserveBrandedSubdomainPlan(c.env, {
-          purpose: 'reseller',
+          purpose: subdomainPurpose,
           exactFqdn: orderedHostCheck.normalized,
           excludeDeploymentId: deployment.id,
+          skipPurposeCheck: Boolean(options?.skipManagedDomainPurposeCheck),
         })
-      : await reserveBrandedSubdomainPlan(c.env, {
-          purpose: 'reseller',
-          prefix: requestedPrefix,
-          excludeDeploymentId: deployment.id,
-        });
+      : explicitFqdn
+        ? await reserveBrandedSubdomainPlan(c.env, {
+            purpose: subdomainPurpose,
+            exactFqdn: explicitFqdn,
+            excludeDeploymentId: deployment.id,
+            skipPurposeCheck: Boolean(options?.skipManagedDomainPurposeCheck),
+          })
+        : await reserveBrandedSubdomainPlan(c.env, {
+            purpose: subdomainPurpose,
+            prefix: requestedPrefix,
+            excludeDeploymentId: deployment.id,
+            skipPurposeCheck: Boolean(options?.skipManagedDomainPurposeCheck),
+          });
+
+    if (options?.strictDispatch && subReservation.configured && !subReservation.ok) {
+      throw new Error(subReservation.error ?? 'Failed to reserve managed subdomain for this order.');
+    }
 
     const brandedSubdomain = subReservation.ok ? subReservation.fqdn : null;
     const managedDomainId = subReservation.ok ? subReservation.managed_domain_id : null;
@@ -12864,7 +13026,9 @@ async function allocateBestFitAndCreateZone(
         deployment.id,
         'success',
         'allocation',
-        `${sourceLabel} verified (${deployment.payment_trx_id ?? 'gateway'}). Best-Fit packed onto ${account.label} (+${deployment.capacity_weight}).`
+        isDemoSuperAccount
+          ? `${sourceLabel} verified (${deployment.payment_trx_id ?? 'gateway'}). Provisioned on Unlimited Demo/Super Account ${account.label}.`
+          : `${sourceLabel} verified (${deployment.payment_trx_id ?? 'gateway'}). Best-Fit packed onto ${account.label} (+${reservedCapacityDelta}).`
       );
       await writeLog(
         c,
@@ -12887,14 +13051,18 @@ async function allocateBestFitAndCreateZone(
           deployment.id,
           isOrderedManagedSubdomain ? 'Managed subdomain allocated' : 'Free subdomain allocated'
         );
-      } catch {
-        // Non-fatal if GitHub token is not configured yet; admin can trigger Redeploy manually
+      } catch (dispatchErr) {
+        if (options?.strictDispatch) {
+          throw dispatchErr;
+        }
+        // Non-fatal in background/checkout flow if GitHub token is not configured yet; admin can trigger Redeploy manually
       }
 
       return {
         ok: true,
         status: dispatchedStatus,
         cf_account_label: account.label,
+        cf_account_purpose: accountPurpose,
         cf_zone_id: null,
         nameservers: [],
         ns_deadline_at: null,
@@ -12952,7 +13120,9 @@ async function allocateBestFitAndCreateZone(
       deployment.id,
       'success',
       'allocation',
-      `${sourceLabel} verified (${deployment.payment_trx_id ?? 'gateway'}). Best-Fit packed onto ${account.label} (+${deployment.capacity_weight}).`
+      isDemoSuperAccount
+        ? `${sourceLabel} verified (${deployment.payment_trx_id ?? 'gateway'}). Provisioned on Unlimited Demo/Super Account ${account.label}.`
+        : `${sourceLabel} verified (${deployment.payment_trx_id ?? 'gateway'}). Best-Fit packed onto ${account.label} (+${reservedCapacityDelta}).`
     );
     await writeLog(
       c,
@@ -12967,6 +13137,7 @@ async function allocateBestFitAndCreateZone(
       ok: true,
       status: 'awaiting_ns',
       cf_account_label: account.label,
+      cf_account_purpose: accountPurpose,
       cf_zone_id: zone.zoneId,
       nameservers: zone.nameservers,
       ns_deadline_at: deadlineAt,
@@ -12974,25 +13145,33 @@ async function allocateBestFitAndCreateZone(
       live_url: brandedSubdomain ? `https://${brandedSubdomain}` : null,
     };
   } catch (err) {
-    // Roll back reserved capacity if Cloudflare zone creation fails
-    await c.env.MASTER_DB.prepare(
-      `UPDATE cf_accounts
-       SET used_capacity = MAX(0, used_capacity - ?1),
-           status = 'active',
-           updated_at = ?2
-       WHERE id = ?3`
-    )
-      .bind(deployment.capacity_weight, nowIso(), account.id)
-      .run();
+    // Roll back reserved capacity if allocation or upstream dispatch fails (Demo/Super accounts never consume capacity)
+    if (reservedCapacityDelta > 0) {
+      await c.env.MASTER_DB.prepare(
+        `UPDATE cf_accounts
+         SET used_capacity = CASE
+               WHEN COALESCE(purpose, 'production') = 'demo' THEN used_capacity
+               ELSE MAX(0, used_capacity - ?1)
+             END,
+             status = 'active',
+             updated_at = ?2
+         WHERE id = ?3`
+      )
+        .bind(reservedCapacityDelta, nowIso(), account.id)
+        .run()
+        .catch(() => {});
+    }
 
-    const msg = err instanceof Error ? err.message : 'Zone creation failed';
+    const msg = err instanceof Error ? err.message : 'Upstream provisioning failed.';
     await writeLog(
       c,
       deployment.id,
       'error',
       'dns',
-      `Allocation step failed; released +${deployment.capacity_weight} units back to ${account.label}: ${msg}`
-    );
+      reservedCapacityDelta > 0
+        ? `Allocation step failed; released +${reservedCapacityDelta} units back to ${account.label}: ${msg}`
+        : `Provisioning step failed on ${account.label}: ${msg}`
+    ).catch(() => {});
     return { ok: false, status: 502, error: msg };
   }
 }
@@ -13254,7 +13433,10 @@ app.post('/api/admin/deployments/:id/approve', verifyAdminAuth, async (c: AppCon
     return c.json({ error: 'Payment TrxID must be submitted before approving allocation.' }, 409);
   }
 
-  const alloc = await allocateBestFitAndCreateZone(c, deployment, admin.id, 'Payment');
+  const alloc = await allocateBestFitAndCreateZone(c, deployment, admin.id, 'Payment', {
+    allowDemoPool: true,
+    bypassQuota: true,
+  });
   if (!alloc.ok) {
     return c.json({ error: alloc.error }, alloc.status);
   }
@@ -17405,9 +17587,10 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
   const rawSubdomain = typeof body.subdomain === 'string' ? body.subdomain.trim() : '';
   const rawCustomDomain = typeof body.custom_domain === 'string' ? body.custom_domain.trim() : '';
 
-  const [targetUser, product, protectedRoots, activePool] = await Promise.all([
+  const [targetUser, product, protectedRoots, resellerPool, demoPool] = await Promise.all([
     c.env.MASTER_DB.prepare(
-      `SELECT id, email, full_name, is_active, COALESCE(wallet_balance, 0) AS wallet_balance
+      `SELECT id, email, full_name, is_active, account_mode, allow_production_build,
+              COALESCE(wallet_balance, 0) AS wallet_balance
        FROM buyers
        WHERE id = ?1
        LIMIT 1`
@@ -17418,6 +17601,8 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
         email: string;
         full_name: string;
         is_active: number;
+        account_mode: string | null;
+        allow_production_build: number | null;
         wallet_balance: number;
       }>(),
     c.env.MASTER_DB.prepare(
@@ -17444,6 +17629,7 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
       }>(),
     getProtectedManagedRootNames(c.env),
     pickActiveManagedDomainForPurpose(c.env, 'reseller').catch(() => null),
+    pickActiveManagedDomainForPurpose(c.env, 'demo').catch(() => null),
   ]);
 
   if (!targetUser) {
@@ -17453,7 +17639,11 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
     return c.json({ ok: false, error: 'Target product_id not found.' }, 404);
   }
 
+  const targetAccountMode = normalizeAccountMode(targetUser.account_mode);
+  const preferDemoSuperPool = billingMode === 'admin_comp' || targetAccountMode === 'demo';
+  const activePool = preferDemoSuperPool ? demoPool || resellerPool : resellerPool || demoPool;
   const managedRoot = activePool?.domain_name || DEFAULT_MANAGED_ROOT_DOMAIN;
+
   let assignedDomain = '';
   let resolvedDomainMode: DomainMode = 'free_subdomain';
 
@@ -17493,6 +17683,17 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
     const randSuffix = generateSubdomainLabel(product.slug || 'site');
     assignedDomain = `${randSuffix}.${managedRoot}`;
     resolvedDomainMode = 'free_subdomain';
+  }
+
+  // Fast pre-check before touching wallet or order rows when auto_deploy requires GitHub Actions dispatch
+  if (autoDeploy && resolvedDomainMode === 'free_subdomain' && (!product.github_repo || !product.github_repo.trim())) {
+    return c.json(
+      {
+        ok: false,
+        error: `Cannot auto-deploy "${product.name}": product has no GitHub repository (github_repo) configured.`,
+      },
+      400
+    );
   }
 
   // Prevent duplicate active domain collision
@@ -17560,6 +17761,25 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
       .run();
   }
 
+  const refundWalletOnRollback = async () => {
+    if (!walletDeducted || priceBdt <= 0) return;
+    await c.env.MASTER_DB.prepare(
+      `UPDATE buyers
+       SET wallet_balance = ROUND(COALESCE(wallet_balance, 0) + ?1, 2),
+           updated_at = ?2
+       WHERE id = ?3`
+    )
+      .bind(priceBdt, nowIso(), targetUser.id)
+      .run()
+      .catch(() => {});
+    if (walletTxId) {
+      await c.env.MASTER_DB.prepare(`DELETE FROM wallet_transactions WHERE id = ?1`)
+        .bind(walletTxId)
+        .run()
+        .catch(() => {});
+    }
+  };
+
   const syntheticTrxId = `API_${billingMode.toUpperCase()}_${orderId.slice(-8).toUpperCase()}`;
 
   try {
@@ -17591,17 +17811,150 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
       )
       .run();
   } catch (insertErr) {
-    // Refund wallet atomically if order creation unexpectedly fails after deduction
-    if (walletDeducted && priceBdt > 0) {
-      await c.env.MASTER_DB.prepare(
-        `UPDATE buyers SET wallet_balance = ROUND(COALESCE(wallet_balance, 0) + ?1, 2), updated_at = ?2 WHERE id = ?3`
-      )
-        .bind(priceBdt, nowIso(), targetUser.id)
-        .run()
-        .catch(() => {});
-    }
+    await refundWalletOnRollback();
     const errMsg = insertErr instanceof Error ? insertErr.message : 'Failed to create order.';
     return c.json({ ok: false, error: errMsg }, 500);
+  }
+
+  if (autoDeploy) {
+    const alloc = await allocateBestFitAndCreateZone(
+      c,
+      {
+        id: orderId,
+        domain_normalized: assignedDomain,
+        domain_mode: resolvedDomainMode,
+        capacity_weight: product.capacity_weight,
+        payment_trx_id: syntheticTrxId,
+        billing_days: Math.max(7, Number(product.billing_days) || 30),
+        bundle_version: product.bundle_version || '1.0.0',
+      },
+      actor,
+      `External API Auto-Deploy (${billingMode})`,
+      {
+        allowDemoPool: true,
+        preferDemoPool: preferDemoSuperPool,
+        bypassQuota: true,
+        strictDispatch: true,
+        skipManagedDomainPurposeCheck: true,
+        exactSubdomainFqdn: rawSubdomain ? assignedDomain : null,
+      }
+    );
+
+    if (!alloc.ok) {
+      await refundWalletOnRollback();
+      await c.env.MASTER_DB.batch([
+        c.env.MASTER_DB.prepare(`DELETE FROM deployment_logs WHERE deployment_id = ?1`).bind(orderId),
+        c.env.MASTER_DB.prepare(`DELETE FROM deployments WHERE id = ?1`).bind(orderId),
+      ]).catch(() => {});
+
+      await writeAdminAuditLog(c, {
+        actor,
+        action: 'api_purchase_for_user_failed',
+        targetType: 'deployment',
+        targetId: orderId,
+        targetLabel: `${assignedDomain} (${targetUser.email})`,
+        level: 'error',
+        message: `Auto-deploy provisioning failed for "${product.name}": ${alloc.error}`,
+        meta: {
+          user_id: targetUser.id,
+          product_id: product.id,
+          assigned_domain: assignedDomain,
+          billing_mode: billingMode,
+          wallet_refunded: walletDeducted,
+        },
+      });
+
+      return c.json(
+        {
+          ok: false,
+          error: alloc.error,
+          billing_mode: billingMode,
+          wallet_refunded: walletDeducted,
+        },
+        alloc.status
+      );
+    }
+
+    await writeLog(
+      c,
+      orderId,
+      'success',
+      'order',
+      `Order created via External Admin API (${billingMode}) for ${targetUser.email} on ${assignedDomain}.${note ? ` Note: ${note}` : ''}`,
+      {
+        billing_mode: billingMode,
+        amount_bdt: billedAmountBdt,
+        wallet_tx_id: walletTxId,
+        auto_deploy: true,
+        cf_account_label: alloc.cf_account_label,
+        cf_account_purpose: alloc.cf_account_purpose,
+        api_key: auth.key.key_prefix,
+        note: note || undefined,
+      }
+    );
+
+    await writeAdminAuditLog(c, {
+      actor,
+      action: 'api_purchase_for_user',
+      targetType: 'deployment',
+      targetId: orderId,
+      targetLabel: `${assignedDomain} (${targetUser.email})`,
+      level: 'success',
+      message: `Provisioned "${product.name}" for ${targetUser.email} on ${alloc.cf_account_label} [${alloc.cf_account_purpose}] (${billingMode}, auto_deploy=true).`,
+      meta: {
+        user_id: targetUser.id,
+        product_id: product.id,
+        assigned_domain: assignedDomain,
+        cf_account_label: alloc.cf_account_label,
+        cf_account_purpose: alloc.cf_account_purpose,
+        billing_mode: billingMode,
+        amount_charged: billedAmountBdt,
+        note: note || null,
+      },
+    });
+
+    dispatchOutgoingAdminAlert(c, {
+      event: 'order.created',
+      title: 'API Order Provisioned',
+      message: `Order ${orderId} created for ${targetUser.email} — ${product.name} (${assignedDomain}) [${billingMode}, ${billedAmountBdt} BDT].`,
+      details: {
+        order_id: orderId,
+        user_id: targetUser.id,
+        product_id: product.id,
+        domain: assignedDomain,
+        cf_account_label: alloc.cf_account_label,
+        billing_mode: billingMode,
+        amount_bdt: billedAmountBdt,
+      },
+    });
+
+    return c.json(
+      {
+        ok: true,
+        order_id: orderId,
+        deployment_job_id: orderId,
+        status: alloc.status === 'awaiting_ns' ? 'awaiting_ns' : 'queued',
+        provisioning_status: alloc.status === 'awaiting_ns' ? 'awaiting_ns' : 'provisioning',
+        assigned_domain: assignedDomain,
+        live_url: alloc.live_url,
+        cf_account_label: alloc.cf_account_label,
+        cf_account_purpose: alloc.cf_account_purpose,
+        cf_zone_id: alloc.cf_zone_id,
+        nameservers: alloc.nameservers,
+        ns_deadline_at: alloc.ns_deadline_at,
+        domain_mode: resolvedDomainMode,
+        billing_mode: billingMode,
+        amount_charged: billedAmountBdt,
+        wallet_transaction_id: walletTxId,
+        wallet_balance_after: walletBalanceAfter,
+        auto_deploy: true,
+        message:
+          alloc.status === 'awaiting_ns'
+            ? `Order ${orderId} provisioned on ${assignedDomain} (awaiting nameserver delegation).`
+            : `Order ${orderId} created and dispatched for automated provisioning on ${assignedDomain}.`,
+      },
+      202
+    );
   }
 
   await writeLog(
@@ -17614,7 +17967,7 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
       billing_mode: billingMode,
       amount_bdt: billedAmountBdt,
       wallet_tx_id: walletTxId,
-      auto_deploy: autoDeploy,
+      auto_deploy: false,
       api_key: auth.key.key_prefix,
       note: note || undefined,
     }
@@ -17627,7 +17980,7 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
     targetId: orderId,
     targetLabel: `${assignedDomain} (${targetUser.email})`,
     level: 'success',
-    message: `Provisioned "${product.name}" for ${targetUser.email} (${billingMode}, auto_deploy=${autoDeploy}).`,
+    message: `Provisioned "${product.name}" for ${targetUser.email} (${billingMode}, auto_deploy=false).`,
     meta: {
       user_id: targetUser.id,
       product_id: product.id,
@@ -17651,52 +18004,6 @@ app.post('/api/v1/admin/orders/purchase-for-user', async (c: AppContext) => {
       amount_bdt: billedAmountBdt,
     },
   });
-
-  if (autoDeploy) {
-    const provisionPromise = allocateBestFitAndCreateZone(
-      c,
-      {
-        id: orderId,
-        domain_normalized: assignedDomain,
-        domain_mode: resolvedDomainMode,
-        capacity_weight: product.capacity_weight,
-        payment_trx_id: syntheticTrxId,
-        billing_days: Math.max(7, Number(product.billing_days) || 30),
-        bundle_version: product.bundle_version || '1.0.0',
-      },
-      actor,
-      `External API Auto-Deploy (${billingMode})`
-    ).catch((err) => {
-      console.warn(
-        `[api-purchase-auto-deploy] ${orderId} background provisioning error:`,
-        err instanceof Error ? err.message : err
-      );
-    });
-
-    try {
-      c.executionCtx?.waitUntil(provisionPromise);
-    } catch {
-      void provisionPromise;
-    }
-
-    return c.json(
-      {
-        ok: true,
-        order_id: orderId,
-        deployment_job_id: orderId,
-        status: 'queued',
-        assigned_domain: assignedDomain,
-        domain_mode: resolvedDomainMode,
-        billing_mode: billingMode,
-        amount_charged: billedAmountBdt,
-        wallet_transaction_id: walletTxId,
-        wallet_balance_after: walletBalanceAfter,
-        auto_deploy: true,
-        message: `Order ${orderId} created and queued for automated provisioning on ${assignedDomain}.`,
-      },
-      202
-    );
-  }
 
   return c.json(
     {
